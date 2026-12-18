@@ -3,6 +3,7 @@
 pub mod clipboard;
 pub mod gpu;
 pub mod hotkey;
+pub mod text_input;
 pub mod tray;
 
 use crate::coords::{MonitorInfo, RectPx, VirtualDesktop};
