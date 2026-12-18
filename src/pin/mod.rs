@@ -4,7 +4,11 @@ pub mod window;
 
 use crate::annotate::AnnotationDoc;
 use crate::coords::{PointPx, RectPx};
-use crate::ocr::{OcrBackend, OcrDocument};
+use crate::ocr::{
+    build_selectable_glyphs, extract_selected_text, hit_test_glyph, hit_test_glyph_direct,
+    line_span_for_glyph, selected_line_rects, OcrBackend, OcrDocument, OcrSelectableGlyph,
+};
+use crate::translate::overlay_layout::{build_translation_selectable_glyphs, OverlayBlockLayout};
 use crate::win::clipboard::BgraImage;
 use crate::win::gpu::{rgba, SharedGpu};
 use crate::win::to_wide_null;
@@ -121,6 +125,26 @@ impl PinTransform {
             _ => (ux, uy),
         }
     }
+
+    /// 将原始底图坐标 `(bx, by)` 正向映射到当前旋转/翻转方向（scale=1.0）下的坐标，与 `view_to_base_px` 严格互逆。
+    pub fn base_to_oriented_px(self, bx: f32, by: f32, orig_w: u32, orig_h: u32) -> (f32, f32) {
+        let w = orig_w.max(1) as f32;
+        let h = orig_h.max(1) as f32;
+        let (ow, oh) = self.oriented_size(orig_w, orig_h);
+        let (mut ux, mut uy) = match self.rotation_quarter_turns % 4 {
+            1 => (h - by, bx),
+            2 => (w - bx, h - by),
+            3 => (by, w - bx),
+            _ => (bx, by),
+        };
+        if self.flip_h {
+            ux = ow.max(1) as f32 - ux;
+        }
+        if self.flip_v {
+            uy = oh.max(1) as f32 - uy;
+        }
+        (ux, uy)
+    }
 }
 
 /// 贴图携带的原位翻译语块（支撑无损双层 `Tab` 对比与译图划词复制）。
@@ -150,9 +174,15 @@ pub struct PinDocument {
     pub transform: PinTransform,
     pub screen_pos_px: PointPx,
     pub ocr_doc: Option<OcrDocument>,
+    pub ocr_glyphs: Vec<OcrSelectableGlyph>,
     pub translated_blocks: Vec<PinTranslatedBlock>,
+    pub trans_glyphs: Vec<OcrSelectableGlyph>,
+    pub trans_orientation: PinTransform,
     pub show_translated: bool,
     pub editing_annotations: bool,
+    pub text_select_mode: bool,
+    pub ocr_sel_range: Option<(usize, usize)>,
+    pub trans_sel_range: Option<(usize, usize)>,
     pub selected_ocr_lines: Vec<usize>,
     pub selected_translated_blocks: Vec<usize>,
 }
@@ -180,12 +210,86 @@ impl PinDocument {
             },
             screen_pos_px,
             ocr_doc: None,
+            ocr_glyphs: Vec::new(),
             translated_blocks: Vec::new(),
+            trans_glyphs: Vec::new(),
+            trans_orientation: PinTransform::default(),
             show_translated: false,
             editing_annotations: false,
+            text_select_mode: false,
+            ocr_sel_range: None,
+            trans_sel_range: None,
             selected_ocr_lines: Vec::new(),
             selected_translated_blocks: Vec::new(),
         }
+    }
+
+    /// 同步设置 OCR 文档并立即构建逐字自由划选单元。
+    pub fn set_ocr_doc(&mut self, doc: Option<OcrDocument>) {
+        self.ocr_glyphs = doc
+            .as_ref()
+            .map(build_selectable_glyphs)
+            .unwrap_or_default();
+        self.ocr_doc = doc;
+        self.ocr_sel_range = None;
+        self.selected_ocr_lines.clear();
+    }
+
+    /// 同步设置原位译文排版并构建基于 DirectWrite 精确排版的逐字自由划选单元。
+    pub fn set_translation_layouts(
+        &mut self,
+        layouts: &[OverlayBlockLayout],
+        orientation: PinTransform,
+    ) {
+        self.trans_glyphs = build_translation_selectable_glyphs(layouts);
+        self.trans_orientation = orientation;
+        self.trans_sel_range = None;
+        self.selected_translated_blocks.clear();
+    }
+
+    /// 清除全部文字划选高亮，返回原先是否存在选区。
+    pub fn clear_text_selection(&mut self) -> bool {
+        let had = self.ocr_sel_range.is_some()
+            || self.trans_sel_range.is_some()
+            || !self.selected_ocr_lines.is_empty()
+            || !self.selected_translated_blocks.is_empty();
+        self.ocr_sel_range = None;
+        self.trans_sel_range = None;
+        self.selected_ocr_lines.clear();
+        self.selected_translated_blocks.clear();
+        had
+    }
+
+    /// 判断当前可见层是否存在可供自由划选的文字。
+    pub fn has_selectable_text(&self) -> bool {
+        if self.show_translated
+            && (!self.trans_glyphs.is_empty() || !self.translated_blocks.is_empty())
+        {
+            true
+        } else {
+            !self.ocr_glyphs.is_empty()
+                || self.ocr_doc.as_ref().is_some_and(|d| !d.lines.is_empty())
+        }
+    }
+
+    fn view_to_ocr_point(&self, vx: f32, vy: f32) -> PointPx {
+        let (bx, by) =
+            self.transform
+                .view_to_base_px(vx, vy, self.base_image.width, self.base_image.height);
+        PointPx::new(bx.round() as i32, by.round() as i32)
+    }
+
+    fn view_to_trans_point(&self, vx: f32, vy: f32) -> PointPx {
+        let (bx, by) =
+            self.transform
+                .view_to_base_px(vx, vy, self.base_image.width, self.base_image.height);
+        let (ox, oy) = self.trans_orientation.base_to_oriented_px(
+            bx,
+            by,
+            self.base_image.width,
+            self.base_image.height,
+        );
+        PointPx::new(ox.round() as i32, oy.round() as i32)
     }
 
     /// 将交换链限制在 8192 像素、约 1600 万像素以内，原图导出不受影响。
@@ -245,16 +349,27 @@ impl PinDocument {
         if alt_down {
             return PinHitZone::DragWindow;
         }
-        let (bx, by) =
-            self.transform
-                .view_to_base_px(vx, vy, self.base_image.width, self.base_image.height);
-        let pt = PointPx::new(bx.round() as i32, by.round() as i32);
+        if self.text_select_mode {
+            return PinHitZone::SelectText;
+        }
+        if self.show_translated && !self.trans_glyphs.is_empty() {
+            let pt = self.view_to_trans_point(vx, vy);
+            if hit_test_glyph_direct(&self.trans_glyphs, pt, 4).is_some() {
+                return PinHitZone::SelectText;
+            }
+            return PinHitZone::DragWindow;
+        }
+        let pt = self.view_to_ocr_point(vx, vy);
         if self.show_translated && !self.translated_blocks.is_empty() {
             if self
                 .translated_blocks
                 .iter()
                 .any(|b| b.rect_px.contains(pt))
             {
+                return PinHitZone::SelectText;
+            }
+        } else if !self.ocr_glyphs.is_empty() {
+            if hit_test_glyph_direct(&self.ocr_glyphs, pt, 4).is_some() {
                 return PinHitZone::SelectText;
             }
         } else if let Some(ref ocr) = self.ocr_doc {
@@ -265,10 +380,125 @@ impl PinDocument {
         PinHitZone::DragWindow
     }
 
-    /// 按视图矩形框选划词（译图态划选译文块，原图态划选 OCR 行）。
+    /// 在视图坐标 `(vx, vy)` 开始逐字流式自由划选（译图态划选译文字形，原图态划选 OCR 字形）。
+    pub fn begin_glyph_selection(&mut self, vx: f32, vy: f32) -> bool {
+        self.clear_text_selection();
+        if self.show_translated && !self.trans_glyphs.is_empty() {
+            let pt = self.view_to_trans_point(vx, vy);
+            let hit = hit_test_glyph_direct(&self.trans_glyphs, pt, 4).or_else(|| {
+                self.text_select_mode
+                    .then(|| hit_test_glyph(&self.trans_glyphs, pt))
+                    .flatten()
+            });
+            if let Some(idx) = hit {
+                self.trans_sel_range = Some((idx, idx));
+                return true;
+            }
+            return false;
+        }
+        if !self.ocr_glyphs.is_empty() {
+            let pt = self.view_to_ocr_point(vx, vy);
+            let hit = hit_test_glyph_direct(&self.ocr_glyphs, pt, 4).or_else(|| {
+                self.text_select_mode
+                    .then(|| hit_test_glyph(&self.ocr_glyphs, pt))
+                    .flatten()
+            });
+            if let Some(idx) = hit {
+                self.ocr_sel_range = Some((idx, idx));
+                return true;
+            }
+            return false;
+        }
+        false
+    }
+
+    /// 拖拽过程中更新逐字流式自由划选终点，返回选区是否发生变化（避免无变化重绘）。
+    pub fn update_glyph_selection(&mut self, vx: f32, vy: f32) -> bool {
+        if self.show_translated && !self.trans_glyphs.is_empty() {
+            let pt = self.view_to_trans_point(vx, vy);
+            let Some(idx) = hit_test_glyph(&self.trans_glyphs, pt) else {
+                return false;
+            };
+            return match self.trans_sel_range {
+                Some((_, head)) if head == idx => false,
+                Some((anchor, _)) => {
+                    self.trans_sel_range = Some((anchor, idx));
+                    true
+                }
+                None => {
+                    self.trans_sel_range = Some((idx, idx));
+                    true
+                }
+            };
+        }
+        if !self.ocr_glyphs.is_empty() {
+            let pt = self.view_to_ocr_point(vx, vy);
+            let Some(idx) = hit_test_glyph(&self.ocr_glyphs, pt) else {
+                return false;
+            };
+            return match self.ocr_sel_range {
+                Some((_, head)) if head == idx => false,
+                Some((anchor, _)) => {
+                    self.ocr_sel_range = Some((anchor, idx));
+                    true
+                }
+                None => {
+                    self.ocr_sel_range = Some((idx, idx));
+                    true
+                }
+            };
+        }
+        false
+    }
+
+    /// 双击视图点时仅在精确命中文字的情况下选中该整行并返回该行文本（空白处返回 `None` 以触发折叠）。
+    pub fn select_line_at_view_point(&mut self, vx: f32, vy: f32) -> Option<String> {
+        if self.show_translated && !self.trans_glyphs.is_empty() {
+            let pt = self.view_to_trans_point(vx, vy);
+            let idx = hit_test_glyph_direct(&self.trans_glyphs, pt, 4)?;
+            let span = line_span_for_glyph(&self.trans_glyphs, idx)?;
+            self.clear_text_selection();
+            self.trans_sel_range = Some(span);
+            return self.selected_text();
+        }
+        if !self.ocr_glyphs.is_empty() {
+            let pt = self.view_to_ocr_point(vx, vy);
+            let idx = hit_test_glyph_direct(&self.ocr_glyphs, pt, 4)?;
+            let span = line_span_for_glyph(&self.ocr_glyphs, idx)?;
+            self.clear_text_selection();
+            self.ocr_sel_range = Some(span);
+            return self.selected_text();
+        }
+        None
+    }
+
+    /// 全选当前可见层的全部识别/翻译文字（`Ctrl+A`）。
+    pub fn select_all_text(&mut self) -> Option<String> {
+        self.clear_text_selection();
+        if self.show_translated && !self.trans_glyphs.is_empty() {
+            self.trans_sel_range = Some((0, self.trans_glyphs.len() - 1));
+            return self.selected_text();
+        }
+        if self.show_translated && !self.translated_blocks.is_empty() {
+            self.selected_translated_blocks = (0..self.translated_blocks.len()).collect();
+            return self.selected_text();
+        }
+        if !self.ocr_glyphs.is_empty() {
+            self.ocr_sel_range = Some((0, self.ocr_glyphs.len() - 1));
+            return self.selected_text();
+        }
+        if let Some(ref ocr) = self.ocr_doc {
+            if !ocr.lines.is_empty() {
+                self.selected_ocr_lines = (0..ocr.lines.len()).collect();
+                return self.selected_text();
+            }
+        }
+        None
+    }
+
+    /// 按视图矩形框选划词（兼容旧接口；译图态划选译文块，原图态划选 OCR 行）。
     pub fn select_text_in_view_rect(&mut self, vx0: f32, vy0: f32, vx1: f32, vy1: f32) -> usize {
-        self.selected_ocr_lines.clear();
-        self.selected_translated_blocks.clear();
+        self.clear_text_selection();
 
         let (bx0, by0) =
             self.transform
@@ -302,21 +532,35 @@ impl PinDocument {
         }
     }
 
-    /// 提取当前划词选中的文本（所见即所得：译图态复制译文，原图态复制原文）。
+    /// 提取当前划词选中的文本（所见即所得：译图态复制译文，原图态复制原文；优先逐字自由选区）。
     pub fn selected_text(&self) -> Option<String> {
-        if self.show_translated && !self.selected_translated_blocks.is_empty() {
-            let joined = self
-                .selected_translated_blocks
-                .iter()
-                .filter_map(|&i| self.translated_blocks.get(i))
-                .map(|b| b.translated_text.as_str())
-                .collect::<Vec<_>>()
-                .join("\n");
-            return if joined.is_empty() {
-                None
-            } else {
-                Some(joined)
-            };
+        if self.show_translated {
+            if let Some((a, b)) = self.trans_sel_range {
+                let txt = extract_selected_text(&self.trans_glyphs, a, b);
+                if !txt.is_empty() {
+                    return Some(txt);
+                }
+            }
+            if !self.selected_translated_blocks.is_empty() {
+                let joined = self
+                    .selected_translated_blocks
+                    .iter()
+                    .filter_map(|&i| self.translated_blocks.get(i))
+                    .map(|b| b.translated_text.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                return if joined.is_empty() {
+                    None
+                } else {
+                    Some(joined)
+                };
+            }
+        }
+        if let Some((a, b)) = self.ocr_sel_range {
+            let txt = extract_selected_text(&self.ocr_glyphs, a, b);
+            if !txt.is_empty() {
+                return Some(txt);
+            }
         }
         if !self.selected_ocr_lines.is_empty() {
             if let Some(ref ocr) = self.ocr_doc {
@@ -337,14 +581,43 @@ impl PinDocument {
         None
     }
 
+    /// 返回当前划选中的字符数。
+    pub fn selected_char_count(&self) -> usize {
+        self.selected_text().map_or(0, |s| s.chars().count())
+    }
+
+    /// 返回原图逐字选区的连续行高亮矩形列表（位于 `base_image` 坐标系）。
+    pub fn active_ocr_selected_rects(&self) -> Vec<RectPx> {
+        if let Some((a, b)) = self.ocr_sel_range {
+            return selected_line_rects(&self.ocr_glyphs, a, b);
+        }
+        if !self.selected_ocr_lines.is_empty() {
+            if let Some(ref ocr) = self.ocr_doc {
+                return self
+                    .selected_ocr_lines
+                    .iter()
+                    .filter_map(|&i| ocr.lines.get(i).map(|l| l.rect_px))
+                    .collect();
+            }
+        }
+        Vec::new()
+    }
+
+    /// 返回译图逐字选区的连续行高亮矩形列表（位于 `trans_orientation` 排版坐标系）。
+    pub fn active_trans_selected_rects(&self) -> Vec<RectPx> {
+        if let Some((a, b)) = self.trans_sel_range {
+            return selected_line_rects(&self.trans_glyphs, a, b);
+        }
+        Vec::new()
+    }
+
     /// 切换原图/译图对比（`Tab` 键）。
     pub fn toggle_translated_layer(&mut self) -> bool {
-        if self.translated_blocks.is_empty() {
+        if self.translated_blocks.is_empty() && self.trans_glyphs.is_empty() {
             return false;
         }
         self.show_translated = !self.show_translated;
-        self.selected_ocr_lines.clear();
-        self.selected_translated_blocks.clear();
+        self.clear_text_selection();
         true
     }
 
@@ -357,7 +630,7 @@ impl PinDocument {
             &self.annotations.recognition_image(&self.base_image),
             "auto",
         )?;
-        self.ocr_doc = Some(doc);
+        self.set_ocr_doc(Some(doc));
         Ok(true)
     }
 }
@@ -868,5 +1141,161 @@ mod tests {
         );
         doc.display_image = BgraImage::new_solid(200, 100, 255, 255, 255, 255).into();
         assert_eq!(doc.window_pixel_size(), (400, 200));
+    }
+
+    #[test]
+    fn test_pin_transform_base_to_oriented_roundtrip_all_16_poses() {
+        let (w, h) = (240u32, 130u32);
+        let (bx, by) = (73.5_f32, 41.25_f32);
+        for turns in 0..4u8 {
+            for flip_h in [false, true] {
+                for flip_v in [false, true] {
+                    let tf = PinTransform {
+                        rotation_quarter_turns: turns,
+                        flip_h,
+                        flip_v,
+                        ..Default::default()
+                    };
+                    let (ox, oy) = tf.base_to_oriented_px(bx, by, w, h);
+                    let (rx, ry) = tf.view_to_base_px(ox, oy, w, h);
+                    assert!(
+                        (rx - bx).abs() < 1e-4 && (ry - by).abs() < 1e-4,
+                        "pose turns={turns} fh={flip_h} fv={flip_v} got ({rx},{ry})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_pin_free_glyph_selection_partial_reverse_multiline_and_double_click() {
+        let mut doc = PinDocument::new(
+            PinId(10),
+            BgraImage::new_solid(360, 160, 255, 255, 255, 255),
+            PointPx::new(0, 0),
+        );
+        doc.set_ocr_doc(Some(OcrDocument {
+            lines: vec![
+                OcrLine {
+                    rect_px: RectPx::new(20, 20, 180, 44),
+                    text: "Hello World".to_string(),
+                    words: vec![
+                        OcrWord {
+                            rect_px: RectPx::new(20, 20, 90, 44),
+                            text: "Hello".to_string(),
+                        },
+                        OcrWord {
+                            rect_px: RectPx::new(100, 20, 180, 44),
+                            text: "World".to_string(),
+                        },
+                    ],
+                },
+                OcrLine {
+                    rect_px: RectPx::new(20, 64, 170, 90),
+                    text: "你好世界工具".to_string(),
+                    words: vec![OcrWord {
+                        rect_px: RectPx::new(20, 64, 170, 90),
+                        text: "你好世界工具".to_string(),
+                    }],
+                },
+            ],
+            blocks: vec![],
+            detected_language: Some("zh-Hans".to_string()),
+        }));
+        assert_eq!(doc.ocr_glyphs.len(), 16);
+
+        // 普通模式下，空白区不抢拖窗；开启自由划选模式后整窗划选；Alt 强制拖窗
+        assert_eq!(doc.hit_zone(300.0, 130.0, false), PinHitZone::DragWindow);
+        doc.text_select_mode = true;
+        assert_eq!(doc.hit_zone(300.0, 130.0, false), PinHitZone::SelectText);
+        assert_eq!(doc.hit_zone(300.0, 130.0, true), PinHitZone::DragWindow);
+        doc.text_select_mode = false;
+
+        // 1. 行内自由局部划选："World"（正向与反向）
+        let w_start = doc.ocr_glyphs[5].rect_px;
+        let w_end = doc.ocr_glyphs[9].rect_px;
+        assert!(doc.begin_glyph_selection(
+            (w_start.left + w_start.right) as f32 * 0.5,
+            (w_start.top + w_start.bottom) as f32 * 0.5,
+        ));
+        assert!(doc.update_glyph_selection(
+            (w_end.left + w_end.right) as f32 * 0.5,
+            (w_end.top + w_end.bottom) as f32 * 0.5,
+        ));
+        assert_eq!(doc.selected_text().as_deref(), Some("World"));
+        assert_eq!(doc.active_ocr_selected_rects().len(), 1);
+
+        // 反向拖选：从第二行“界”拖到第一行“W”
+        let g_jie = doc.ocr_glyphs[13].rect_px;
+        assert!(doc.begin_glyph_selection(
+            (g_jie.left + g_jie.right) as f32 * 0.5,
+            (g_jie.top + g_jie.bottom) as f32 * 0.5,
+        ));
+        assert!(doc.update_glyph_selection(
+            (w_start.left + w_start.right) as f32 * 0.5,
+            (w_start.top + w_start.bottom) as f32 * 0.5,
+        ));
+        assert_eq!(doc.selected_text().as_deref(), Some("World\n你好世界"));
+        assert_eq!(doc.active_ocr_selected_rects().len(), 2);
+
+        // 双击第二行某字选中整行；双击空白处返回 None
+        assert_eq!(
+            doc.select_line_at_view_point(
+                (g_jie.left + g_jie.right) as f32 * 0.5,
+                (g_jie.top + g_jie.bottom) as f32 * 0.5,
+            )
+            .as_deref(),
+            Some("你好世界工具")
+        );
+        assert!(doc.select_line_at_view_point(320.0, 140.0).is_none());
+
+        // Ctrl+A 全选全部文字 & 清除选区
+        assert_eq!(
+            doc.select_all_text().as_deref(),
+            Some("Hello World\n你好世界工具")
+        );
+        assert!(doc.clear_text_selection());
+        assert_eq!(doc.selected_text(), None);
+    }
+
+    #[test]
+    fn test_pin_translated_glyph_selection_with_rotation_and_flip() {
+        use crate::translate::overlay_layout::layout_translation_overlay;
+        let base = BgraImage::new_solid(320, 160, 255, 255, 255, 255);
+        let mut doc = PinDocument::new(PinId(11), base.clone(), PointPx::new(0, 0));
+        let blocks = vec![OcrBlock {
+            id: 0,
+            rect_px: RectPx::new(20, 20, 220, 52),
+            text: "Hello World".to_string(),
+            line_indices: vec![0],
+        }];
+        let layouts = layout_translation_overlay(&base, &blocks, &["你好世界工具".to_string()]);
+        let orientation = PinTransform {
+            rotation_quarter_turns: 1,
+            flip_h: true,
+            ..Default::default()
+        };
+        doc.transform = orientation;
+        doc.set_translation_layouts(&layouts, orientation);
+        doc.show_translated = true;
+        assert_eq!(doc.trans_glyphs.len(), 6);
+
+        // 将排版坐标系下的第 2、3 个字（“世界”）映回当前旋转/翻转后的视图坐标，再执行自由划选
+        let g_shi = doc.trans_glyphs[2].rect_px;
+        let g_jie = doc.trans_glyphs[3].rect_px;
+        let (sx, sy) = (
+            (g_shi.left + g_shi.right) as f32 * 0.5,
+            (g_shi.top + g_shi.bottom) as f32 * 0.5,
+        );
+        let (ex, ey) = (
+            (g_jie.left + g_jie.right) as f32 * 0.5,
+            (g_jie.top + g_jie.bottom) as f32 * 0.5,
+        );
+        // 因 doc.transform == orientation 且 scale=1.0，oriented 坐标即为当前视图坐标
+        assert_eq!(doc.hit_zone(sx, sy, false), PinHitZone::SelectText);
+        assert!(doc.begin_glyph_selection(sx, sy));
+        assert!(doc.update_glyph_selection(ex, ey));
+        assert_eq!(doc.selected_text().as_deref(), Some("世界"));
+        assert_eq!(doc.active_trans_selected_rects().len(), 1);
     }
 }

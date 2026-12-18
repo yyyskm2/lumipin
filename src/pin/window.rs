@@ -154,12 +154,21 @@ pub struct PinWindowManager {
 struct PinMenuSnapshot {
     hwnd: HWND,
     has_layouts: bool,
+    selected_char_count: usize,
+    text_select_mode: bool,
     copy_label: &'static str,
     show_translated: bool,
     target_lang: String,
     editing_annotations: bool,
     click_through: bool,
     shadow_enabled: bool,
+}
+
+#[derive(Clone)]
+enum PinOcrAction {
+    Translate(String),
+    OcrAndCopy,
+    OcrForSelect,
 }
 
 thread_local! {
@@ -392,6 +401,13 @@ impl PinWindowManager {
             doc.translated_blocks
                 .retain(|b| !doc.annotations.overlaps_mask(b.rect_px));
         }
+        if doc.ocr_doc.is_some() && doc.ocr_glyphs.is_empty() {
+            let existing = doc.ocr_doc.take();
+            doc.set_ocr_doc(existing);
+        }
+        if !initial_layouts.is_empty() {
+            doc.set_translation_layouts(&initial_layouts, PinTransform::default());
+        }
         let cached_mask_sig = doc.annotations.mask_signature();
         let should_pre_ocr = cfg.pin_auto_local_ocr && doc.ocr_doc.is_none();
         let bg_image = if should_pre_ocr {
@@ -543,7 +559,15 @@ impl PinWindowManager {
                                         .map_or_else(|e| e, |_| "已复制识别文字".into()),
                                 );
                             }
-                            pin.doc.ocr_doc = Some(doc);
+                            let line_n = doc.lines.len();
+                            pin.doc.set_ocr_doc(Some(doc));
+                            if !copy && pin.doc.text_select_mode {
+                                pin.status_badge = Some(if line_n > 0 {
+                                    "自由划选模式 · 拖拽选字 · Ctrl+C 复制".into()
+                                } else {
+                                    "未检测到可选文字".into()
+                                });
+                            }
                             render_pin_window(pin, gpu);
                         }
                     }
@@ -563,9 +587,7 @@ impl PinWindowManager {
                         }
                         pin.target_lang = target_lang;
                         pin.orientation = orientation;
-                        pin.doc.selected_ocr_lines.clear();
-                        pin.doc.selected_translated_blocks.clear();
-                        pin.doc.ocr_doc = Some(ocr_doc);
+                        pin.doc.set_ocr_doc(Some(ocr_doc));
                         pin.overlay_layouts = layouts
                             .into_iter()
                             .filter(|l| {
@@ -577,12 +599,14 @@ impl PinWindowManager {
                                 ))
                             })
                             .collect();
+                        pin.doc
+                            .set_translation_layouts(&pin.overlay_layouts, orientation);
                         pin.doc.translated_blocks = blocks
                             .into_iter()
                             .filter(|b| !pin.doc.annotations.overlaps_mask(b.rect_px))
                             .collect();
                         pin.doc.show_translated = true;
-                        pin.status_badge = Some("译图 (Tab 对比原图)".to_string());
+                        pin.status_badge = Some("译图 · 拖拽自由划选译文 (Tab 对比)".to_string());
                         render_pin_window(pin, gpu);
                     }
                 }
@@ -719,11 +743,12 @@ impl PinWindowManager {
     }
 
     /// 只旋转识别快照。识别区域映回原文档，绘制时单独恢复译文方向。
-    fn trigger_pin_translate(&mut self, key: isize, cfg: &AppConfig, target_lang: String) {
+    fn trigger_pin_ocr_or_translate(&mut self, key: isize, cfg: &AppConfig, action: PinOcrAction) {
         let Some(pin) = self.pins.get_mut(&key) else {
             return;
         };
-        let copy = target_lang.is_empty();
+        let is_ocr_only = !matches!(action, PinOcrAction::Translate(_));
+        let copy = matches!(action, PinOcrAction::OcrAndCopy);
         let ticket = pin.requests.next();
         let request_id = ticket.1;
         let pin_id = pin.doc.id;
@@ -734,12 +759,12 @@ impl PinWindowManager {
         let cfg = cfg.clone();
         let tx = self.async_tx.clone();
         let host = self.host_hwnd.0 as isize;
-        let queue = if copy { &OCR } else { &TRANSLATE };
+        let queue = if is_ocr_only { &OCR } else { &TRANSLATE };
         pin.status_badge = Some(
-            if copy {
-                "正在取字…"
-            } else {
-                "正在翻译…"
+            match action {
+                PinOcrAction::OcrAndCopy => "正在取字…",
+                PinOcrAction::OcrForSelect => "正在识别文字以供划选…",
+                PinOcrAction::Translate(_) => "正在翻译…",
             }
             .into(),
         );
@@ -771,32 +796,34 @@ impl PinWindowManager {
                     }
                 }
                 let texts: Vec<_> = doc.blocks.iter().map(|b| b.text.clone()).collect();
-                let layouts = if copy {
-                    if doc.full_text().trim().is_empty() {
-                        return Err("未检测到文字".into());
+                let target_lang = match action {
+                    PinOcrAction::Translate(lang) => lang,
+                    PinOcrAction::OcrAndCopy | PinOcrAction::OcrForSelect => {
+                        for b in &mut doc.blocks {
+                            b.rect_px = back(b.rect_px);
+                        }
+                        if copy && doc.full_text().trim().is_empty() {
+                            return Err("未检测到文字".into());
+                        }
+                        return Ok(PinAsyncEvent::LocalOcrReady {
+                            pin_id,
+                            request_id,
+                            doc,
+                            copy,
+                        });
                     }
-                    Vec::new()
-                } else {
-                    if texts.is_empty() {
-                        return Err("未检测到文字".into());
-                    }
-                    let mut disp =
-                        TranslateDispatcher::new_shared(Arc::new(CurrentTransport(ticket.clone())));
-                    let rid = disp.next_request_id();
-                    let out =
-                        disp.translate_blocks(rid, &texts, &cfg.source_lang, &target_lang, &cfg)?;
-                    layout_translation_overlay(&base, &doc.blocks, &out.translations)
                 };
+                if texts.is_empty() {
+                    return Err("未检测到文字".into());
+                }
+                let mut disp =
+                    TranslateDispatcher::new_shared(Arc::new(CurrentTransport(ticket.clone())));
+                let rid = disp.next_request_id();
+                let out =
+                    disp.translate_blocks(rid, &texts, &cfg.source_lang, &target_lang, &cfg)?;
+                let layouts = layout_translation_overlay(&base, &doc.blocks, &out.translations);
                 for b in &mut doc.blocks {
                     b.rect_px = back(b.rect_px);
-                }
-                if copy {
-                    return Ok(PinAsyncEvent::LocalOcrReady {
-                        pin_id,
-                        request_id,
-                        doc,
-                        copy,
-                    });
                 }
                 let blocks = layouts
                     .iter()
@@ -829,6 +856,35 @@ impl PinWindowManager {
             }
         }) {
             pin.status_badge = Some(e);
+        }
+    }
+
+    fn toggle_text_select_mode(&mut self, key: isize, gpu: &SharedGpu, cfg: &AppConfig) {
+        let mut need_ocr = false;
+        if let Some(pin) = self.pins.get_mut(&key) {
+            if pin.doc.transform.collapsed {
+                return;
+            }
+            pin.doc.text_select_mode = !pin.doc.text_select_mode;
+            if pin.doc.text_select_mode {
+                commit_pin_text(pin);
+                pin.doc.editing_annotations = false;
+                if !pin.doc.has_selectable_text() && !pin.doc.show_translated {
+                    need_ocr = true;
+                } else {
+                    pin.status_badge =
+                        Some("自由划选模式 · 拖拽选字 · Alt+左键拖窗 · Esc 退出".into());
+                }
+            } else {
+                pin.doc.clear_text_selection();
+                pin.status_badge = None;
+            }
+        }
+        if need_ocr {
+            self.trigger_pin_ocr_or_translate(key, cfg, PinOcrAction::OcrForSelect);
+        }
+        if let Some(pin) = self.pins.get(&key) {
+            render_pin_window(pin, gpu);
         }
     }
 }
@@ -940,11 +996,12 @@ fn rebuild_mosaiced_bitmap(pin: &mut LivePinWindow) {
     }
     pin.cached_mask_sig = sig;
     pin.requests.cancel();
-    pin.doc.ocr_doc = None;
+    pin.doc.set_ocr_doc(None);
+    pin.doc
+        .set_translation_layouts(&[], PinTransform::default());
     pin.doc.show_translated = false;
     pin.doc.translated_blocks.clear();
-    pin.doc.selected_ocr_lines.clear();
-    pin.doc.selected_translated_blocks.clear();
+    pin.doc.clear_text_selection();
     pin.overlay_layouts.clear();
     pin.status_badge = None;
     if !pin.doc.annotations.has_masks() {
@@ -971,11 +1028,42 @@ fn rebuild_mosaiced_bitmap(pin: &mut LivePinWindow) {
             .ok();
 }
 
+unsafe fn draw_selection_highlight_rects(
+    dc: &windows::Win32::Graphics::Direct2D::ID2D1DeviceContext,
+    rects: &[RectPx],
+) {
+    if rects.is_empty() {
+        return;
+    }
+    let hi = rgba(37, 99, 235, 0.34);
+    let bd = rgba(37, 99, 235, 0.88);
+    if let (Ok(hb), Ok(bb)) = (
+        dc.CreateSolidColorBrush(&hi, None),
+        dc.CreateSolidColorBrush(&bd, None),
+    ) {
+        for &r in rects {
+            let rr = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: r.left as f32 - 1.0,
+                    top: r.top as f32 - 1.0,
+                    right: r.right as f32 + 1.0,
+                    bottom: r.bottom as f32 + 1.0,
+                },
+                radiusX: 3.0,
+                radiusY: 3.0,
+            };
+            dc.FillRoundedRectangle(&rr, &hb);
+            dc.DrawRoundedRectangle(&rr, &bb, 1.0, None);
+        }
+    }
+}
+
 fn draw_pin_translation(
     pin: &LivePinWindow,
     gpu: &SharedGpu,
     dc: &windows::Win32::Graphics::Direct2D::ID2D1DeviceContext,
     selected: &[usize],
+    draw_interactive_selection: bool,
 ) {
     let tf = pin.orientation;
     let (w, h) = (pin.doc.base_image.width, pin.doc.base_image.height);
@@ -995,6 +1083,29 @@ fn draw_pin_translation(
         dc.GetTransform(&mut old);
         dc.SetTransform(&(inv * old));
         draw_translation_overlay_d2d(dc, &gpu.dwrite_factory, &pin.overlay_layouts, selected);
+        if draw_interactive_selection {
+            if pin.doc.text_select_mode {
+                let hint_bd = rgba(37, 99, 235, 0.28);
+                if let Ok(sb) = dc.CreateSolidColorBrush(&hint_bd, None) {
+                    for l in &pin.overlay_layouts {
+                        let r = l.render_rect_px;
+                        dc.DrawRectangle(
+                            &D2D_RECT_F {
+                                left: r.left as f32,
+                                top: r.top as f32,
+                                right: r.right as f32,
+                                bottom: r.bottom as f32,
+                            },
+                            &sb,
+                            0.8,
+                            None,
+                        );
+                    }
+                }
+            }
+            let rects = pin.doc.active_trans_selected_rects();
+            draw_selection_highlight_rects(dc, &rects);
+        }
         dc.SetTransform(&old);
     }
 }
@@ -1014,7 +1125,7 @@ fn export_pin_final_image(pin: &LivePinWindow, gpu: &SharedGpu) -> Result<Arc<Bg
             &pin.doc.base_image,
             &pin.doc.annotations,
             |dc| {
-                draw_pin_translation(pin, gpu, dc, &[]);
+                draw_pin_translation(pin, gpu, dc, &[], false);
             },
         )?)
     };
@@ -1169,27 +1280,38 @@ fn render_pin_window(pin: &LivePinWindow, gpu: &SharedGpu) {
         dc.DrawBitmap(bmp_ref, Some(&img_rect), 1.0, interp, None, None);
 
         if pin.doc.show_translated && !pin.overlay_layouts.is_empty() {
-            draw_pin_translation(pin, gpu, dc, &pin.doc.selected_translated_blocks);
-        } else if !pin.doc.selected_ocr_lines.is_empty() {
-            if let Some(ref ocr) = pin.doc.ocr_doc {
-                let hi = rgba(37, 99, 235, 0.28);
-                if let Ok(hb) = dc.CreateSolidColorBrush(&hi, None) {
-                    for &idx in &pin.doc.selected_ocr_lines {
-                        if let Some(line) = ocr.lines.get(idx) {
+            draw_pin_translation(
+                pin,
+                gpu,
+                dc,
+                &pin.doc.selected_translated_blocks,
+                !tf.collapsed,
+            );
+        } else if !tf.collapsed {
+            if pin.doc.text_select_mode {
+                if let Some(ref ocr) = pin.doc.ocr_doc {
+                    let subtle_fill = rgba(37, 99, 235, 0.06);
+                    let subtle_bd = rgba(37, 99, 235, 0.28);
+                    if let (Ok(sf), Ok(sb)) = (
+                        dc.CreateSolidColorBrush(&subtle_fill, None),
+                        dc.CreateSolidColorBrush(&subtle_bd, None),
+                    ) {
+                        for line in &ocr.lines {
                             let r = line.rect_px;
-                            dc.FillRectangle(
-                                &D2D_RECT_F {
-                                    left: r.left as f32,
-                                    top: r.top as f32,
-                                    right: r.right as f32,
-                                    bottom: r.bottom as f32,
-                                },
-                                &hb,
-                            );
+                            let rc = D2D_RECT_F {
+                                left: r.left as f32,
+                                top: r.top as f32,
+                                right: r.right as f32,
+                                bottom: r.bottom as f32,
+                            };
+                            dc.FillRectangle(&rc, &sf);
+                            dc.DrawRectangle(&rc, &sb, 0.8, None);
                         }
                     }
                 }
             }
+            let rects = pin.doc.active_ocr_selected_rects();
+            draw_selection_highlight_rects(dc, &rects);
         }
 
         let preview = build_pin_preview_annotation(pin);
@@ -1407,9 +1529,30 @@ fn show_pin_context_menu(snap: &PinMenuSnapshot) -> i32 {
                 let w = to_wide_null(label);
                 let _ = AppendMenuW(hmenu, flags, id, PCWSTR(w.as_ptr()));
             };
+        if snap.selected_char_count > 0 {
+            add(
+                200,
+                &format!("复制选中文字 ({} 字)\tCtrl+C", snap.selected_char_count),
+                MF_STRING,
+            );
+            let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+        }
         add(201, "复制图像 (Ctrl+C)", MF_STRING);
         add(202, "保存图片... (Ctrl+S)", MF_STRING);
         add(203, snap.copy_label, MF_STRING);
+        add(
+            214,
+            if snap.text_select_mode {
+                "退出自由划选文字模式 (T)"
+            } else {
+                "自由划选文字模式 (T)"
+            },
+            if snap.text_select_mode {
+                MF_STRING | MF_CHECKED
+            } else {
+                MF_STRING
+            },
+        );
         let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
         add(204, "原位翻译当前贴图", MF_STRING);
         if snap.has_layouts {
@@ -1718,6 +1861,8 @@ unsafe extern "system" fn pin_wnd_proc(
                 mgr.pins.get(&key).map(|pin| PinMenuSnapshot {
                     hwnd: pin.hwnd,
                     has_layouts: !pin.overlay_layouts.is_empty(),
+                    selected_char_count: pin.doc.selected_char_count(),
+                    text_select_mode: pin.doc.text_select_mode,
                     copy_label: if pin.doc.show_translated && !pin.doc.translated_blocks.is_empty()
                     {
                         "复制全部译文"
@@ -1753,6 +1898,18 @@ unsafe extern "system" fn pin_wnd_proc(
 
             let mgr = &mut *mgr_ptr;
             match cmd {
+                200 => {
+                    if let Some(pin) = mgr.pins.get_mut(&key) {
+                        if let Some(sel) = pin.doc.selected_text() {
+                            let cnt = sel.chars().count();
+                            pin.status_badge = Some(
+                                copy_text_to_clipboard(hwnd, &sel)
+                                    .map_or_else(|e| e, |_| format!("已复制选中文字（{cnt} 字）")),
+                            );
+                            render_pin_window(pin, gpu);
+                        }
+                    }
+                }
                 201 => {
                     if let Some(pin) = mgr.pins.get_mut(&key) {
                         pin.status_badge = Some(
@@ -1784,7 +1941,7 @@ unsafe extern "system" fn pin_wnd_proc(
                                     .map_or_else(|e| e, |_| "已复制文字".into()),
                             );
                         } else {
-                            mgr.trigger_pin_translate(key, cfg, String::new());
+                            mgr.trigger_pin_ocr_or_translate(key, cfg, PinOcrAction::OcrAndCopy);
                         }
                         if let Some(p) = mgr.pins.get(&key) {
                             render_pin_window(p, gpu);
@@ -1797,7 +1954,7 @@ unsafe extern "system" fn pin_wnd_proc(
                         .get(&key)
                         .map(|p| p.target_lang.clone())
                         .unwrap_or_else(|| cfg.target_lang.clone());
-                    mgr.trigger_pin_translate(key, cfg, lang);
+                    mgr.trigger_pin_ocr_or_translate(key, cfg, PinOcrAction::Translate(lang));
                     if let Some(pin) = mgr.pins.get(&key) {
                         render_pin_window(pin, gpu);
                     }
@@ -1816,6 +1973,10 @@ unsafe extern "system" fn pin_wnd_proc(
                 206 => {
                     if let Some(pin) = mgr.pins.get_mut(&key) {
                         pin.doc.editing_annotations = !pin.doc.editing_annotations;
+                        if pin.doc.editing_annotations {
+                            pin.doc.text_select_mode = false;
+                            pin.doc.clear_text_selection();
+                        }
                         pin.status_badge = if pin.doc.editing_annotations {
                             Some("二次标注 · 1–9 选工具 · 滚轮调大小 · Esc 退出".to_string())
                         } else {
@@ -1823,6 +1984,9 @@ unsafe extern "system" fn pin_wnd_proc(
                         };
                         render_pin_window(pin, gpu);
                     }
+                }
+                214 => {
+                    mgr.toggle_text_select_mode(key, gpu, cfg);
                 }
                 207 => {
                     if let Some(pin) = mgr.pins.get_mut(&key) {
@@ -1872,7 +2036,11 @@ unsafe extern "system" fn pin_wnd_proc(
                 213 => mgr.close_pin(key, gpu),
                 c if c >= 400 && (c - 400) < TARGET_LANGUAGES.len() as i32 => {
                     let (code, _) = TARGET_LANGUAGES[(c - 400) as usize];
-                    mgr.trigger_pin_translate(key, cfg, code.to_string());
+                    mgr.trigger_pin_ocr_or_translate(
+                        key,
+                        cfg,
+                        PinOcrAction::Translate(code.to_string()),
+                    );
                     if let Some(pin) = mgr.pins.get(&key) {
                         render_pin_window(pin, gpu);
                     }
@@ -1903,9 +2071,25 @@ unsafe extern "system" fn pin_wnd_proc(
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_LBUTTONDBLCLK => {
+            let (vx, vy) = lparam_xy(lparam);
             let mgr = &mut *mgr_ptr;
             if let Some(pin) = mgr.pins.get_mut(&key) {
+                if !pin.doc.transform.collapsed
+                    && !pin.doc.editing_annotations
+                    && !is_key_down(VK_MENU.0)
+                {
+                    if let Some(line_txt) = pin.doc.select_line_at_view_point(vx, vy) {
+                        let cnt = line_txt.chars().count();
+                        pin.status_badge = Some(
+                            copy_text_to_clipboard(hwnd, &line_txt)
+                                .map_or_else(|e| e, |_| format!("已复制该行文字（{cnt} 字）")),
+                        );
+                        render_pin_window(pin, gpu);
+                        return LRESULT(0);
+                    }
+                }
                 pin.doc.transform.collapsed = !pin.doc.transform.collapsed;
+                pin.doc.clear_text_selection();
                 pin.status_badge = None;
                 sync_pin_window_geometry(pin, None);
                 render_pin_window(pin, gpu);
@@ -1918,11 +2102,14 @@ unsafe extern "system" fn pin_wnd_proc(
             if let Some(pin) = mgr.pins.get_mut(&key) {
                 commit_pin_text(pin);
                 pin.focused = true;
-                render_pin_window(pin, gpu);
                 let zone = pin.doc.hit_zone(vx, vy, is_key_down(VK_MENU.0));
                 let _ = SetCapture(hwnd);
                 match zone {
                     PinHitZone::DragWindow => {
+                        if pin.doc.clear_text_selection() {
+                            pin.status_badge = None;
+                        }
+                        render_pin_window(pin, gpu);
                         pin.dragging_window = true;
                         let mut pt = POINT::default();
                         let _ = GetCursorPos(&mut pt);
@@ -1933,10 +2120,11 @@ unsafe extern "system" fn pin_wnd_proc(
                         pin.selecting_text = true;
                         pin.sel_start_view = (vx, vy);
                         pin.sel_curr_view = (vx, vy);
-                        pin.doc.select_text_in_view_rect(vx, vy, vx + 2.0, vy + 2.0);
+                        pin.doc.begin_glyph_selection(vx, vy);
                         render_pin_window(pin, gpu);
                     }
                     PinHitZone::EditAnnotation => {
+                        render_pin_window(pin, gpu);
                         let (bx, by) = pin.doc.transform.view_to_base_px(
                             vx,
                             vy,
@@ -2011,13 +2199,9 @@ unsafe extern "system" fn pin_wnd_proc(
                     }
                 } else if pin.selecting_text {
                     pin.sel_curr_view = (vx, vy);
-                    pin.doc.select_text_in_view_rect(
-                        pin.sel_start_view.0,
-                        pin.sel_start_view.1,
-                        vx,
-                        vy,
-                    );
-                    render_pin_window(pin, gpu);
+                    if pin.doc.update_glyph_selection(vx, vy) {
+                        render_pin_window(pin, gpu);
+                    }
                 } else if pin.drawing_annotation {
                     let (bx, by) = pin.doc.transform.view_to_base_px(
                         vx,
@@ -2040,12 +2224,22 @@ unsafe extern "system" fn pin_wnd_proc(
                 pin.dragging_window = false;
                 if pin.selecting_text {
                     pin.selecting_text = false;
-                    pin.doc.select_text_in_view_rect(
-                        pin.sel_start_view.0,
-                        pin.sel_start_view.1,
-                        vx,
-                        vy,
-                    );
+                    pin.doc.update_glyph_selection(vx, vy);
+                    let drag_dist = (vx - pin.sel_start_view.0).hypot(vy - pin.sel_start_view.1);
+                    let single_click_only = drag_dist < 3.0
+                        && pin.doc.ocr_sel_range.is_none_or(|(a, b)| a == b)
+                        && pin.doc.trans_sel_range.is_none_or(|(a, b)| a == b);
+                    if single_click_only {
+                        pin.doc.clear_text_selection();
+                        if !pin.doc.text_select_mode {
+                            pin.status_badge = None;
+                        }
+                    } else {
+                        let cnt = pin.doc.selected_char_count();
+                        if cnt > 0 {
+                            pin.status_badge = Some(format!("已选 {cnt} 字 · Ctrl+C 复制"));
+                        }
+                    }
                     render_pin_window(pin, gpu);
                 }
                 if pin.drawing_annotation {
@@ -2154,9 +2348,22 @@ unsafe extern "system" fn pin_wnd_proc(
             }
             let mgr = &mut *mgr_ptr;
             if vk == VK_ESCAPE.0 as u32 {
-                let exit_edit = mgr.pins.get_mut(&key).is_some_and(|p| {
+                let handled = mgr.pins.get_mut(&key).is_some_and(|p| {
                     if p.doc.editing_annotations {
                         p.doc.editing_annotations = false;
+                        p.status_badge = None;
+                        render_pin_window(p, gpu);
+                        true
+                    } else if p.doc.clear_text_selection() {
+                        p.status_badge = if p.doc.text_select_mode {
+                            Some("自由划选模式 · 拖拽选字 · Esc 退出".into())
+                        } else {
+                            None
+                        };
+                        render_pin_window(p, gpu);
+                        true
+                    } else if p.doc.text_select_mode {
+                        p.doc.text_select_mode = false;
                         p.status_badge = None;
                         render_pin_window(p, gpu);
                         true
@@ -2164,7 +2371,7 @@ unsafe extern "system" fn pin_wnd_proc(
                         false
                     }
                 });
-                if !exit_edit {
+                if !handled {
                     mgr.close_pin(key, gpu);
                 }
                 return LRESULT(0);
@@ -2190,12 +2397,35 @@ unsafe extern "system" fn pin_wnd_proc(
                 }
                 return LRESULT(0);
             }
+            if ctrl && vk == b'A' as u32 {
+                if let Some(pin) = mgr.pins.get_mut(&key) {
+                    if !pin.doc.transform.collapsed && !pin.doc.editing_annotations {
+                        if let Some(all) = pin.doc.select_all_text() {
+                            let cnt = all.chars().count();
+                            pin.status_badge = Some(format!("已全选 {cnt} 字 · Ctrl+C 复制"));
+                            render_pin_window(pin, gpu);
+                        }
+                    }
+                }
+                return LRESULT(0);
+            }
+            if !ctrl && vk == b'T' as u32 {
+                if mgr
+                    .pins
+                    .get(&key)
+                    .is_some_and(|p| !p.doc.transform.collapsed && !p.doc.editing_annotations)
+                {
+                    mgr.toggle_text_select_mode(key, gpu, cfg);
+                }
+                return LRESULT(0);
+            }
             if ctrl && vk == b'C' as u32 {
                 if let Some(pin) = mgr.pins.get_mut(&key) {
                     if let Some(sel) = pin.doc.selected_text() {
+                        let cnt = sel.chars().count();
                         pin.status_badge = Some(
                             copy_text_to_clipboard(hwnd, &sel)
-                                .map_or_else(|e| e, |_| "已复制划选文字".into()),
+                                .map_or_else(|e| e, |_| format!("已复制选中文字（{cnt} 字）")),
                         );
                     } else {
                         pin.status_badge = Some(
@@ -2426,5 +2656,118 @@ mod tests {
         }
         std::fs::remove_file(&paths[0]).unwrap();
         std::fs::remove_dir(tmp).unwrap();
+    }
+
+    #[test]
+    #[ignore = "使用隐藏的 Win32 贴图窗口测试自由划选文字手势，不修改用户剪贴板"]
+    fn native_pin_free_text_selection_gestures() {
+        use crate::ocr::{OcrLine, OcrWord};
+        use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, HWND_MESSAGE};
+        let gpu = SharedGpu::new().unwrap();
+        let tmp = std::env::temp_dir().join(format!("lumipin-pinsel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir(&tmp).unwrap();
+        let cfg = AppConfig {
+            last_save_dir: tmp.to_string_lossy().into_owned(),
+            pin_auto_local_ocr: false,
+            ..Default::default()
+        };
+        let host = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                windows::core::w!("STATIC"),
+                PCWSTR::null(),
+                Default::default(),
+                0,
+                0,
+                0,
+                0,
+                HWND_MESSAGE,
+                None,
+                None,
+                None,
+            )
+        }
+        .unwrap();
+        let mut mgr = PinWindowManager::new(host);
+        let mut doc = PinDocument::new(
+            PinId(0),
+            BgraImage::new_solid(320, 180, 255, 255, 255, 255),
+            PointPx::new(0, 0),
+        );
+        doc.set_ocr_doc(Some(OcrDocument {
+            lines: vec![OcrLine {
+                rect_px: RectPx::new(20, 24, 200, 52),
+                text: "你好世界测试".to_string(),
+                words: vec![OcrWord {
+                    rect_px: RectPx::new(20, 24, 200, 52),
+                    text: "你好世界测试".to_string(),
+                }],
+            }],
+            blocks: vec![],
+            detected_language: Some("zh-Hans".to_string()),
+        }));
+        mgr.spawn_pin(&gpu, &cfg, doc, Vec::new()).unwrap();
+        IO.flush();
+        let mut saved = Vec::new();
+        mgr.drain_async_events(&gpu, |r| saved.push(r.unwrap()));
+        let key = mgr.active_hwnds()[0];
+        let h = mgr.pins[&key].hwnd;
+        let send = |mgr: &mut PinWindowManager, msg, wp, lp| {
+            mgr.bind_thread_context(&gpu, &cfg);
+            unsafe {
+                SendMessageW(h, msg, WPARAM(wp), LPARAM(lp));
+            }
+            PinWindowManager::unbind_thread_context();
+        };
+
+        // 1. 在“世界”两个字上拖拽划选
+        let g_shi = mgr.pins[&key].doc.ocr_glyphs[2].rect_px;
+        let g_jie = mgr.pins[&key].doc.ocr_glyphs[3].rect_px;
+        let (x0, y0) = (
+            (g_shi.left + g_shi.right) / 2,
+            (g_shi.top + g_shi.bottom) / 2,
+        );
+        let (x1, y1) = (
+            (g_jie.left + g_jie.right) / 2,
+            (g_jie.top + g_jie.bottom) / 2,
+        );
+        send(&mut mgr, WM_LBUTTONDOWN, 0, ((y0 << 16) | x0) as isize);
+        send(&mut mgr, WM_MOUSEMOVE, 0, ((y1 << 16) | x1) as isize);
+        send(&mut mgr, WM_LBUTTONUP, 0, ((y1 << 16) | x1) as isize);
+        assert_eq!(mgr.pins[&key].doc.selected_text().as_deref(), Some("世界"));
+        assert!(mgr.pins[&key]
+            .status_badge
+            .as_deref()
+            .is_some_and(|s| s.contains("已选 2 字")));
+
+        // 2. 按 T 进入自由划选模式，再按 Esc 分级退出：先清选区 -> 再退模式 -> 不关闭贴图
+        send(&mut mgr, WM_KEYDOWN, b'T' as usize, 0);
+        assert!(mgr.pins[&key].doc.text_select_mode);
+        send(&mut mgr, WM_KEYDOWN, VK_ESCAPE.0 as usize, 0);
+        assert_eq!(mgr.active_count(), 1);
+        assert_eq!(mgr.pins[&key].doc.selected_text(), None);
+        assert!(mgr.pins[&key].doc.text_select_mode);
+        send(&mut mgr, WM_KEYDOWN, VK_ESCAPE.0 as usize, 0);
+        assert_eq!(mgr.active_count(), 1);
+        assert!(!mgr.pins[&key].doc.text_select_mode);
+
+        // 3. 空白处双击折叠并还原
+        send(&mut mgr, WM_LBUTTONDBLCLK, 0, ((150 << 16) | 280) as isize);
+        assert!(mgr.pins[&key].doc.transform.collapsed);
+        send(&mut mgr, WM_LBUTTONDBLCLK, 0, ((20 << 16) | 20) as isize);
+        assert!(!mgr.pins[&key].doc.transform.collapsed);
+
+        // 4. 再按 Esc 关闭贴图
+        send(&mut mgr, WM_KEYDOWN, VK_ESCAPE.0 as usize, 0);
+        assert_eq!(mgr.active_count(), 0);
+
+        unsafe {
+            DestroyWindow(host).unwrap();
+        }
+        for p in saved {
+            let _ = std::fs::remove_file(p);
+        }
+        let _ = std::fs::remove_dir_all(tmp);
     }
 }

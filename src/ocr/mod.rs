@@ -157,6 +157,48 @@ fn push_word_glyphs(
     }
 }
 
+/// 仅在字符包围盒轻柔容差（±`pad_px`）内或同行相邻字符词缝内直接命中，供贴图悬停光标与“不抢空白处拖窗”的起手判定。
+pub fn hit_test_glyph_direct(
+    glyphs: &[OcrSelectableGlyph],
+    pt: PointPx,
+    pad_px: i32,
+) -> Option<usize> {
+    if glyphs.is_empty() {
+        return None;
+    }
+    let pad = pad_px.max(0);
+    for (i, g) in glyphs.iter().enumerate() {
+        if pt.x >= g.rect_px.left - pad
+            && pt.x <= g.rect_px.right + pad
+            && pt.y >= g.rect_px.top - pad
+            && pt.y <= g.rect_px.bottom + pad
+        {
+            return Some(i);
+        }
+    }
+    // 兼容英文词间小空隙（同一视觉行相邻两字之间 ±pad 垂直范围内）
+    for pair in glyphs.windows(2).enumerate() {
+        let (i, win) = pair;
+        let (a, b) = (&win[0], &win[1]);
+        if a.line_idx == b.line_idx && b.rect_px.left > a.rect_px.right {
+            let gap = b.rect_px.left - a.rect_px.right;
+            let top = a.rect_px.top.min(b.rect_px.top) - pad;
+            let bot = a.rect_px.bottom.max(b.rect_px.bottom) + pad;
+            if gap <= 24
+                && pt.y >= top
+                && pt.y <= bot
+                && pt.x >= a.rect_px.right
+                && pt.x <= b.rect_px.left
+            {
+                let dist_a = pt.x - a.rect_px.right;
+                let dist_b = b.rect_px.left - pt.x;
+                return Some(if dist_a <= dist_b { i } else { i + 1 });
+            }
+        }
+    }
+    None
+}
+
 /// 命中光标下最贴合的字符索引（优先精确命中，其次同行就近吸附，再其次 ±18px 垂直容差就近吸附）。
 pub fn hit_test_glyph(glyphs: &[OcrSelectableGlyph], pt: PointPx) -> Option<usize> {
     if glyphs.is_empty() {
