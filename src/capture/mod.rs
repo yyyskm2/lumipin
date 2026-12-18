@@ -1,6 +1,7 @@
 //! 桌面瞬时冻结快照、局部高速抓帧（供滚动长截图）与专业取色器。
 
 pub mod detect;
+pub mod scroll;
 pub mod session;
 
 use crate::coords::{PointPx, RectPx, VirtualDesktop};

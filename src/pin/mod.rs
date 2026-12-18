@@ -1,5 +1,7 @@
 //! 贴图（Pin）核心文档模型、几何变换、划词防冲突判定、隐私安全本地预 OCR、剪贴板卡片与恢复历史管理。
 
+pub mod window;
+
 use crate::annotate::AnnotationDoc;
 use crate::coords::{PointPx, RectPx};
 use crate::ocr::{OcrBackend, OcrDocument};
