@@ -11,6 +11,7 @@ use windows::Win32::Security::Cryptography::{
 use windows::Win32::Storage::FileSystem::{
     MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
 };
+use windows::Win32::System::SystemInformation::GetLocalTime;
 
 /// OCR 引擎选择。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -144,6 +145,71 @@ impl DataPaths {
         let appdata = std::env::var_os("APPDATA").map(PathBuf::from);
         Self::resolve(&exe_dir, appdata.as_deref())
     }
+}
+
+/// 解析默认截屏下载目录（优先用户配置；其次若位于项目 `target/release` 或 `target/debug` 下则落在项目目录 `captures\`；否则优先 D 盘 `captures` / `D:\LumiPin_Captures`）。
+pub fn resolve_default_save_dir_with(
+    configured_dir: &str,
+    exe_dir: &Path,
+    d_drive_exists: bool,
+) -> PathBuf {
+    let trimmed = configured_dir.trim();
+    if !trimmed.is_empty() {
+        return PathBuf::from(trimmed);
+    }
+    // 若运行的是 cargo 构建产物 `<project>\target\release\lumipin.exe` 或 `target\debug`，直接落在 `<project>\captures`
+    if let Some(target_dir) = exe_dir.parent() {
+        let exe_name = exe_dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        let target_name = target_dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        if target_name.eq_ignore_ascii_case("target")
+            && (exe_name.eq_ignore_ascii_case("release") || exe_name.eq_ignore_ascii_case("debug"))
+        {
+            if let Some(project_root) = target_dir.parent() {
+                return project_root.join("captures");
+            }
+        }
+    }
+    let exe_str = exe_dir.to_string_lossy();
+    if exe_str.starts_with("D:\\") || exe_str.starts_with("d:\\") {
+        return exe_dir.join("captures");
+    }
+    if d_drive_exists {
+        return PathBuf::from(r"D:\LumiPin_Captures");
+    }
+    exe_dir.join("captures")
+}
+
+/// 运行时解析当前有效的默认一键保存目录。
+pub fn resolve_default_save_dir(configured_dir: &str) -> PathBuf {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .unwrap_or_else(|| PathBuf::from("."));
+    let d_exists = Path::new(r"D:\").exists();
+    resolve_default_save_dir_with(configured_dir, &exe_dir, d_exists)
+}
+
+/// 在目标目录下生成不重名的本地时间戳 PNG 文件路径（自动创建目录，格式 `LumiPin_YYYYMMDD_HHMMSS.png`）。
+pub fn next_capture_file_path(dir: &Path) -> Result<PathBuf, String> {
+    fs::create_dir_all(dir).map_err(|e| format!("创建保存目录失败 ({}): {e}", dir.display()))?;
+    let st = unsafe { GetLocalTime() };
+    let base = format!(
+        "LumiPin_{:04}{:02}{:02}_{:02}{:02}{:02}",
+        st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond
+    );
+    let mut candidate = dir.join(format!("{base}.png"));
+    let mut seq = 1u32;
+    while candidate.exists() && seq < 1000 {
+        candidate = dir.join(format!("{base}_{seq}.png"));
+        seq += 1;
+    }
+    Ok(candidate)
 }
 
 /// 使用 Windows 原生 DPAPI 加密当前用户密钥（输出 `dpapi:<base64>`）。
@@ -418,5 +484,23 @@ mod tests {
 
         let _ = fs::remove_dir_all(&exe_dir);
         let _ = fs::remove_dir_all(&appdata);
+    }
+
+    #[test]
+    fn test_default_save_dir_prefers_project_captures_and_d_drive() {
+        let proj_release = PathBuf::from(r"D:\Project\lumipin\target\release");
+        assert_eq!(
+            resolve_default_save_dir_with("", &proj_release, true),
+            PathBuf::from(r"D:\Project\lumipin\captures")
+        );
+        let c_dir = PathBuf::from(r"C:\Apps\LumiPin");
+        assert_eq!(
+            resolve_default_save_dir_with("", &c_dir, true),
+            PathBuf::from(r"D:\LumiPin_Captures")
+        );
+        assert_eq!(
+            resolve_default_save_dir_with(r"D:\MyShots", &c_dir, true),
+            PathBuf::from(r"D:\MyShots")
+        );
     }
 }

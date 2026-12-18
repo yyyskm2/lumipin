@@ -4,7 +4,7 @@ pub mod custom_vision;
 pub mod qrcode;
 pub mod winrt_ocr;
 
-use crate::coords::RectPx;
+use crate::coords::{PointPx, RectPx};
 use crate::win::clipboard::BgraImage;
 
 /// 单个识别词/字符包围盒（基于当前识别图像左上角物理像素）。
@@ -51,6 +51,230 @@ impl OcrDocument {
     pub fn is_empty(&self) -> bool {
         self.blocks.is_empty() && self.lines.is_empty()
     }
+}
+
+/// 供自由划词（逐字/逐词拖选）使用的精细字符定位单元。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OcrSelectableGlyph {
+    pub rect_px: RectPx,
+    pub ch: char,
+    pub line_idx: usize,
+    pub space_after: bool,
+}
+
+fn glyph_visual_weight(ch: char) -> f32 {
+    if is_cjk_char(ch) {
+        1.0
+    } else if ch.is_ascii_whitespace() {
+        0.35
+    } else if ch.is_ascii() {
+        0.58
+    } else {
+        0.9
+    }
+}
+
+/// 将 `OcrDocument` 的每一行及每个词拆分为精确阅读顺序的逐字符可选单元，支撑类似浏览器的任意范围自由划选。
+pub fn build_selectable_glyphs(doc: &OcrDocument) -> Vec<OcrSelectableGlyph> {
+    let mut line_order: Vec<usize> = (0..doc.lines.len()).collect();
+    line_order.sort_by_key(|&i| {
+        let r = doc.lines[i].rect_px;
+        // 按行垂直中线量化分行，再从左到右排列
+        let row_bucket = ((r.top + r.bottom) / 2) / 10;
+        (row_bucket, r.left)
+    });
+
+    let mut glyphs = Vec::new();
+    for (visual_line_idx, raw_idx) in line_order.into_iter().enumerate() {
+        let line = &doc.lines[raw_idx];
+        let mut words: Vec<&OcrWord> = if line.words.is_empty() {
+            Vec::new()
+        } else {
+            line.words.iter().collect()
+        };
+        words.sort_by_key(|w| w.rect_px.left);
+
+        if words.is_empty() {
+            let trimmed = line.text.trim();
+            if !trimmed.is_empty() {
+                push_word_glyphs(&mut glyphs, trimmed, line.rect_px, visual_line_idx, false);
+            }
+            continue;
+        }
+
+        for (wi, word) in words.iter().enumerate() {
+            let text = word.text.trim();
+            if text.is_empty() {
+                continue;
+            }
+            let next_word = words.get(wi + 1).map(|w| w.text.trim()).unwrap_or("");
+            let need_space = if next_word.is_empty() {
+                false
+            } else {
+                let last_c = text.chars().last().unwrap_or(' ');
+                let next_c = next_word.chars().next().unwrap_or(' ');
+                !(is_cjk_char(last_c) && is_cjk_char(next_c))
+            };
+            push_word_glyphs(&mut glyphs, text, word.rect_px, visual_line_idx, need_space);
+        }
+    }
+    glyphs
+}
+
+fn push_word_glyphs(
+    out: &mut Vec<OcrSelectableGlyph>,
+    text: &str,
+    rect: RectPx,
+    line_idx: usize,
+    space_after_word: bool,
+) {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.is_empty() || rect.is_empty() {
+        return;
+    }
+    let total_w: f32 = chars.iter().map(|&c| glyph_visual_weight(c)).sum::<f32>().max(0.01);
+    let span_x = rect.width() as f32;
+    let mut acc = 0.0_f32;
+    for (i, &ch) in chars.iter().enumerate() {
+        let w = glyph_visual_weight(ch);
+        let x0 = rect.left + ((acc / total_w) * span_x).floor() as i32;
+        acc += w;
+        let x1 = if i + 1 == chars.len() {
+            rect.right
+        } else {
+            (rect.left + ((acc / total_w) * span_x).ceil() as i32).max(x0 + 1)
+        };
+        out.push(OcrSelectableGlyph {
+            rect_px: RectPx::new(x0, rect.top, x1.max(x0 + 1), rect.bottom),
+            ch,
+            line_idx,
+            space_after: space_after_word && i + 1 == chars.len(),
+        });
+    }
+}
+
+/// 命中光标下最贴合的字符索引（优先精确命中，其次同行就近吸附，再其次 ±18px 垂直容差就近吸附）。
+pub fn hit_test_glyph(glyphs: &[OcrSelectableGlyph], pt: PointPx) -> Option<usize> {
+    if glyphs.is_empty() {
+        return None;
+    }
+    // 1. 精确命中（带 3px 轻柔扩展）
+    for (i, g) in glyphs.iter().enumerate() {
+        if pt.x >= g.rect_px.left - 3
+            && pt.x <= g.rect_px.right + 3
+            && pt.y >= g.rect_px.top - 3
+            && pt.y <= g.rect_px.bottom + 3
+        {
+            return Some(i);
+        }
+    }
+    // 2. 同行水平就近吸附（方便跨词缝、行首行尾丝滑拖选）
+    let mut best_same_row: Option<(usize, i32)> = None;
+    for (i, g) in glyphs.iter().enumerate() {
+        if pt.y >= g.rect_px.top - 6 && pt.y <= g.rect_px.bottom + 6 {
+            let cx = (g.rect_px.left + g.rect_px.right) / 2;
+            let dx = (pt.x - cx).abs();
+            if best_same_row.is_none_or(|(_, d)| dx < d) {
+                best_same_row = Some((i, dx));
+            }
+        }
+    }
+    if let Some((idx, dx)) = best_same_row {
+        if dx <= 160 {
+            return Some(idx);
+        }
+    }
+    // 3. 垂直行间空隙 ±22px 内最近字符吸附
+    let mut best_near: Option<(usize, i64)> = None;
+    for (i, g) in glyphs.iter().enumerate() {
+        let cy = (g.rect_px.top + g.rect_px.bottom) / 2;
+        let dy = (pt.y - cy).abs();
+        if dy <= 24 {
+            let cx = (g.rect_px.left + g.rect_px.right) / 2;
+            let dx = (pt.x - cx).abs();
+            let score = (dy as i64) * 6 + (dx as i64);
+            if best_near.is_none_or(|(_, s)| score < s) {
+                best_near = Some((i, score));
+            }
+        }
+    }
+    best_near.map(|(i, _)| i)
+}
+
+/// 按起止索引提取自由划选文本（自动处理反向拖选、英文词间空格与跨行换行）。
+pub fn extract_selected_text(
+    glyphs: &[OcrSelectableGlyph],
+    start_idx: usize,
+    end_idx: usize,
+) -> String {
+    if glyphs.is_empty() {
+        return String::new();
+    }
+    let lo = start_idx.min(end_idx).min(glyphs.len() - 1);
+    let hi = start_idx.max(end_idx).min(glyphs.len() - 1);
+    let mut out = String::new();
+    let mut prev_line: Option<usize> = None;
+    for (offset, g) in glyphs[lo..=hi].iter().enumerate() {
+        if let Some(pl) = prev_line {
+            if pl != g.line_idx {
+                if out.ends_with(' ') {
+                    out.pop();
+                }
+                out.push('\n');
+            }
+        }
+        out.push(g.ch);
+        if g.space_after && lo + offset < hi {
+            if glyphs[lo + offset + 1].line_idx == g.line_idx {
+                out.push(' ');
+            }
+        }
+        prev_line = Some(g.line_idx);
+    }
+    out.trim_end().to_string()
+}
+
+/// 将选中字符范围按视觉行合并为连贯高亮矩形列表（渲染美观且减少 DrawCall）。
+pub fn selected_line_rects(
+    glyphs: &[OcrSelectableGlyph],
+    start_idx: usize,
+    end_idx: usize,
+) -> Vec<RectPx> {
+    if glyphs.is_empty() {
+        return Vec::new();
+    }
+    let lo = start_idx.min(end_idx).min(glyphs.len() - 1);
+    let hi = start_idx.max(end_idx).min(glyphs.len() - 1);
+    let mut rects: Vec<RectPx> = Vec::new();
+    let mut cur_line: Option<usize> = None;
+    for g in &glyphs[lo..=hi] {
+        if cur_line == Some(g.line_idx) {
+            if let Some(last) = rects.last_mut() {
+                last.left = last.left.min(g.rect_px.left);
+                last.top = last.top.min(g.rect_px.top);
+                last.right = last.right.max(g.rect_px.right);
+                last.bottom = last.bottom.max(g.rect_px.bottom);
+            }
+        } else {
+            rects.push(g.rect_px);
+            cur_line = Some(g.line_idx);
+        }
+    }
+    rects
+}
+
+/// 返回包含指定字符的整行 `(first_idx, last_idx)`（用于双击快捷选中整行）。
+pub fn line_span_for_glyph(glyphs: &[OcrSelectableGlyph], idx: usize) -> Option<(usize, usize)> {
+    let target_line = glyphs.get(idx)?.line_idx;
+    let mut first = idx;
+    while first > 0 && glyphs[first - 1].line_idx == target_line {
+        first -= 1;
+    }
+    let mut last = idx;
+    while last + 1 < glyphs.len() && glyphs[last + 1].line_idx == target_line {
+        last += 1;
+    }
+    Some((first, last))
 }
 
 /// 可插拔 OCR 引擎统一抽象。
@@ -216,5 +440,50 @@ mod tests {
         let blocks = cluster_lines_to_blocks(&lines);
         assert_eq!(blocks.len(), 1);
         assert_eq!(blocks[0].text, "这是一段被折行的中文测试文字。");
+    }
+
+    #[test]
+    fn test_ocr_glyph_drag_selection_partial_and_multiline() {
+        let doc = OcrDocument {
+            lines: vec![
+                OcrLine {
+                    rect_px: RectPx::new(10, 10, 210, 34),
+                    text: "你好世界 Hello".to_string(),
+                    words: vec![
+                        OcrWord {
+                            rect_px: RectPx::new(10, 10, 90, 34),
+                            text: "你好世界".to_string(),
+                        },
+                        OcrWord {
+                            rect_px: RectPx::new(100, 10, 175, 34),
+                            text: "Hello".to_string(),
+                        },
+                    ],
+                },
+                OcrLine {
+                    rect_px: RectPx::new(10, 44, 130, 68),
+                    text: "测试文本".to_string(),
+                    words: vec![OcrWord {
+                        rect_px: RectPx::new(10, 44, 130, 68),
+                        text: "测试文本".to_string(),
+                    }],
+                },
+            ],
+            blocks: Vec::new(),
+            detected_language: None,
+        };
+        let glyphs = build_selectable_glyphs(&doc);
+        // 第 1 行内仅选中间两个字“世界”
+        let i_shi = hit_test_glyph(&glyphs, crate::coords::PointPx::new(58, 22)).unwrap();
+        let i_jie = hit_test_glyph(&glyphs, crate::coords::PointPx::new(78, 22)).unwrap();
+        assert_eq!(extract_selected_text(&glyphs, i_shi, i_jie), "世界");
+        // 跨行拖选：从“Hello”的 'H' 到第二行“测试”的 '试'
+        let i_h = hit_test_glyph(&glyphs, crate::coords::PointPx::new(105, 22)).unwrap();
+        let i_test2 = hit_test_glyph(&glyphs, crate::coords::PointPx::new(50, 56)).unwrap();
+        assert_eq!(extract_selected_text(&glyphs, i_h, i_test2), "Hello\n测试");
+        // 反向拖选也应一致，且高亮矩形按行合并为 2 条
+        assert_eq!(extract_selected_text(&glyphs, i_test2, i_h), "Hello\n测试");
+        let rects = selected_line_rects(&glyphs, i_h, i_test2);
+        assert_eq!(rects.len(), 2);
     }
 }

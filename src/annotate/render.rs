@@ -1,6 +1,6 @@
 //! Direct2D 矢量标注统一绘制与离屏无损合成导出（截屏遮罩与贴图窗口共用一套渲染管线）。
 
-use crate::annotate::{AnnotationDoc, AnnotationItem, AnnotationKind, EditHandle};
+use crate::annotate::{AnnotationDoc, AnnotationItem, AnnotationKind, EditHandle, MosaicMode};
 use crate::win::clipboard::BgraImage;
 use crate::win::gpu::{rgba, SharedGpu};
 use crate::win::to_wide_null;
@@ -14,8 +14,9 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_CPU_READ, D2D1_BITMAP_OPTIONS_TARGET,
     D2D1_BITMAP_PROPERTIES1, D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_DASH,
     D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE,
-    D2D1_LINE_JOIN_ROUND, D2D1_MAP_OPTIONS_READ, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
-    D2D1_UNIT_MODE_PIXELS,
+    D2D1_INTERPOLATION_MODE_LINEAR, D2D1_LINE_JOIN_ROUND, D2D1_MAP_OPTIONS_READ,
+    D2D1_PRIMITIVE_BLEND_COPY, D2D1_PRIMITIVE_BLEND_SOURCE_OVER, D2D1_ROUNDED_RECT,
+    D2D1_STROKE_STYLE_PROPERTIES, D2D1_UNIT_MODE_PIXELS,
 };
 use windows::Win32::Graphics::DirectWrite::{
     IDWriteFactory, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
@@ -25,7 +26,7 @@ use windows::Win32::Graphics::DirectWrite::{
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 
-/// 将全部非马赛克矢量标注绘制到当前 Direct2D 上下文（调用方可通过 D2D Transform 映射到任意偏移/缩放/旋转）。
+/// 将全部非马赛克矢量标注绘制到当前 Direct2D 上下文（兼容无橡皮擦的快路径调用）。
 pub fn draw_annotations_d2d(
     dc: &ID2D1DeviceContext,
     d2d_factory: &ID2D1Factory1,
@@ -45,6 +46,248 @@ pub fn draw_annotations_d2d(
             if let Some(item) = doc.get_item(sel_id) {
                 draw_selection_overlay(dc, item, dash_stroke.as_ref());
             }
+        }
+    }
+}
+
+/// 支持局部像素级橡皮擦（时序切开任意标注而不伤及原图）的分层 Direct2D 标注渲染管线。
+/// 无 `EraserStroke` 时自动走零额外位图开销的快路径；存在 `EraserStroke` 时用独立离屏透明标注层以 `D2D1_PRIMITIVE_BLEND_COPY` 精确挖空。
+pub fn draw_annotations_d2d_layered(
+    dc: &ID2D1DeviceContext,
+    gpu: &SharedGpu,
+    doc: &AnnotationDoc,
+    preview_item: Option<&AnnotationItem>,
+    canvas_size_px: Option<(u32, u32)>,
+    draw_selection_handles: bool,
+) {
+    let has_eraser = doc.has_eraser_strokes()
+        || preview_item.is_some_and(|p| matches!(p.kind, AnnotationKind::EraserStroke { .. }));
+    let dash_stroke = create_round_stroke_style(&gpu.d2d_factory, true);
+
+    if has_eraser {
+        if let Some((cw, ch)) = canvas_size_px {
+            if cw > 0 && ch > 0 && cw <= 8192 && ch <= 8192 {
+                if let Some(layer_bmp) =
+                    render_annotations_to_transparent_layer(gpu, cw, ch, doc, preview_item)
+                {
+                    unsafe {
+                        let dst = D2D_RECT_F {
+                            left: 0.0,
+                            top: 0.0,
+                            right: cw as f32,
+                            bottom: ch as f32,
+                        };
+                        dc.DrawBitmap(
+                            &layer_bmp,
+                            Some(&dst),
+                            1.0,
+                            D2D1_INTERPOLATION_MODE_LINEAR,
+                            None,
+                            None,
+                        );
+                    }
+                    if let Some(prev) = preview_item {
+                        draw_preview_overlay_guides(dc, prev, dash_stroke.as_ref());
+                    }
+                    if draw_selection_handles {
+                        if let Some(sel_id) = doc.selected_id {
+                            if let Some(item) = doc.get_item(sel_id) {
+                                draw_selection_overlay(dc, item, dash_stroke.as_ref());
+                            }
+                        }
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
+    // 零开销快路径：无橡皮擦笔触时直接绘制在主上下文
+    let round_stroke = create_round_stroke_style(&gpu.d2d_factory, false);
+    for item in &doc.items {
+        draw_single_item(dc, &gpu.d2d_factory, &gpu.dwrite_factory, item, round_stroke.as_ref());
+    }
+    if let Some(prev) = preview_item {
+        draw_single_item(dc, &gpu.d2d_factory, &gpu.dwrite_factory, prev, round_stroke.as_ref());
+        draw_preview_overlay_guides(dc, prev, dash_stroke.as_ref());
+    }
+    if draw_selection_handles {
+        if let Some(sel_id) = doc.selected_id {
+            if let Some(item) = doc.get_item(sel_id) {
+                draw_selection_overlay(dc, item, dash_stroke.as_ref());
+            }
+        }
+    }
+}
+
+fn render_annotations_to_transparent_layer(
+    gpu: &SharedGpu,
+    w: u32,
+    h: u32,
+    doc: &AnnotationDoc,
+    preview_item: Option<&AnnotationItem>,
+) -> Option<ID2D1Bitmap1> {
+    unsafe {
+        let layer_dc = gpu
+            .d2d_device
+            .CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)
+            .ok()?;
+        layer_dc.SetUnitMode(D2D1_UNIT_MODE_PIXELS);
+        layer_dc.SetDpi(96.0, 96.0);
+        let props = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+            bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
+            ..Default::default()
+        };
+        let bmp = layer_dc
+            .CreateBitmap(D2D_SIZE_U { width: w, height: h }, None, 0, &props)
+            .ok()?;
+        let round_stroke = create_round_stroke_style(&gpu.d2d_factory, false);
+        layer_dc.SetTarget(&bmp);
+        layer_dc.BeginDraw();
+        layer_dc.Clear(Some(&rgba(0, 0, 0, 0.0)));
+        for item in &doc.items {
+            draw_item_or_erase(&layer_dc, &gpu.d2d_factory, &gpu.dwrite_factory, item, round_stroke.as_ref());
+        }
+        if let Some(prev) = preview_item {
+            draw_item_or_erase(&layer_dc, &gpu.d2d_factory, &gpu.dwrite_factory, prev, round_stroke.as_ref());
+        }
+        let ok = layer_dc.EndDraw(None, None).is_ok();
+        layer_dc.SetTarget(None);
+        if ok {
+            Some(bmp)
+        } else {
+            None
+        }
+    }
+}
+
+unsafe fn draw_item_or_erase(
+    dc: &ID2D1DeviceContext,
+    d2d_factory: &ID2D1Factory1,
+    dwrite: &IDWriteFactory,
+    item: &AnnotationItem,
+    round_stroke: Option<&ID2D1StrokeStyle>,
+) {
+    if let AnnotationKind::EraserStroke { points, radius } = &item.kind {
+        if points.is_empty() {
+            return;
+        }
+        let clear = rgba(0, 0, 0, 0.0);
+        if let Ok(clear_b) = dc.CreateSolidColorBrush(&clear, None) {
+            dc.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_COPY);
+            if points.len() == 1 {
+                let ell = D2D1_ELLIPSE {
+                    point: D2D_POINT_2F {
+                        x: points[0].0,
+                        y: points[0].1,
+                    },
+                    radiusX: *radius,
+                    radiusY: *radius,
+                };
+                dc.FillEllipse(&ell, &clear_b);
+            } else {
+                for seg in points.windows(2) {
+                    dc.DrawLine(
+                        D2D_POINT_2F {
+                            x: seg[0].0,
+                            y: seg[0].1,
+                        },
+                        D2D_POINT_2F {
+                            x: seg[1].0,
+                            y: seg[1].1,
+                        },
+                        &clear_b,
+                        *radius * 2.0,
+                        round_stroke,
+                    );
+                }
+            }
+            dc.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
+        }
+    } else {
+        draw_single_item(dc, d2d_factory, dwrite, item, round_stroke);
+    }
+}
+
+/// 为拖拽中的打码框/纯色遮盖/橡皮擦绘制清晰的实时交互预览框与光标光圈。
+fn draw_preview_overlay_guides(
+    dc: &ID2D1DeviceContext,
+    prev: &AnnotationItem,
+    dash_stroke: Option<&ID2D1StrokeStyle>,
+) {
+    unsafe {
+        match &prev.kind {
+            AnnotationKind::MosaicRect { x0, y0, x1, y1 } => {
+                let rc = D2D_RECT_F {
+                    left: x0.min(*x1),
+                    top: y0.min(*y1),
+                    right: x0.max(*x1),
+                    bottom: y0.max(*y1),
+                };
+                if prev.style.mosaic_mode == MosaicMode::Solid {
+                    let solid = rgba(prev.style.r, prev.style.g, prev.style.b, 1.0);
+                    if let Ok(sb) = dc.CreateSolidColorBrush(&solid, None) {
+                        dc.FillRectangle(&rc, &sb);
+                    }
+                } else {
+                    let tint = rgba(37, 99, 235, 0.08);
+                    if let Ok(tb) = dc.CreateSolidColorBrush(&tint, None) {
+                        dc.FillRectangle(&rc, &tb);
+                    }
+                }
+                let white = rgba(255, 255, 255, 0.92);
+                let accent = rgba(37, 99, 235, 0.96);
+                if let (Ok(wb), Ok(ab)) = (
+                    dc.CreateSolidColorBrush(&white, None),
+                    dc.CreateSolidColorBrush(&accent, None),
+                ) {
+                    dc.DrawRectangle(&rc, &wb, 2.2, None);
+                    dc.DrawRectangle(&rc, &ab, 1.4, dash_stroke);
+                }
+            }
+            AnnotationKind::MosaicBrush { points, radius } => {
+                if let Some(&(lx, ly)) = points.last() {
+                    let accent = rgba(37, 99, 235, 0.9);
+                    let white = rgba(255, 255, 255, 0.9);
+                    if let (Ok(ab), Ok(wb)) = (
+                        dc.CreateSolidColorBrush(&accent, None),
+                        dc.CreateSolidColorBrush(&white, None),
+                    ) {
+                        let ell = D2D1_ELLIPSE {
+                            point: D2D_POINT_2F { x: lx, y: ly },
+                            radiusX: *radius,
+                            radiusY: *radius,
+                        };
+                        dc.DrawEllipse(&ell, &wb, 2.4, None);
+                        dc.DrawEllipse(&ell, &ab, 1.4, dash_stroke);
+                    }
+                }
+            }
+            AnnotationKind::EraserStroke { points, radius } => {
+                if let Some(&(lx, ly)) = points.last() {
+                    let dark = rgba(15, 23, 42, 0.85);
+                    let white = rgba(255, 255, 255, 0.95);
+                    if let (Ok(db), Ok(wb)) = (
+                        dc.CreateSolidColorBrush(&dark, None),
+                        dc.CreateSolidColorBrush(&white, None),
+                    ) {
+                        let ell = D2D1_ELLIPSE {
+                            point: D2D_POINT_2F { x: lx, y: ly },
+                            radiusX: *radius,
+                            radiusY: *radius,
+                        };
+                        dc.DrawEllipse(&ell, &wb, 2.6, None);
+                        dc.DrawEllipse(&ell, &db, 1.3, None);
+                    }
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -261,10 +504,54 @@ fn draw_single_item(
                     }
                 }
             }
-            // 马赛克与模糊已在底图预处理阶段非破坏性合成，此处无需重复绘制。
-            AnnotationKind::MosaicRect { .. } | AnnotationKind::MosaicBrush { .. } => {}
+            // 马赛克、纯色遮盖与局部橡皮擦已在底图/分层管线处理，此处不重复绘制。
+            AnnotationKind::MosaicRect { .. }
+            | AnnotationKind::MosaicBrush { .. }
+            | AnnotationKind::EraserStroke { .. } => {}
         }
     }
+}
+
+/// 计算渐宽实心几何箭头的 7 个轮廓顶点（短拖动距离下严格防 `clamp` `min > max` panic）。
+pub fn compute_tapered_arrow_points(
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    stroke_w: f32,
+) -> Option<[(f32, f32); 7]> {
+    let dx = x1 - x0;
+    let dy = y1 - y0;
+    let len = dx.hypot(dy);
+    if !len.is_finite() || len < 2.0 {
+        return None;
+    }
+    let ux = dx / len;
+    let uy = dy / len;
+    let px = -uy;
+    let py = ux;
+
+    let sw = stroke_w.clamp(1.0, 24.0);
+    let max_head = (len * 0.48).max(1.0);
+    let min_head = 12.0_f32.min(max_head);
+    let head_len = (sw * 4.4).clamp(min_head, max_head);
+    let scale_for_short = (len / 28.0).clamp(0.35, 1.0);
+    let head_half_w = (sw * 2.2).max(6.5) * scale_for_short;
+    let neck_half_w = (sw * 0.75).max(2.2) * scale_for_short;
+    let tail_half_w = (sw * 0.25).max(0.8) * scale_for_short;
+
+    let bx = x1 - ux * head_len;
+    let by = y1 - uy * head_len;
+
+    Some([
+        (x0 + px * tail_half_w, y0 + py * tail_half_w),
+        (bx + px * neck_half_w, by + py * neck_half_w),
+        (bx + px * head_half_w, by + py * head_half_w),
+        (x1, y1),
+        (bx - px * head_half_w, by - py * head_half_w),
+        (bx - px * neck_half_w, by - py * neck_half_w),
+        (x0 - px * tail_half_w, y0 - py * tail_half_w),
+    ])
 }
 
 /// 绘制 PixPin/Snipaste 经典的渐宽实心几何箭头。
@@ -278,53 +565,10 @@ unsafe fn draw_tapered_arrow(
     stroke_w: f32,
     brush: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
 ) {
-    let dx = x1 - x0;
-    let dy = y1 - y0;
-    let len = dx.hypot(dy);
-    if len < 2.0 {
+    let Some(raw) = compute_tapered_arrow_points(x0, y0, x1, y1, stroke_w) else {
         return;
-    }
-    let ux = dx / len;
-    let uy = dy / len;
-    let px = -uy;
-    let py = ux;
-
-    let head_len = (stroke_w * 4.4).clamp(12.0, len * 0.48);
-    let head_half_w = (stroke_w * 2.2).max(6.5);
-    let neck_half_w = (stroke_w * 0.75).max(2.2);
-    let tail_half_w = (stroke_w * 0.25).max(0.8);
-
-    let bx = x1 - ux * head_len;
-    let by = y1 - uy * head_len;
-
-    let pts = [
-        D2D_POINT_2F {
-            x: x0 + px * tail_half_w,
-            y: y0 + py * tail_half_w,
-        },
-        D2D_POINT_2F {
-            x: bx + px * neck_half_w,
-            y: by + py * neck_half_w,
-        },
-        D2D_POINT_2F {
-            x: bx + px * head_half_w,
-            y: by + py * head_half_w,
-        },
-        D2D_POINT_2F { x: x1, y: y1 },
-        D2D_POINT_2F {
-            x: bx - px * head_half_w,
-            y: by - py * head_half_w,
-        },
-        D2D_POINT_2F {
-            x: bx - px * neck_half_w,
-            y: by - py * neck_half_w,
-        },
-        D2D_POINT_2F {
-            x: x0 - px * tail_half_w,
-            y: y0 - py * tail_half_w,
-        },
-    ];
-
+    };
+    let pts = raw.map(|(x, y)| D2D_POINT_2F { x, y });
     if let Ok(geo) = factory.CreatePathGeometry() {
         if let Ok(sink) = geo.Open() {
             sink.BeginFigure(pts[0], D2D1_FIGURE_BEGIN_FILLED);
@@ -367,7 +611,8 @@ fn draw_selection_overlay(
             ],
             AnnotationKind::Rect { .. }
             | AnnotationKind::Ellipse { .. }
-            | AnnotationKind::MosaicRect { .. } => vec![
+            | AnnotationKind::MosaicRect { .. }
+            | AnnotationKind::Text { .. } => vec![
                 (EditHandle::TopLeft, l, t),
                 (EditHandle::TopRight, r, t),
                 (EditHandle::BottomRight, r, b),
@@ -443,7 +688,7 @@ where
             None,
         );
         draw_extra_before_annotations(&dc);
-        draw_annotations_d2d(&dc, &gpu.d2d_factory, &gpu.dwrite_factory, annotations, false);
+        draw_annotations_d2d_layered(&dc, gpu, annotations, None, Some((w, h)), false);
         dc.EndDraw(None, None)
             .map_err(|e| format!("离屏 EndDraw 失败: {e}"))?;
         dc.SetTarget(None);
@@ -481,5 +726,27 @@ where
             height: h,
             pixels,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_short_arrow_never_panics_for_any_drag_length() {
+        for &len in &[0.0_f32, 0.5, 2.0, 2.1, 5.0, 10.0, 20.0, 24.9, 25.0, 120.0] {
+            for &sw in &[1.0_f32, 2.0, 3.5, 6.5, 12.0] {
+                let res = compute_tapered_arrow_points(10.0, 10.0, 10.0 + len, 10.0, sw);
+                if len < 2.0 {
+                    assert!(res.is_none());
+                } else {
+                    let pts = res.expect("长度 >= 2 应生成合法箭头顶点且绝不 panic");
+                    for (x, y) in pts {
+                        assert!(x.is_finite() && y.is_finite());
+                    }
+                }
+            }
+        }
     }
 }

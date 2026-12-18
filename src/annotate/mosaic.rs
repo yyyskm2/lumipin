@@ -225,6 +225,112 @@ pub fn apply_blur_stroke(
     }
 }
 
+/// 对指定矩形区域执行完全不透明纯色实心遮盖（零原始像素信息残留，彻底防止 AI/大模型破译复原）。
+pub fn apply_solid_rect(image: &mut BgraImage, rect: RectPx, r: u8, g: u8, b: u8) {
+    let x0 = rect.left.clamp(0, image.width as i32);
+    let y0 = rect.top.clamp(0, image.height as i32);
+    let x1 = rect.right.clamp(0, image.width as i32);
+    let y1 = rect.bottom.clamp(0, image.height as i32);
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+    let stride = image.width as usize;
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let idx = ((y as usize) * stride + (x as usize)) * 4;
+            image.pixels[idx] = b;
+            image.pixels[idx + 1] = g;
+            image.pixels[idx + 2] = r;
+            image.pixels[idx + 3] = 255;
+        }
+    }
+}
+
+/// 沿画笔路径执行纯色实心安全涂抹遮盖。
+pub fn apply_solid_stroke(
+    image: &mut BgraImage,
+    points: &[(f32, f32)],
+    brush_radius: f32,
+    r: u8,
+    g: u8,
+    b: u8,
+) {
+    if points.is_empty() {
+        return;
+    }
+    let rad = brush_radius.max(3.0);
+    let r_sq = rad * rad;
+    let mut min_x = f32::MAX;
+    let mut min_y = f32::MAX;
+    let mut max_x = f32::MIN;
+    let mut max_y = f32::MIN;
+    for &(px, py) in points {
+        min_x = min_x.min(px - rad);
+        min_y = min_y.min(py - rad);
+        max_x = max_x.max(px + rad);
+        max_y = max_y.max(py + rad);
+    }
+    let x0 = (min_x.floor() as i32).max(0);
+    let y0 = (min_y.floor() as i32).max(0);
+    let x1 = (max_x.ceil() as i32).min(image.width as i32);
+    let y1 = (max_y.ceil() as i32).min(image.height as i32);
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+    let stride = image.width as usize;
+    for y in y0..y1 {
+        for x in x0..x1 {
+            if is_point_near_polyline(x as f32 + 0.5, y as f32 + 0.5, points, r_sq) {
+                let idx = ((y as usize) * stride + (x as usize)) * 4;
+                image.pixels[idx] = b;
+                image.pixels[idx + 1] = g;
+                image.pixels[idx + 2] = r;
+                image.pixels[idx + 3] = 255;
+            }
+        }
+    }
+}
+
+/// 沿局部橡皮擦笔触将打码/模糊/纯色块像素精确还原为原始底图 `base`（支持从中间切开打码而不误删整块）。
+pub fn restore_from_base_stroke(
+    image: &mut BgraImage,
+    base: &BgraImage,
+    points: &[(f32, f32)],
+    radius: f32,
+) {
+    if points.is_empty() || image.width != base.width || image.height != base.height {
+        return;
+    }
+    let rad = radius.max(2.0);
+    let r_sq = rad * rad;
+    let mut min_x = f32::MAX;
+    let mut min_y = f32::MAX;
+    let mut max_x = f32::MIN;
+    let mut max_y = f32::MIN;
+    for &(px, py) in points {
+        min_x = min_x.min(px - rad);
+        min_y = min_y.min(py - rad);
+        max_x = max_x.max(px + rad);
+        max_y = max_y.max(py + rad);
+    }
+    let x0 = (min_x.floor() as i32).max(0);
+    let y0 = (min_y.floor() as i32).max(0);
+    let x1 = (max_x.ceil() as i32).min(image.width as i32);
+    let y1 = (max_y.ceil() as i32).min(image.height as i32);
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+    let stride = image.width as usize;
+    for y in y0..y1 {
+        for x in x0..x1 {
+            if is_point_near_polyline(x as f32 + 0.5, y as f32 + 0.5, points, r_sq) {
+                let idx = ((y as usize) * stride + (x as usize)) * 4;
+                image.pixels[idx..idx + 4].copy_from_slice(&base.pixels[idx..idx + 4]);
+            }
+        }
+    }
+}
+
 fn is_point_near_polyline(px: f32, py: f32, points: &[(f32, f32)], radius_sq: f32) -> bool {
     if points.len() == 1 {
         let dx = px - points[0].0;
@@ -301,5 +407,30 @@ mod tests {
         assert!(r > 20 && r < 220, "期望边界柔化，实际 r={r}");
         assert_eq!(img.get_rgba(0, 0), Some((0, 0, 0, 255)));
         assert_eq!(img.get_rgba(19, 19), Some((240, 240, 240, 255)));
+    }
+
+    #[test]
+    fn test_solid_rect_destroys_all_pixels_and_eraser_stroke_splits_middle() {
+        let mut base = BgraImage::new_solid(24, 24, 10, 20, 30, 255);
+        for y in 0..24 {
+            for x in 0..24 {
+                let idx = ((y * 24 + x) * 4) as usize;
+                base.pixels[idx] = (x * 10) as u8;
+                base.pixels[idx + 1] = (y * 10) as u8;
+                base.pixels[idx + 2] = ((x + y) * 5) as u8;
+                base.pixels[idx + 3] = 255;
+            }
+        }
+        let mut img = base.clone();
+        apply_solid_rect(&mut img, RectPx::new(2, 4, 22, 20), 15, 23, 42);
+        // 纯色遮盖区域完全一致，无原图统计残留
+        assert_eq!(img.get_rgba(4, 12), Some((15, 23, 42, 255)));
+        assert_eq!(img.get_rgba(12, 12), Some((15, 23, 42, 255)));
+        assert_eq!(img.get_rgba(20, 12), Some((15, 23, 42, 255)));
+        // 橡皮擦竖直划过中间 x=12，仅中间恢复原图，左右仍保持纯色遮盖
+        restore_from_base_stroke(&mut img, &base, &[(12.0, 2.0), (12.0, 22.0)], 2.2);
+        assert_eq!(img.get_rgba(12, 12), base.get_rgba(12, 12));
+        assert_eq!(img.get_rgba(4, 12), Some((15, 23, 42, 255)));
+        assert_eq!(img.get_rgba(20, 12), Some((15, 23, 42, 255)));
     }
 }

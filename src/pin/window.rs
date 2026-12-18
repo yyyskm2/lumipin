@@ -1,8 +1,8 @@
 //! 悬浮贴图（Pin）独立窗口实现（共享 GPU、ValidateRect 零死循环、可激活快捷键、防重入模态、
 //! 统一 base_image 坐标系、旋转扶正重译、单调请求号防乱序、二次标注实时预览与离线划词 OCR）。
 
-use crate::annotate::render::{bake_document_to_bgra, draw_annotations_d2d};
-use crate::annotate::{AnnotationDoc, AnnotationItem, AnnotationKind, AnnotationStyle, AnnotationTool};
+use crate::annotate::render::{bake_document_to_bgra, draw_annotations_d2d_layered};
+use crate::annotate::{AnnotationItem, AnnotationKind, AnnotationStyle, AnnotationTool};
 use crate::config::AppConfig;
 use crate::coords::PointPx;
 use crate::ocr::winrt_ocr::WinRtOcrBackend;
@@ -443,6 +443,16 @@ impl PinWindowManager {
         }
     }
 
+    /// 退出主程序前销毁所有活跃贴图窗口，保证后台彻底干净释放。
+    pub fn close_all_pins(&mut self) {
+        let all: Vec<LivePinWindow> = self.pins.drain().map(|(_, p)| p).collect();
+        for pin in all {
+            unsafe {
+                let _ = DestroyWindow(pin.hwnd);
+            }
+        }
+    }
+
     /// 触发单张贴图异步原位翻译（若当前贴图经过旋转/翻转，自动扶正烘焙底图再识别，并分配单调 `request_id`）。
     fn trigger_pin_translate(&mut self, hwnd_raw: isize, cfg: &AppConfig, target_lang: String) {
         let Some(pin) = self.pins.get_mut(&hwnd_raw) else {
@@ -696,6 +706,10 @@ fn build_pin_preview_annotation(pin: &LivePinWindow) -> Option<AnnotationItem> {
         AnnotationTool::Highlighter => AnnotationKind::Highlighter {
             points: pin.draw_points.clone(),
         },
+        AnnotationTool::Eraser => AnnotationKind::EraserStroke {
+            points: pin.draw_points.clone(),
+            radius: pin.active_style.eraser_radius,
+        },
         _ => AnnotationKind::Arrow {
             x0: sx,
             y0: sy,
@@ -818,18 +832,15 @@ fn render_pin_window(pin: &LivePinWindow, gpu: &SharedGpu) {
             }
         }
 
-        draw_annotations_d2d(
+        let preview = build_pin_preview_annotation(pin);
+        draw_annotations_d2d_layered(
             dc,
-            &gpu.d2d_factory,
-            &gpu.dwrite_factory,
+            gpu,
             &pin.doc.annotations,
+            preview.as_ref(),
+            Some((pin.doc.base_image.width, pin.doc.base_image.height)),
             pin.doc.editing_annotations,
         );
-        if let Some(preview) = build_pin_preview_annotation(pin) {
-            let mut tmp = AnnotationDoc::new();
-            tmp.items.push(preview);
-            draw_annotations_d2d(dc, &gpu.d2d_factory, &gpu.dwrite_factory, &tmp, false);
-        }
 
         dc.SetTransform(&Matrix3x2::identity());
         let border_c = if pin.doc.editing_annotations {
@@ -1345,9 +1356,10 @@ unsafe extern "system" fn pin_wnd_proc(
                             render_pin_window(pin, gpu);
                         } else if pin.active_tool == AnnotationTool::Eraser {
                             pin.drawing_annotation = true;
-                            if pin.doc.annotations.erase_at(bx, by, 10.0) {
-                                rebuild_mosaiced_bitmap(pin);
-                            }
+                            pin.draw_start_base = (bx, by);
+                            pin.draw_curr_base = (bx, by);
+                            pin.draw_points.clear();
+                            pin.draw_points.push((bx, by));
                             render_pin_window(pin, gpu);
                         } else {
                             pin.drawing_annotation = true;
@@ -1398,11 +1410,6 @@ unsafe extern "system" fn pin_wnd_proc(
                     );
                     pin.draw_curr_base = (bx, by);
                     pin.draw_points.push((bx, by));
-                    if pin.active_tool == AnnotationTool::Eraser
-                        && pin.doc.annotations.erase_at(bx, by, 10.0)
-                    {
-                        rebuild_mosaiced_bitmap(pin);
-                    }
                     render_pin_window(pin, gpu);
                 }
             }
@@ -1436,9 +1443,16 @@ unsafe extern "system" fn pin_wnd_proc(
                     let moved_enough = (bx - pin.draw_start_base.0)
                         .hypot(by - pin.draw_start_base.1)
                         >= 3.0
-                        || pin.draw_points.len() >= 3;
-                    if moved_enough && pin.active_tool != AnnotationTool::Eraser {
-                        if let Some(item) = build_pin_preview_annotation(pin) {
+                        || pin.draw_points.len() >= 3
+                        || pin.active_tool == AnnotationTool::Eraser;
+                    if moved_enough {
+                        if pin.active_tool == AnnotationTool::Eraser {
+                            pin.doc.annotations.push_eraser_stroke(
+                                pin.draw_points.clone(),
+                                pin.active_style.eraser_radius,
+                            );
+                            rebuild_mosaiced_bitmap(pin);
+                        } else if let Some(item) = build_pin_preview_annotation(pin) {
                             pin.doc.annotations.push_item(item.style, item.kind);
                             rebuild_mosaiced_bitmap(pin);
                         }

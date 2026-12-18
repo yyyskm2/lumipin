@@ -2,7 +2,7 @@
 
 use crate::win::{to_wide_null, WM_APP_TRAY};
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HWND, POINT};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     CreateBitmap, CreateDIBSection, DeleteObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
     DIB_RGB_COLORS, HBITMAP,
@@ -14,9 +14,9 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, DestroyIcon, DestroyMenu, GetCursorPos,
-    LoadImageW, SetForegroundWindow, TrackPopupMenuEx, HICON, ICONINFO, IMAGE_ICON,
+    LoadImageW, PostMessageW, SetForegroundWindow, TrackPopupMenuEx, HICON, ICONINFO, IMAGE_ICON,
     LR_DEFAULTSIZE, LR_SHARED, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, TPM_BOTTOMALIGN,
-    TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_NULL,
 };
 
 const TRAY_ICON_ID: u32 = 1;
@@ -294,6 +294,8 @@ pub fn show_tray_menu(
             None,
         )
         .0;
+        // 遵循 Win32 托盘规范补发 WM_NULL，确保点外部自动关闭且后续多次弹窗永不失灵。
+        let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
         let _ = DestroyMenu(hmenu);
         tray_cmd_to_action(cmd)
     }

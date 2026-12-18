@@ -18,7 +18,7 @@ use lumipin::win::hotkey::{
 };
 use lumipin::win::overlay::{run_capture_overlay, OverlayOutcome};
 use lumipin::win::scroll_ui::{run_scroll_capture_session, ScrollSessionResult};
-use lumipin::win::settings_dialog::show_settings_dialog;
+use lumipin::win::settings_dialog::{show_settings_dialog, SettingsDialogOutcome};
 use lumipin::win::tray::{create_app_icon, show_tray_menu, TrayAction, TrayIcon};
 use lumipin::win::{
     enable_per_monitor_dpi_v2, enumerate_virtual_desktop, to_wide_null, WM_APP_PIN_EVENT,
@@ -36,8 +36,8 @@ use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos,
     GetMessageW, PostMessageW, PostQuitMessage, RegisterClassW, TranslateMessage, MSG,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WM_DESTROY, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_RBUTTONUP,
-    WNDCLASSW,
+    WINDOW_EX_STYLE, WM_CONTEXTMENU, WM_DESTROY, WM_HOTKEY, WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW,
+    WS_POPUP,
 };
 
 const HOST_CLASS_NAME: &str = "LumiPin_HostMessageWindowClass";
@@ -88,9 +88,23 @@ struct AppHost {
     recent_selections: Vec<RectPx>,
     capturing: bool,
     settings_open: bool,
+    exiting: bool,
 }
 
 impl AppHost {
+    fn exit_application(&mut self) {
+        if self.exiting {
+            return;
+        }
+        self.exiting = true;
+        self.pin_mgr.close_all_pins();
+        unregister_global_hotkey(self.hwnd, HOTKEY_ID_CAPTURE);
+        unregister_global_hotkey(self.hwnd, HOTKEY_ID_PIN);
+        unregister_global_hotkey(self.hwnd, HOTKEY_ID_TOGGLE_PINS);
+        unsafe {
+            PostQuitMessage(0);
+        }
+    }
     fn ensure_gpu(&mut self) -> Result<&SharedGpu, String> {
         if self.gpu.is_none() {
             self.gpu = Some(SharedGpu::new()?);
@@ -214,12 +228,26 @@ impl AppHost {
             Ok(OverlayOutcome::SavedImage {
                 last_selection,
                 saved_dir,
+                saved_path,
             }) => {
                 self.push_recent_selection(last_selection);
                 if let Some(dir) = saved_dir {
                     self.config.last_save_dir = dir.to_string_lossy().to_string();
                     let _ = save_config(&self.paths, &self.config);
                 }
+                if let Some(path) = saved_path {
+                    self.tray.show_balloon(
+                        "截图已保存",
+                        &format!("已保存到 {}", path.display()),
+                    );
+                }
+            }
+            Ok(OverlayOutcome::OpenSettings) => {
+                self.open_settings();
+            }
+            Ok(OverlayOutcome::ExitApp) => {
+                self.exit_application();
+                return;
             }
             Ok(OverlayOutcome::PinSelection {
                 last_selection,
@@ -351,7 +379,13 @@ impl AppHost {
         let result = show_settings_dialog(self.hwnd, &current_snapshot, self.paths.portable);
         self.settings_open = false;
 
-        if let Some(mut new_cfg) = result {
+        match result {
+            SettingsDialogOutcome::Cancelled => return,
+            SettingsDialogOutcome::ExitApp => {
+                self.exit_application();
+                return;
+            }
+            SettingsDialogOutcome::Saved(mut new_cfg) => {
             let old_cfg = self.config.clone();
             let auto_changed = new_cfg.auto_start != old_cfg.auto_start;
 
@@ -412,6 +446,7 @@ impl AppHost {
                 }
             }
             self.bind_pin_context();
+            }
         }
     }
 
@@ -443,9 +478,7 @@ impl AppHost {
                     }
                 }
             }
-            TrayAction::Exit => unsafe {
-                PostQuitMessage(0);
-            },
+            TrayAction::Exit => self.exit_application(),
         }
     }
 }
@@ -487,10 +520,9 @@ unsafe extern "system" fn host_wnd_proc(
         }
         WM_APP_TRAY => {
             let ev = (lparam.0 & 0xFFFF) as u32;
-            if ev == WM_RBUTTONUP {
+            // 左键单击、右键抬起或 Win11 溢出区上下文菜单均可靠弹出托盘菜单（内含醒目退出入口）。
+            if ev == WM_RBUTTONUP || ev == WM_LBUTTONUP || ev == WM_CONTEXTMENU {
                 push_host_cmd(HostCommand::ShowTrayMenu);
-            } else if ev == WM_LBUTTONDBLCLK {
-                push_host_cmd(HostCommand::StartCapture);
             }
             LRESULT(0)
         }
@@ -540,7 +572,7 @@ fn main() {
             WINDOW_EX_STYLE(0),
             PCWSTR(cls_w.as_ptr()),
             PCWSTR(title_w.as_ptr()),
-            WINDOW_STYLE(0),
+            WS_POPUP,
             0,
             0,
             0,
@@ -572,14 +604,22 @@ fn main() {
         recent_selections: Vec::new(),
         capturing: false,
         settings_open: false,
+        exiting: false,
     };
 
     host.register_all_hotkeys();
+    host.tray.show_balloon(
+        "LumiPin 已在后台运行",
+        &format!(
+            "按 {} 截屏，按 {} 贴图；点击右下角托盘图标可设置或退出",
+            host.config.hotkey_capture, host.config.hotkey_pin
+        ),
+    );
     trim_working_set_only();
 
     unsafe {
         let mut msg = MSG::default();
-        while GetMessageW(&mut msg, HWND::default(), 0, 0).0 > 0 {
+        while !host.exiting && GetMessageW(&mut msg, HWND::default(), 0, 0).0 > 0 {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
             // 在 DispatchMessageW 返回后无任何 WndProc 活跃借用时统一消费顶层命令，彻底根除嵌套模态 UB。

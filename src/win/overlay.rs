@@ -1,20 +1,25 @@
 //! 多屏 Per-Monitor V2 DPI 截屏覆盖层、11×11 放大镜取色、Lumina 通透浅色磨砂悬浮工具条、
 //! 二级属性条、9 类非破坏性矢量标注 + 事后二次编辑、IMM32 中文文字输入、OCR/二维码层与原位覆盖翻译 UI。
 
-use crate::annotate::render::{bake_document_to_bgra, draw_annotations_d2d};
+use crate::annotate::render::{bake_document_to_bgra, draw_annotations_d2d_layered};
 use crate::annotate::{
     AnnotationDoc, AnnotationKind, AnnotationStyle, AnnotationTool, EditHandle, MosaicMode,
     PRESET_COLORS,
 };
-use crate::capture::detect::{UiaProbeWorker, WindowRect};
+use crate::capture::detect::{detect_visual_box_at, UiaProbeWorker, WindowRect};
 use crate::capture::session::{CaptureAction, CapturePhase, CaptureSession};
 use crate::capture::{format_color, DesktopSnapshot};
-use crate::config::{AppConfig, OcrEngineKind};
+use crate::config::{
+    next_capture_file_path, resolve_default_save_dir, AppConfig, OcrEngineKind,
+};
 use crate::coords::{clamp_floating_rect, MonitorInfo, PointPx, RectDip, RectPx};
 use crate::ocr::custom_vision::CustomVisionOcrBackend;
 use crate::ocr::qrcode::{detect_qr_codes, QrDetection};
 use crate::ocr::winrt_ocr::WinRtOcrBackend;
-use crate::ocr::{OcrBackend, OcrDocument};
+use crate::ocr::{
+    build_selectable_glyphs, extract_selected_text, hit_test_glyph, line_span_for_glyph,
+    selected_line_rects, OcrBackend, OcrDocument, OcrSelectableGlyph,
+};
 use crate::translate::http::WinHttpTransport;
 use crate::translate::overlay_layout::{
     draw_translation_overlay_d2d, layout_translation_overlay, OverlayBlockLayout,
@@ -28,6 +33,7 @@ use crate::win::clipboard::{
 };
 use crate::win::gpu::{rgba, SharedGpu, WindowRenderSurface};
 use crate::win::text_input::{MultilineTextInput, TextEditAction};
+use crate::win::toolbar_icons::{draw_grip_dots, draw_toolbar_icon, ToolbarIcon};
 use crate::win::{to_wide_null, WM_APP_OCR_READY, WM_APP_TRANSLATE_READY, WM_APP_UIA_HIT};
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
@@ -63,11 +69,12 @@ use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
     DispatchMessageW, GetCursorPos, GetMessageW, LoadCursorW, PostMessageW, RegisterClassW,
-    SetForegroundWindow, ShowWindow, TrackPopupMenuEx, TranslateMessage, CS_DBLCLKS, CS_HREDRAW,
-    CS_VREDRAW, IDC_CROSS, MF_CHECKED, MF_STRING, MSG, SW_SHOW, TPM_LEFTALIGN, TPM_RETURNCMD,
-    TPM_RIGHTBUTTON, WM_CHAR, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION,
-    WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_PAINT, WM_RBUTTONUP, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    SetCursor, SetForegroundWindow, ShowWindow, TrackPopupMenuEx, TranslateMessage, CS_DBLCLKS,
+    CS_HREDRAW, CS_VREDRAW, IDC_CROSS, IDC_HAND, IDC_IBEAM, MF_CHECKED, MF_SEPARATOR, MF_STRING,
+    MSG, SW_SHOW, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_CHAR, WM_IME_COMPOSITION,
+    WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WNDCLASSW,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 const OVERLAY_WINDOW_CLASS: &str = "LumiPin_CaptureOverlayClass";
@@ -81,6 +88,7 @@ pub enum OverlayOutcome {
     SavedImage {
         last_selection: RectPx,
         saved_dir: Option<PathBuf>,
+        saved_path: Option<PathBuf>,
     },
     PinSelection {
         last_selection: RectPx,
@@ -94,6 +102,8 @@ pub enum OverlayOutcome {
     StartScrollCapture {
         region_px: RectPx,
     },
+    OpenSettings,
+    ExitApp,
 }
 
 /// 悬浮工具条按钮动作标识。
@@ -106,20 +116,54 @@ enum ToolbarBtn {
     Undo,
     Redo,
     Pin,
-    Save,
+    QuickSave,
     Cancel,
     ConfirmCopy,
-    // 二级属性栏按钮
+    MoreMenu,
+    // 动态二级属性栏按钮
     ColorPreset(usize),
     StrokeLevel(u8),
-    ToggleFillOrBlur,
+    ToggleFill,
+    SetMosaicMode(MosaicMode),
+    ToggleMosaicBrush,
+    FontSizeDelta(i32),
+    ToggleTextBackdrop,
+    EraserSize(u8),
     // 翻译/OCR 控制条按钮
     PickSourceLang,
     PickTargetLang,
     ToggleOrigTrans,
+    CopySelectedText,
     CopyAllText,
     CopyQr(usize),
     OpenQrUrl(usize),
+}
+
+impl ToolbarBtn {
+    fn tooltip(self) -> Option<&'static str> {
+        match self {
+            Self::Tool(AnnotationTool::Rect) => Some("矩形 (1)"),
+            Self::Tool(AnnotationTool::Ellipse) => Some("椭圆 (2)"),
+            Self::Tool(AnnotationTool::Arrow) => Some("箭头 (3)"),
+            Self::Tool(AnnotationTool::Pen) => Some("画笔 (4)"),
+            Self::Tool(AnnotationTool::Highlighter) => Some("荧光笔 (5)"),
+            Self::Tool(AnnotationTool::Mosaic) => Some("打码 / 纯色遮盖 (6)"),
+            Self::Tool(AnnotationTool::Text) => Some("文字 · 滚轮/角点可缩放 (7)"),
+            Self::Tool(AnnotationTool::StepNumber) => Some("序号气泡 (8)"),
+            Self::Tool(AnnotationTool::Eraser) => Some("局部橡皮擦 · 滚轮调大小 (9)"),
+            Self::Undo => Some("撤销 (Ctrl+Z)"),
+            Self::Redo => Some("重做 (Ctrl+Y)"),
+            Self::ScrollCapture => Some("滚动长截图"),
+            Self::ExtractOcr => Some("提取文字 · 支持自由划选"),
+            Self::TranslateInPlace => Some("免费原位翻译 (Tab 对比)"),
+            Self::Pin => Some("贴图 (Ctrl+T)"),
+            Self::QuickSave => Some("直接保存至默认目录 (右键/Ctrl+S 另存为)"),
+            Self::Cancel => Some("取消退出截屏 (Esc)"),
+            Self::ConfirmCopy => Some("复制完成 (Enter)"),
+            Self::MoreMenu => Some("更多：另存为 / 打开保存目录 / 设置 / 退出后台"),
+            _ => None,
+        }
+    }
 }
 
 enum OverlayAsyncMsg {
@@ -155,9 +199,10 @@ struct ActiveTextEdit {
 }
 
 enum PendingOverlayModal {
-    Save,
+    SaveAs,
     PickSourceLang(HWND),
     PickTargetLang(HWND),
+    MoreMenu(HWND),
 }
 
 struct OverlayRuntime<'a> {
@@ -168,7 +213,10 @@ struct OverlayRuntime<'a> {
     windows: Vec<MonitorOverlayWindow>,
     primary_hwnd: HWND,
     uia_worker: UiaProbeWorker,
-    uia_version: u64,
+
+    // 工具条悬停反馈
+    hover_btn: Option<(RectDip, ToolbarBtn)>,
+    hover_local_px: Option<(f32, f32)>,
 
     // 标注与二次编辑状态
     annotations: AnnotationDoc,
@@ -185,13 +233,16 @@ struct OverlayRuntime<'a> {
     text_edit: Option<ActiveTextEdit>,
     cached_mosaiced_sel: Option<(RectPx, BgraImage)>,
 
-    // OCR、二维码与原位翻译状态
+    // OCR 自由划词、二维码与原位翻译状态
     source_lang: String,
     target_lang: String,
     ocr_mode_active: bool,
     ocr_doc: Option<OcrDocument>,
+    ocr_glyphs: Vec<OcrSelectableGlyph>,
+    ocr_sel_anchor: Option<usize>,
+    ocr_sel_head: Option<usize>,
+    ocr_dragging: bool,
     qr_codes: Vec<QrDetection>,
-    selected_ocr_indices: Vec<usize>,
     translate_mode_active: bool,
     show_translated: bool,
     overlay_layouts: Vec<OverlayBlockLayout>,
@@ -291,7 +342,11 @@ pub fn run_capture_overlay(
     session.on_mouse_move(cur_pt);
 
     let uia_worker = UiaProbeWorker::spawn(primary_hwnd.0 as isize, snapshot.desktop.bounds_px);
-    uia_worker.request_probe(1, cur_pt);
+    if let Some((h, wb)) = session.current_hover_window() {
+        uia_worker.request_drill_at(h, wb, cur_pt);
+        let vbox = detect_visual_box_at(&snapshot, cur_pt, wb);
+        session.set_visual_box_hint(vbox);
+    }
 
     let (async_tx, async_rx) = mpsc::channel();
     let mut style = AnnotationStyle::default();
@@ -310,7 +365,8 @@ pub fn run_capture_overlay(
         windows: windows_vec,
         primary_hwnd,
         uia_worker,
-        uia_version: 1,
+        hover_btn: None,
+        hover_local_px: None,
         annotations: AnnotationDoc::new(),
         active_tool: None,
         active_style: style,
@@ -328,8 +384,11 @@ pub fn run_capture_overlay(
         target_lang: cfg.target_lang.clone(),
         ocr_mode_active: false,
         ocr_doc: None,
+        ocr_glyphs: Vec::new(),
+        ocr_sel_anchor: None,
+        ocr_sel_head: None,
+        ocr_dragging: false,
         qr_codes: Vec::new(),
-        selected_ocr_indices: Vec::new(),
         translate_mode_active: false,
         show_translated: false,
         overlay_layouts: Vec::new(),
@@ -358,7 +417,7 @@ pub fn run_capture_overlay(
             if let Some(modal) = rt.pending_modal.take() {
                 OVERLAY_IN_MODAL.with(|f| f.set(true));
                 match modal {
-                    PendingOverlayModal::Save => rt.finish_save_modal(),
+                    PendingOverlayModal::SaveAs => rt.finish_save_modal(),
                     PendingOverlayModal::PickSourceLang(h) => {
                         if let Some(code) = show_lang_popup(h, SOURCE_LANGUAGES, &rt.source_lang) {
                             rt.source_lang = code;
@@ -374,6 +433,9 @@ pub fn run_capture_overlay(
                             rt.target_lang = code;
                             rt.trigger_in_place_translate();
                         }
+                    }
+                    PendingOverlayModal::MoreMenu(h) => {
+                        rt.handle_more_menu(h);
                     }
                 }
                 OVERLAY_IN_MODAL.with(|f| f.set(false));
@@ -439,6 +501,33 @@ impl<'a> OverlayRuntime<'a> {
             .map(|m| m.bounds_px)
     }
 
+    fn build_live_mosaiced_preview(
+        &self,
+        preview: Option<&crate::annotate::AnnotationItem>,
+    ) -> Option<BgraImage> {
+        let prev = preview?;
+        let sel = self.session.selection_px?;
+        let needs_pixel_preview = matches!(
+            prev.kind,
+            AnnotationKind::MosaicRect { .. }
+                | AnnotationKind::MosaicBrush { .. }
+                | AnnotationKind::EraserStroke { .. }
+        );
+        if !needs_pixel_preview {
+            return None;
+        }
+        // 如果是橡皮擦但文档里没有马赛克，无需重算底图马赛克副本
+        if matches!(prev.kind, AnnotationKind::EraserStroke { .. })
+            && self.cached_mosaiced_sel.is_none()
+        {
+            return None;
+        }
+        let base = self.snapshot.crop_virtual_rect(sel).ok()?;
+        let mut tmp_doc = self.annotations.clone();
+        tmp_doc.items.push(prev.clone());
+        Some(tmp_doc.apply_mosaics_to_image(&base))
+    }
+
     fn repaint_one(&mut self, target_hwnd: HWND) {
         self.refresh_mosaic_cache_if_needed();
         let host_bounds = self.toolbar_host_bounds();
@@ -455,6 +544,15 @@ impl<'a> OverlayRuntime<'a> {
                 )
             })
             .flatten();
+        let live_mosaic = self.build_live_mosaiced_preview(preview.as_ref());
+        let ocr_sel_range = match (self.ocr_sel_anchor, self.ocr_sel_head) {
+            (Some(a), Some(b)) => Some((a, b)),
+            _ => None,
+        };
+        let ocr_sel_char_count = self
+            .current_ocr_selected_text()
+            .map(|s| s.chars().count())
+            .unwrap_or(0);
         if let Some(win) = self.windows.iter_mut().find(|w| w.hwnd == target_hwnd) {
             win.hit_buttons.clear();
             let is_host = host_bounds.is_some_and(|b| b == win.monitor.bounds_px);
@@ -468,11 +566,17 @@ impl<'a> OverlayRuntime<'a> {
                 self.active_style,
                 preview.as_ref(),
                 self.text_edit.as_ref(),
-                self.cached_mosaiced_sel.as_ref(),
+                live_mosaic
+                    .as_ref()
+                    .or_else(|| self.cached_mosaiced_sel.as_ref().map(|(_, img)| img)),
+                self.hover_btn,
+                self.hover_local_px,
                 self.ocr_mode_active,
                 self.ocr_doc.as_ref(),
+                &self.ocr_glyphs,
+                ocr_sel_range,
+                ocr_sel_char_count,
                 &self.qr_codes,
-                &self.selected_ocr_indices,
                 self.translate_mode_active,
                 self.show_translated,
                 &self.overlay_layouts,
@@ -501,6 +605,15 @@ impl<'a> OverlayRuntime<'a> {
                 )
             })
             .flatten();
+        let live_mosaic = self.build_live_mosaiced_preview(preview.as_ref());
+        let ocr_sel_range = match (self.ocr_sel_anchor, self.ocr_sel_head) {
+            (Some(a), Some(b)) => Some((a, b)),
+            _ => None,
+        };
+        let ocr_sel_char_count = self
+            .current_ocr_selected_text()
+            .map(|s| s.chars().count())
+            .unwrap_or(0);
 
         for win in &mut self.windows {
             win.hit_buttons.clear();
@@ -515,11 +628,17 @@ impl<'a> OverlayRuntime<'a> {
                 self.active_style,
                 preview.as_ref(),
                 self.text_edit.as_ref(),
-                self.cached_mosaiced_sel.as_ref(),
+                live_mosaic
+                    .as_ref()
+                    .or_else(|| self.cached_mosaiced_sel.as_ref().map(|(_, img)| img)),
+                self.hover_btn,
+                self.hover_local_px,
                 self.ocr_mode_active,
                 self.ocr_doc.as_ref(),
+                &self.ocr_glyphs,
+                ocr_sel_range,
+                ocr_sel_char_count,
                 &self.qr_codes,
-                &self.selected_ocr_indices,
                 self.translate_mode_active,
                 self.show_translated,
                 &self.overlay_layouts,
@@ -567,6 +686,12 @@ impl<'a> OverlayRuntime<'a> {
         };
         let txt = edit.input.text.trim().to_string();
         if let Some(existing_id) = edit.editing_existing_id {
+            if let Some(item) = self.annotations.get_item_mut(existing_id) {
+                item.style = self.active_style;
+                if let AnnotationKind::Text { with_backdrop, .. } = &mut item.kind {
+                    *with_backdrop = self.active_style.text_backdrop;
+                }
+            }
             self.annotations.update_text_item(existing_id, txt);
         } else if !txt.is_empty() {
             self.annotations.push_item(
@@ -575,11 +700,21 @@ impl<'a> OverlayRuntime<'a> {
                     x: edit.pos_local_px.0,
                     y: edit.pos_local_px.1,
                     text: txt,
-                    with_backdrop: false,
+                    with_backdrop: self.active_style.text_backdrop,
                 },
             );
         }
         self.session.has_annotations = !self.annotations.is_empty();
+    }
+
+    fn current_ocr_selected_text(&self) -> Option<String> {
+        let (a, b) = (self.ocr_sel_anchor?, self.ocr_sel_head?);
+        let txt = extract_selected_text(&self.ocr_glyphs, a, b);
+        if txt.is_empty() {
+            None
+        } else {
+            Some(txt)
+        }
     }
 
     fn trigger_ocr_and_qr(&mut self) {
@@ -591,7 +726,10 @@ impl<'a> OverlayRuntime<'a> {
         self.ocr_mode_active = true;
         self.translate_mode_active = false;
         self.show_translated = false;
-        self.selected_ocr_indices.clear();
+        self.ocr_glyphs.clear();
+        self.ocr_sel_anchor = None;
+        self.ocr_sel_head = None;
+        self.ocr_dragging = false;
         self.status_toast = Some("正在识别文字与二维码...".to_string());
         self.repaint_all();
 
@@ -709,13 +847,16 @@ impl<'a> OverlayRuntime<'a> {
                     self.qr_codes = qrs;
                     match ocr {
                         Ok(doc) => {
-                            let n = doc.blocks.len();
+                            let line_n = doc.lines.len();
                             let qr_n = self.qr_codes.len();
+                            self.ocr_glyphs = build_selectable_glyphs(&doc);
+                            self.ocr_sel_anchor = None;
+                            self.ocr_sel_head = None;
                             self.ocr_doc = Some(doc);
                             self.status_toast = Some(if qr_n > 0 {
-                                format!("识别到 {n} 段文字与 {qr_n} 个二维码（点击文字块可复制）")
-                            } else if n > 0 {
-                                format!("识别到 {n} 段文字（点击文字块复制或点「复制全文」）")
+                                format!("识别到 {line_n} 行文字与 {qr_n} 个二维码（可直接拖拽划选任意字词）")
+                            } else if line_n > 0 {
+                                format!("识别到 {line_n} 行文字（直接拖动自由划选，Ctrl+C 复制选中）")
                             } else {
                                 "未检测到文字或二维码".to_string()
                             });
@@ -767,22 +908,49 @@ impl<'a> OverlayRuntime<'a> {
         }
     }
 
+    /// 左键点下载图标：直接一键保存到默认 D 盘 / 项目目录 `captures\`，零多余弹窗。
+    fn finish_quick_save(&mut self) {
+        self.commit_active_text_edit();
+        let Ok((sel, baked)) = self.bake_final_selection_image() else {
+            return;
+        };
+        let save_dir = resolve_default_save_dir(&self.cfg.last_save_dir);
+        match next_capture_file_path(&save_dir) {
+            Ok(path) => match save_image_wic(&baked, &path) {
+                Ok(()) => {
+                    self.outcome = OverlayOutcome::SavedImage {
+                        last_selection: sel,
+                        saved_dir: None,
+                        saved_path: Some(path),
+                    };
+                    self.done = true;
+                }
+                Err(e) => {
+                    self.status_toast = Some(format!("保存失败：{e}"));
+                    self.repaint_all();
+                }
+            },
+            Err(e) => {
+                self.status_toast = Some(e);
+                self.repaint_all();
+            }
+        }
+    }
+
     fn finish_save_modal(&mut self) {
         self.commit_active_text_edit();
         if let Ok((sel, baked)) = self.bake_final_selection_image() {
-            let def_dir = if self.cfg.last_save_dir.is_empty() {
-                None
-            } else {
-                Some(PathBuf::from(&self.cfg.last_save_dir))
-            };
+            let def_dir = resolve_default_save_dir(&self.cfg.last_save_dir);
+            let _ = std::fs::create_dir_all(&def_dir);
             if let Some(path) =
-                show_save_image_dialog(self.primary_hwnd, def_dir.as_deref(), "LumiPin.png")
+                show_save_image_dialog(self.primary_hwnd, Some(def_dir.as_path()), "LumiPin.png")
             {
                 if save_image_wic(&baked, &path).is_ok() {
                     let saved_dir = path.parent().map(|p| p.to_path_buf());
                     self.outcome = OverlayOutcome::SavedImage {
                         last_selection: sel,
                         saved_dir,
+                        saved_path: Some(path),
                     };
                     self.done = true;
                 }
@@ -790,8 +958,67 @@ impl<'a> OverlayRuntime<'a> {
         }
     }
 
-    fn request_save(&mut self) {
-        self.pending_modal = Some(PendingOverlayModal::Save);
+    fn request_save_as(&mut self) {
+        self.pending_modal = Some(PendingOverlayModal::SaveAs);
+    }
+
+    fn handle_more_menu(&mut self, hwnd: HWND) {
+        let save_dir = resolve_default_save_dir(&self.cfg.last_save_dir);
+        let cmd = unsafe {
+            let Ok(hmenu) = CreatePopupMenu() else {
+                return;
+            };
+            let m_save_as = to_wide_null("另存为 PNG...\tCtrl+S");
+            let m_open_dir = to_wide_null(&format!("打开默认保存目录 ({})", save_dir.display()));
+            let m_settings = to_wide_null("打开 LumiPin 设置中心...");
+            let m_exit = to_wide_null("退出 LumiPin 后台");
+            let _ = AppendMenuW(hmenu, MF_STRING, 201, PCWSTR(m_save_as.as_ptr()));
+            let _ = AppendMenuW(hmenu, MF_STRING, 202, PCWSTR(m_open_dir.as_ptr()));
+            let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+            let _ = AppendMenuW(hmenu, MF_STRING, 203, PCWSTR(m_settings.as_ptr()));
+            let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+            let _ = AppendMenuW(hmenu, MF_STRING, 204, PCWSTR(m_exit.as_ptr()));
+            let mut pt = POINT::default();
+            let _ = GetCursorPos(&mut pt);
+            let c = TrackPopupMenuEx(
+                hmenu,
+                (TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_LEFTALIGN).0,
+                pt.x,
+                pt.y,
+                hwnd,
+                None,
+            )
+            .0;
+            let _ = DestroyMenu(hmenu);
+            c
+        };
+        match cmd {
+            201 => self.finish_save_modal(),
+            202 => {
+                let _ = std::fs::create_dir_all(&save_dir);
+                let op = to_wide_null("open");
+                let dir_w = to_wide_null(&save_dir.to_string_lossy());
+                unsafe {
+                    ShellExecuteW(
+                        hwnd,
+                        PCWSTR(op.as_ptr()),
+                        PCWSTR(dir_w.as_ptr()),
+                        PCWSTR::null(),
+                        PCWSTR::null(),
+                        SW_SHOW,
+                    );
+                }
+            }
+            203 => {
+                self.outcome = OverlayOutcome::OpenSettings;
+                self.done = true;
+            }
+            204 => {
+                self.outcome = OverlayOutcome::ExitApp;
+                self.done = true;
+            }
+            _ => {}
+        }
     }
 
     fn finish_pin(&mut self) {
@@ -845,12 +1072,15 @@ impl<'a> OverlayRuntime<'a> {
                 }
             }
             ToolbarBtn::Pin => self.finish_pin(),
-            ToolbarBtn::Save => self.request_save(),
+            ToolbarBtn::QuickSave => self.finish_quick_save(),
             ToolbarBtn::Cancel => {
                 self.outcome = OverlayOutcome::Cancelled;
                 self.done = true;
             }
             ToolbarBtn::ConfirmCopy => self.finish_copy(),
+            ToolbarBtn::MoreMenu => {
+                self.pending_modal = Some(PendingOverlayModal::MoreMenu(hwnd));
+            }
             ToolbarBtn::ColorPreset(idx) => {
                 if let Some(&(r, g, b)) = PRESET_COLORS.get(idx) {
                     self.active_style.r = r;
@@ -858,6 +1088,7 @@ impl<'a> OverlayRuntime<'a> {
                     self.active_style.b = b;
                     if self.annotations.selected_id.is_some() {
                         self.annotations.update_selected_style(self.active_style);
+                        self.invalidate_mosaic_cache();
                     }
                     self.repaint_all();
                 }
@@ -868,15 +1099,10 @@ impl<'a> OverlayRuntime<'a> {
                     2 => 6.5,
                     _ => 3.5,
                 };
-                self.active_style.font_size = match lv {
-                    0 => 15.0,
-                    2 => 28.0,
-                    _ => 20.0,
-                };
                 self.active_style.mosaic_block = match lv {
                     0 => 6,
-                    2 => 16,
-                    _ => 10,
+                    2 => 18,
+                    _ => 11,
                 };
                 if self.annotations.selected_id.is_some() {
                     self.annotations.update_selected_style(self.active_style);
@@ -884,19 +1110,65 @@ impl<'a> OverlayRuntime<'a> {
                 }
                 self.repaint_all();
             }
-            ToolbarBtn::ToggleFillOrBlur => {
-                if self.active_tool == Some(AnnotationTool::Mosaic) {
-                    self.active_style.mosaic_mode = match self.active_style.mosaic_mode {
-                        MosaicMode::Pixelate => MosaicMode::Blur,
-                        MosaicMode::Blur => MosaicMode::Pixelate,
-                    };
-                } else {
-                    self.active_style.filled = !self.active_style.filled;
+            ToolbarBtn::ToggleFill => {
+                self.active_style.filled = !self.active_style.filled;
+                if self.annotations.selected_id.is_some() {
+                    self.annotations.update_selected_style(self.active_style);
+                }
+                self.repaint_all();
+            }
+            ToolbarBtn::SetMosaicMode(mode) => {
+                self.active_style.mosaic_mode = mode;
+                // 切到纯色安全打码时，若仍停在默认警示红，可选用沉稳深墨或保留用户已选色。
+                if mode == MosaicMode::Solid
+                    && (self.active_style.r, self.active_style.g, self.active_style.b)
+                        == (239, 68, 68)
+                {
+                    self.active_style.r = 15;
+                    self.active_style.g = 23;
+                    self.active_style.b = 42;
                 }
                 if self.annotations.selected_id.is_some() {
                     self.annotations.update_selected_style(self.active_style);
                     self.invalidate_mosaic_cache();
                 }
+                self.repaint_all();
+            }
+            ToolbarBtn::ToggleMosaicBrush => {
+                self.active_style.mosaic_brush = !self.active_style.mosaic_brush;
+                self.repaint_all();
+            }
+            ToolbarBtn::FontSizeDelta(delta) => {
+                let next = (self.active_style.font_size + delta as f32).clamp(12.0, 120.0);
+                self.active_style.font_size = next;
+                if let Some(updated) = self.annotations.adjust_selected_font_size(delta as f32) {
+                    self.active_style.font_size = updated;
+                }
+                self.repaint_all();
+            }
+            ToolbarBtn::ToggleTextBackdrop => {
+                self.active_style.text_backdrop = !self.active_style.text_backdrop;
+                if let Some(sel_id) = self.annotations.selected_id {
+                    if let Some(item) = self.annotations.get_item(sel_id) {
+                        if matches!(item.kind, AnnotationKind::Text { .. }) {
+                            self.annotations.begin_edit_snapshot();
+                            if let Some(it) = self.annotations.get_item_mut(sel_id) {
+                                it.style.text_backdrop = self.active_style.text_backdrop;
+                                if let AnnotationKind::Text { with_backdrop, .. } = &mut it.kind {
+                                    *with_backdrop = self.active_style.text_backdrop;
+                                }
+                            }
+                        }
+                    }
+                }
+                self.repaint_all();
+            }
+            ToolbarBtn::EraserSize(lv) => {
+                self.active_style.eraser_radius = match lv {
+                    0 => 8.0,
+                    2 => 28.0,
+                    _ => 16.0,
+                };
                 self.repaint_all();
             }
             ToolbarBtn::PickSourceLang => {
@@ -908,6 +1180,14 @@ impl<'a> OverlayRuntime<'a> {
             ToolbarBtn::ToggleOrigTrans => {
                 if !self.overlay_layouts.is_empty() {
                     self.show_translated = !self.show_translated;
+                    self.repaint_all();
+                }
+            }
+            ToolbarBtn::CopySelectedText => {
+                if let Some(txt) = self.current_ocr_selected_text() {
+                    let _ = copy_text_to_clipboard(&txt);
+                    let cnt = txt.chars().count();
+                    self.status_toast = Some(format!("已复制划选文字（{cnt} 字）"));
                     self.repaint_all();
                 }
             }
@@ -1081,6 +1361,10 @@ fn build_preview_item(
                 }
             }
         }
+        AnnotationTool::Eraser => AnnotationKind::EraserStroke {
+            points: points.to_vec(),
+            radius: style.eraser_radius,
+        },
         _ => return None,
     };
     Some(crate::annotate::AnnotationItem {
@@ -1101,11 +1385,15 @@ fn render_single_monitor_overlay(
     active_style: AnnotationStyle,
     preview_item: Option<&crate::annotate::AnnotationItem>,
     text_edit: Option<&ActiveTextEdit>,
-    cached_mosaiced_sel: Option<&(RectPx, BgraImage)>,
+    mosaiced_sel_img: Option<&BgraImage>,
+    hover_btn: Option<(RectDip, ToolbarBtn)>,
+    hover_local_px: Option<(f32, f32)>,
     ocr_mode_active: bool,
     ocr_doc: Option<&OcrDocument>,
+    ocr_glyphs: &[OcrSelectableGlyph],
+    ocr_sel_range: Option<(usize, usize)>,
+    ocr_sel_char_count: usize,
     qr_codes: &[QrDetection],
-    selected_ocr_indices: &[usize],
     translate_mode_active: bool,
     show_translated: bool,
     overlay_layouts: &[OverlayBlockLayout],
@@ -1161,7 +1449,7 @@ fn render_single_monitor_overlay(
             }
         }
 
-        // 3. 选区内容层：马赛克预览 -> 原位译文层 -> OCR/QR 框 -> 矢量标注层 -> 内联文字光标
+        // 3. 选区内容层：实时马赛克/安全纯色遮盖 -> 原位译文层 -> OCR 自由划选层 -> 分层矢量标注（含局部橡皮擦）-> 内联文字编辑器
         if let Some(sel_px) = session.selection_px {
             let sel_dip = mon.virtual_rect_to_local_dip(sel_px);
             let m_sel = Matrix3x2 {
@@ -1174,7 +1462,7 @@ fn render_single_monitor_overlay(
             };
             dc.SetTransform(&m_sel);
 
-            if let Some((_, m_img)) = cached_mosaiced_sel {
+            if let Some(m_img) = mosaiced_sel_img {
                 if let Ok(mbmp) =
                     SharedGpu::create_bitmap_bgra(dc, m_img.width, m_img.height, &m_img.pixels)
                 {
@@ -1204,25 +1492,47 @@ fn render_single_monitor_overlay(
             }
 
             if ocr_mode_active {
+                // 极淡识别行提示底框 + 精准自由划选蓝底高亮（绝不整段硬框）
                 if let Some(doc) = ocr_doc {
-                    let hi = rgba(37, 99, 235, 0.24);
-                    let bd = rgba(37, 99, 235, 0.72);
-                    if let (Ok(hb), Ok(bb)) = (
-                        dc.CreateSolidColorBrush(&hi, None),
-                        dc.CreateSolidColorBrush(&bd, None),
+                    let subtle_fill = rgba(37, 99, 235, 0.06);
+                    let subtle_bd = rgba(37, 99, 235, 0.28);
+                    if let (Ok(sf), Ok(sb)) = (
+                        dc.CreateSolidColorBrush(&subtle_fill, None),
+                        dc.CreateSolidColorBrush(&subtle_bd, None),
                     ) {
-                        for (i, blk) in doc.blocks.iter().enumerate() {
-                            let r = blk.rect_px;
+                        for line in &doc.lines {
+                            let r = line.rect_px;
                             let rc = D2D_RECT_F {
                                 left: r.left as f32,
                                 top: r.top as f32,
                                 right: r.right as f32,
                                 bottom: r.bottom as f32,
                             };
-                            if selected_ocr_indices.contains(&i) {
-                                dc.FillRectangle(&rc, &hb);
-                            }
-                            dc.DrawRectangle(&rc, &bb, 1.2, None);
+                            dc.FillRectangle(&rc, &sf);
+                            dc.DrawRectangle(&rc, &sb, 0.8, None);
+                        }
+                    }
+                }
+                if let Some((a, b)) = ocr_sel_range {
+                    let hi = rgba(37, 99, 235, 0.34);
+                    let bd = rgba(37, 99, 235, 0.88);
+                    if let (Ok(hb), Ok(bb)) = (
+                        dc.CreateSolidColorBrush(&hi, None),
+                        dc.CreateSolidColorBrush(&bd, None),
+                    ) {
+                        for r in selected_line_rects(ocr_glyphs, a, b) {
+                            let rr = D2D1_ROUNDED_RECT {
+                                rect: D2D_RECT_F {
+                                    left: r.left as f32 - 1.0,
+                                    top: r.top as f32 - 1.0,
+                                    right: r.right as f32 + 1.0,
+                                    bottom: r.bottom as f32 + 1.0,
+                                },
+                                radiusX: 3.0,
+                                radiusY: 3.0,
+                            };
+                            dc.FillRoundedRectangle(&rr, &hb);
+                            dc.DrawRoundedRectangle(&rr, &bb, 1.0, None);
                         }
                     }
                 }
@@ -1247,17 +1557,38 @@ fn render_single_monitor_overlay(
                 }
             }
 
-            draw_annotations_d2d(
+            draw_annotations_d2d_layered(
                 dc,
-                &gpu.d2d_factory,
-                &gpu.dwrite_factory,
+                gpu,
                 annotations,
+                preview_item,
+                Some((sel_px.width() as u32, sel_px.height() as u32)),
                 active_tool.is_some() || annotations.selected_id.is_some(),
             );
-            if let Some(prev) = preview_item {
-                let mut tmp = AnnotationDoc::new();
-                tmp.items.push(prev.clone());
-                draw_annotations_d2d(dc, &gpu.d2d_factory, &gpu.dwrite_factory, &tmp, false);
+            // 激活橡皮擦且鼠标悬停在选区内时，未按下也实时显示清晰的圆形橡皮光标轮廓。
+            if active_tool == Some(AnnotationTool::Eraser) && preview_item.is_none() {
+                if let Some((hx, hy)) = hover_local_px {
+                    if hx >= 0.0
+                        && hy >= 0.0
+                        && hx <= sel_px.width() as f32
+                        && hy <= sel_px.height() as f32
+                    {
+                        let white = rgba(255, 255, 255, 0.95);
+                        let dark = rgba(15, 23, 42, 0.82);
+                        if let (Ok(wb), Ok(db)) = (
+                            dc.CreateSolidColorBrush(&white, None),
+                            dc.CreateSolidColorBrush(&dark, None),
+                        ) {
+                            let ell = D2D1_ELLIPSE {
+                                point: D2D_POINT_2F { x: hx, y: hy },
+                                radiusX: active_style.eraser_radius,
+                                radiusY: active_style.eraser_radius,
+                            };
+                            dc.DrawEllipse(&ell, &wb, 2.5, None);
+                            dc.DrawEllipse(&ell, &db, 1.2, None);
+                        }
+                    }
+                }
             }
             if let Some(te) = text_edit {
                 draw_inline_text_editor(dc, &gpu.dwrite_factory, te, active_style);
@@ -1335,19 +1666,23 @@ fn render_single_monitor_overlay(
             draw_magnifier(dc, &gpu.dwrite_factory, snapshot, session, mon, w_dip, h_dip);
         }
 
-        // 6. Lumina 通透浅色磨砂悬浮主工具条、二级属性条与翻译/OCR 操作条
+        // 6. PixPin 风格高清矢量图标悬浮主工具条、智能动态二级属性条、悬浮 Tooltip 与翻译/OCR 控制条
         if is_toolbar_monitor {
             if let Some(sel_px) = session.selection_px {
                 if session.phase == CapturePhase::Selected {
                     draw_toolbar_and_subbars(
                         dc,
+                        &gpu.d2d_factory,
                         &gpu.dwrite_factory,
                         mon,
                         sel_px,
                         active_tool,
                         active_style,
                         annotations,
+                        text_edit.is_some(),
+                        hover_btn,
                         ocr_mode_active,
+                        ocr_sel_char_count,
                         qr_codes,
                         translate_mode_active,
                         show_translated,
@@ -1381,14 +1716,26 @@ unsafe fn draw_inline_text_editor(
     edit: &ActiveTextEdit,
     style: AnnotationStyle,
 ) {
+    let chars: Vec<char> = edit.input.text.chars().collect();
+    let cur = edit.input.cursor.min(chars.len());
+    let prefix: String = chars[..cur].iter().collect();
+    let suffix: String = chars[cur..].iter().collect();
     let display = if edit.input.ime_composing {
-        format!("{}[{}]|", edit.input.text, edit.input.ime_comp_str)
+        format!("{prefix}[{}]|{suffix}", edit.input.ime_comp_str)
     } else {
-        format!("{}|", edit.input.text)
+        format!("{prefix}|{suffix}")
     };
-    let w = (display.chars().count() as f32 * style.font_size * 0.72 + 24.0).clamp(110.0, 520.0);
-    let lines = display.lines().count().max(1) as f32;
-    let h = (lines * style.font_size * 1.4 + 14.0).max(34.0);
+    let max_line_units = display
+        .split('\n')
+        .map(|l| {
+            l.chars()
+                .map(|c| if c.is_ascii() { 0.62_f32 } else { 1.06_f32 })
+                .sum::<f32>()
+        })
+        .fold(3.0_f32, f32::max);
+    let w = (max_line_units * style.font_size + 28.0).clamp(110.0, 960.0);
+    let lines = display.split('\n').count().max(1) as f32;
+    let h = (lines * style.font_size * 1.42 + 16.0).max(style.font_size + 18.0);
     let rc = D2D_RECT_F {
         left: edit.pos_local_px.0,
         top: edit.pos_local_px.1,
@@ -1494,16 +1841,16 @@ unsafe fn draw_magnifier(
     dc.FillRoundedRectangle(&rr, &bg_b);
     dc.DrawRoundedRectangle(&rr, &bd_b, 1.0, None);
 
-    // 11×11 物理像素放大格
+    // 11×11 物理像素放大格（单笔刷 SetColor 复用，杜绝每帧 121 次 Brush 分配开销）
     let cell = 10.0_f32;
     let gx0 = left + 19.0;
     let gy0 = top + 10.0;
-    for dy in -5..=5 {
-        for dx in -5..=5 {
-            let p = PointPx::new(session.cursor_px.x + dx, session.cursor_px.y + dy);
-            let (r, g, b) = snapshot.sample_pixel_rgb(p).unwrap_or((240, 240, 240));
-            let c = rgba(r, g, b, 1.0);
-            if let Ok(pb) = dc.CreateSolidColorBrush(&c, None) {
+    if let Ok(pb) = dc.CreateSolidColorBrush(&rgba(240, 240, 240, 1.0), None) {
+        for dy in -5..=5 {
+            for dx in -5..=5 {
+                let p = PointPx::new(session.cursor_px.x + dx, session.cursor_px.y + dy);
+                let (r, g, b) = snapshot.sample_pixel_rgb(p).unwrap_or((240, 240, 240));
+                pb.SetColor(&rgba(r, g, b, 1.0));
                 let x = gx0 + (dx + 5) as f32 * cell;
                 let y = gy0 + (dy + 5) as f32 * cell;
                 let cell_rc = D2D_RECT_F {
@@ -1590,13 +1937,17 @@ unsafe fn draw_magnifier(
 #[allow(clippy::too_many_arguments)]
 unsafe fn draw_toolbar_and_subbars(
     dc: &windows::Win32::Graphics::Direct2D::ID2D1DeviceContext,
+    d2d_factory: &windows::Win32::Graphics::Direct2D::ID2D1Factory1,
     dwrite: &windows::Win32::Graphics::DirectWrite::IDWriteFactory,
     mon: MonitorInfo,
     sel_px: RectPx,
     active_tool: Option<AnnotationTool>,
     active_style: AnnotationStyle,
     annotations: &AnnotationDoc,
+    text_editing: bool,
+    hover_btn: Option<(RectDip, ToolbarBtn)>,
     ocr_mode_active: bool,
+    ocr_sel_char_count: usize,
     qr_codes: &[QrDetection],
     translate_mode_active: bool,
     show_translated: bool,
@@ -1605,43 +1956,56 @@ unsafe fn draw_toolbar_and_subbars(
     hit_buttons: &mut Vec<(RectDip, ToolbarBtn)>,
 ) {
     let scale = mon.scale_factor();
-    // 主悬浮工具条按钮定义（紧凑高辨识中文/符号标签，对齐 PixPin 排列顺序）
-    let main_items: &[(ToolbarBtn, &str, bool)] = &[
-        (ToolbarBtn::Tool(AnnotationTool::Rect), "矩", active_tool == Some(AnnotationTool::Rect)),
-        (ToolbarBtn::Tool(AnnotationTool::Ellipse), "圆", active_tool == Some(AnnotationTool::Ellipse)),
-        (ToolbarBtn::Tool(AnnotationTool::Arrow), "↗", active_tool == Some(AnnotationTool::Arrow)),
-        (ToolbarBtn::Tool(AnnotationTool::Pen), "笔", active_tool == Some(AnnotationTool::Pen)),
-        (ToolbarBtn::Tool(AnnotationTool::Highlighter), "荧", active_tool == Some(AnnotationTool::Highlighter)),
-        (ToolbarBtn::Tool(AnnotationTool::Mosaic), "码", active_tool == Some(AnnotationTool::Mosaic)),
-        (ToolbarBtn::Tool(AnnotationTool::Text), "T", active_tool == Some(AnnotationTool::Text)),
-        (ToolbarBtn::Tool(AnnotationTool::StepNumber), "①", active_tool == Some(AnnotationTool::StepNumber)),
-        (ToolbarBtn::Tool(AnnotationTool::Eraser), "擦", active_tool == Some(AnnotationTool::Eraser)),
-        (ToolbarBtn::ScrollCapture, "长图", false),
-        (ToolbarBtn::ExtractOcr, "取字", ocr_mode_active),
-        (ToolbarBtn::TranslateInPlace, "翻译", translate_mode_active),
-        (ToolbarBtn::Undo, "↶", false),
-        (ToolbarBtn::Redo, "↷", false),
-        (ToolbarBtn::Pin, "贴图", false),
-        (ToolbarBtn::Save, "保存", false),
-        (ToolbarBtn::Cancel, "✕", false),
-        (ToolbarBtn::ConfirmCopy, "✓", true),
+    let hovered_kind = hover_btn.map(|(_, b)| b);
+
+    // PixPin 风格高清矢量图标分组布局（左侧抓握点 + 绘图组 | 撤销重做 | 高频动作组 + 更多）
+    enum BarSlot {
+        Btn(ToolbarBtn, ToolbarIcon, bool),
+        Sep,
+    }
+    let slots: &[BarSlot] = &[
+        BarSlot::Btn(ToolbarBtn::Tool(AnnotationTool::Rect), ToolbarIcon::Rect, active_tool == Some(AnnotationTool::Rect)),
+        BarSlot::Btn(ToolbarBtn::Tool(AnnotationTool::Ellipse), ToolbarIcon::Ellipse, active_tool == Some(AnnotationTool::Ellipse)),
+        BarSlot::Btn(ToolbarBtn::Tool(AnnotationTool::Pen), ToolbarIcon::Pen, active_tool == Some(AnnotationTool::Pen)),
+        BarSlot::Btn(ToolbarBtn::Tool(AnnotationTool::Highlighter), ToolbarIcon::Highlighter, active_tool == Some(AnnotationTool::Highlighter)),
+        BarSlot::Btn(ToolbarBtn::Tool(AnnotationTool::Arrow), ToolbarIcon::Arrow, active_tool == Some(AnnotationTool::Arrow)),
+        BarSlot::Btn(ToolbarBtn::Tool(AnnotationTool::Text), ToolbarIcon::Text, active_tool == Some(AnnotationTool::Text)),
+        BarSlot::Btn(ToolbarBtn::Tool(AnnotationTool::StepNumber), ToolbarIcon::StepNumber, active_tool == Some(AnnotationTool::StepNumber)),
+        BarSlot::Btn(ToolbarBtn::Tool(AnnotationTool::Mosaic), ToolbarIcon::Mosaic, active_tool == Some(AnnotationTool::Mosaic)),
+        BarSlot::Btn(ToolbarBtn::Tool(AnnotationTool::Eraser), ToolbarIcon::Eraser, active_tool == Some(AnnotationTool::Eraser)),
+        BarSlot::Sep,
+        BarSlot::Btn(ToolbarBtn::Undo, ToolbarIcon::Undo, false),
+        BarSlot::Btn(ToolbarBtn::Redo, ToolbarIcon::Redo, false),
+        BarSlot::Sep,
+        BarSlot::Btn(ToolbarBtn::ScrollCapture, ToolbarIcon::ScrollCapture, false),
+        BarSlot::Btn(ToolbarBtn::ExtractOcr, ToolbarIcon::ExtractOcr, ocr_mode_active),
+        BarSlot::Btn(ToolbarBtn::TranslateInPlace, ToolbarIcon::Translate, translate_mode_active),
+        BarSlot::Btn(ToolbarBtn::Pin, ToolbarIcon::Pin, false),
+        BarSlot::Btn(ToolbarBtn::QuickSave, ToolbarIcon::Download, false),
+        BarSlot::Btn(ToolbarBtn::Cancel, ToolbarIcon::Close, false),
+        BarSlot::Btn(ToolbarBtn::ConfirmCopy, ToolbarIcon::CopyConfirm, true),
+        BarSlot::Btn(ToolbarBtn::MoreMenu, ToolbarIcon::More, false),
     ];
 
-    let btn_h = 30.0_f32;
-    let pad = 6.0_f32;
-    let gap = 3.0_f32;
-    let mut total_w_dip = pad * 2.0;
-    let widths: Vec<f32> = main_items
-        .iter()
-        .map(|(_, lbl, _)| if lbl.chars().count() >= 2 { 38.0 } else { 28.0 })
-        .collect();
-    for (i, &bw) in widths.iter().enumerate() {
-        total_w_dip += bw;
-        if i + 1 < widths.len() {
+    let btn_w = 32.0_f32;
+    let btn_h = 32.0_f32;
+    let sep_w = 10.0_f32;
+    let pad_l = 18.0_f32; // 预留左侧 2×3 抓握点呼吸空间
+    let pad_r = 7.0_f32;
+    let pad_y = 4.5_f32;
+    let gap = 2.0_f32;
+
+    let mut total_w_dip = pad_l + pad_r;
+    for (i, slot) in slots.iter().enumerate() {
+        total_w_dip += match slot {
+            BarSlot::Btn(_, _, _) => btn_w,
+            BarSlot::Sep => sep_w,
+        };
+        if i + 1 < slots.len() {
             total_w_dip += gap;
         }
     }
-    let bar_h_dip = btn_h + pad * 2.0;
+    let bar_h_dip = btn_h + pad_y * 2.0;
 
     let bar_px = clamp_floating_rect(
         sel_px,
@@ -1652,51 +2016,129 @@ unsafe fn draw_toolbar_and_subbars(
     );
     let bar_dip = mon.virtual_rect_to_local_dip(bar_px);
     draw_lumina_panel(dc, bar_dip, 10.0);
+    draw_grip_dots(dc, bar_dip.left + 8.0, (bar_dip.top + bar_dip.bottom) * 0.5);
 
-    let mut cx = bar_dip.left + pad;
-    let by = bar_dip.top + pad;
-    for ((btn, label, active), bw) in main_items.iter().zip(widths.iter()) {
-        let rc = RectDip::new(cx, by, cx + *bw, by + btn_h);
-        let enabled = match btn {
-            ToolbarBtn::Undo => annotations.can_undo(),
-            ToolbarBtn::Redo => annotations.can_redo(),
-            _ => true,
-        };
-        draw_toolbar_button(
-            dc,
-            dwrite,
-            rc,
-            label,
-            *active,
-            *btn == ToolbarBtn::ConfirmCopy,
-            enabled,
-        );
-        hit_buttons.push((rc, *btn));
-        cx += *bw + gap;
+    let sep_color = rgba(15, 23, 42, 0.12);
+    let sep_brush = dc.CreateSolidColorBrush(&sep_color, None).ok();
+    let mut cx = bar_dip.left + pad_l;
+    let by = bar_dip.top + pad_y;
+    for slot in slots {
+        match *slot {
+            BarSlot::Sep => {
+                if let Some(ref sb) = sep_brush {
+                    let sx = cx + sep_w * 0.5;
+                    dc.DrawLine(
+                        D2D_POINT_2F { x: sx, y: by + 6.0 },
+                        D2D_POINT_2F {
+                            x: sx,
+                            y: by + btn_h - 6.0,
+                        },
+                        sb,
+                        1.0,
+                        None,
+                    );
+                }
+                cx += sep_w + gap;
+            }
+            BarSlot::Btn(btn, icon, active) => {
+                let rc = RectDip::new(cx, by, cx + btn_w, by + btn_h);
+                let enabled = match btn {
+                    ToolbarBtn::Undo => annotations.can_undo(),
+                    ToolbarBtn::Redo => annotations.can_redo(),
+                    _ => true,
+                };
+                let hovered = hovered_kind == Some(btn) && enabled;
+                let is_primary = btn == ToolbarBtn::ConfirmCopy;
+                draw_icon_toolbar_button(
+                    dc,
+                    d2d_factory,
+                    dwrite,
+                    rc,
+                    icon,
+                    active,
+                    hovered,
+                    is_primary,
+                    enabled,
+                );
+                hit_buttons.push((rc, btn));
+                cx += btn_w + gap;
+            }
+        }
     }
 
-    // 二级属性栏（选中任意绘图工具或选中已有矢量标注时显示）
-    let show_sub = matches!(
+    // 判断当前二级属性栏应呈现哪类工具专属控件（放在 Tooltip 之前以避让同侧冲突）
+    let selected_item_kind = annotations
+        .selected_id
+        .and_then(|id| annotations.get_item(id))
+        .map(|it| &it.kind);
+    let is_text_ctx = active_tool == Some(AnnotationTool::Text)
+        || text_editing
+        || matches!(selected_item_kind, Some(AnnotationKind::Text { .. }));
+    let is_mosaic_ctx = active_tool == Some(AnnotationTool::Mosaic)
+        || matches!(
+            selected_item_kind,
+            Some(AnnotationKind::MosaicRect { .. } | AnnotationKind::MosaicBrush { .. })
+        );
+    let is_eraser_ctx = active_tool == Some(AnnotationTool::Eraser);
+    let is_shape_fill_ctx = matches!(
         active_tool,
-        Some(
-            AnnotationTool::Rect
-                | AnnotationTool::Ellipse
-                | AnnotationTool::Arrow
-                | AnnotationTool::Polyline
-                | AnnotationTool::Pen
-                | AnnotationTool::Highlighter
-                | AnnotationTool::Mosaic
-                | AnnotationTool::Text
-                | AnnotationTool::StepNumber
+        Some(AnnotationTool::Rect | AnnotationTool::Ellipse)
+    ) || matches!(
+        selected_item_kind,
+        Some(AnnotationKind::Rect { .. } | AnnotationKind::Ellipse { .. })
+    );
+    let show_sub = is_text_ctx
+        || is_mosaic_ctx
+        || is_eraser_ctx
+        || matches!(
+            active_tool,
+            Some(
+                AnnotationTool::Rect
+                    | AnnotationTool::Ellipse
+                    | AnnotationTool::Arrow
+                    | AnnotationTool::Polyline
+                    | AnnotationTool::Pen
+                    | AnnotationTool::Highlighter
+                    | AnnotationTool::StepNumber
+            )
         )
-    ) || annotations.selected_id.is_some();
+        || annotations.selected_id.is_some();
+
+    let sel_dip_for_sub = mon.virtual_rect_to_local_dip(sel_px);
+    let mon_h_dip = mon.bounds_px.height() as f32 / scale;
+    let bar_is_above_sel = bar_dip.bottom <= sel_dip_for_sub.top + 2.0;
+
+    // 悬停在任意主工具图标上时，弹出精致深墨色悬浮 Tooltip（自动避让二级属性栏方向，永不遮挡）
+    if let Some((hrc, hbtn)) = hover_btn {
+        if let Some(tip) = hbtn.tooltip() {
+            let tw = (tip.chars().count() as f32 * 10.6 + 20.0).max(76.0);
+            let th = 26.0_f32;
+            let mon_w_dip = mon.bounds_px.width() as f32 / scale;
+            let tx = ((hrc.left + hrc.right - tw) * 0.5).clamp(6.0, (mon_w_dip - tw - 6.0).max(6.0));
+            let ty = if bar_is_above_sel && show_sub {
+                (bar_dip.bottom + 6.0).min(mon_h_dip - th - 4.0)
+            } else if bar_dip.top - th - 6.0 >= 4.0 {
+                bar_dip.top - th - 6.0
+            } else {
+                bar_dip.bottom + 6.0
+            };
+            draw_dark_tooltip(dc, dwrite, RectDip::new(tx, ty, tx + tw, ty + th), tip);
+        }
+    }
 
     if show_sub {
-        let sub_w = 342.0_f32;
-        let sub_h = 34.0_f32;
-        let sel_dip_for_sub = mon.virtual_rect_to_local_dip(sel_px);
-        let mon_h_dip = mon.bounds_px.height() as f32 / scale;
-        let bar_is_above_sel = bar_dip.bottom <= sel_dip_for_sub.top + 2.0;
+        let sub_w: f32 = if is_mosaic_ctx {
+            504.0
+        } else if is_text_ctx {
+            396.0
+        } else if is_eraser_ctx {
+            286.0
+        } else if is_shape_fill_ctx {
+            356.0
+        } else {
+            296.0
+        };
+        let sub_h = 36.0_f32;
         let sub_y = if bar_is_above_sel {
             if bar_dip.top - 6.0 - sub_h >= 4.0 {
                 bar_dip.top - 6.0 - sub_h
@@ -1712,62 +2154,197 @@ unsafe fn draw_toolbar_and_subbars(
             .left
             .clamp(6.0, (mon.bounds_px.width() as f32 / scale - sub_w - 6.0).max(6.0));
         let sub_rc = RectDip::new(sub_x, sub_y, sub_x + sub_w, sub_y + sub_h);
-        draw_lumina_panel(dc, sub_rc, 8.0);
+        draw_lumina_panel(dc, sub_rc, 9.0);
 
-        let mut sx = sub_rc.left + 8.0;
+        let mut sx = sub_rc.left + 10.0;
         let cy = (sub_rc.top + sub_rc.bottom) * 0.5;
-        for (idx, &(r, g, b)) in PRESET_COLORS.iter().enumerate() {
-            let dot_rc = RectDip::new(sx, cy - 9.0, sx + 18.0, cy + 9.0);
-            let is_cur = active_style.r == r && active_style.g == g && active_style.b == b;
-            let c = rgba(r, g, b, 1.0);
-            let ring = if is_cur {
-                rgba(37, 99, 235, 1.0)
-            } else {
-                rgba(15, 23, 42, 0.22)
-            };
-            if let (Ok(cb), Ok(rb)) = (
-                dc.CreateSolidColorBrush(&c, None),
-                dc.CreateSolidColorBrush(&ring, None),
-            ) {
-                let ell = D2D1_ELLIPSE {
-                    point: D2D_POINT_2F {
-                        x: sx + 9.0,
-                        y: cy,
-                    },
-                    radiusX: 7.0,
-                    radiusY: 7.0,
+
+        if is_eraser_ctx {
+            // 局部橡皮擦专属属性：3 档大小圆点 + 简洁提示
+            for (lv, rad_vis) in [(0u8, 3.5_f32), (1u8, 5.5_f32), (2u8, 7.5_f32)] {
+                let b_rc = RectDip::new(sx, sub_rc.top + 4.0, sx + 28.0, sub_rc.bottom - 4.0);
+                let is_cur = match lv {
+                    0 => active_style.eraser_radius <= 11.0,
+                    2 => active_style.eraser_radius >= 22.0,
+                    _ => active_style.eraser_radius > 11.0 && active_style.eraser_radius < 22.0,
                 };
-                dc.FillEllipse(&ell, &cb);
-                dc.DrawEllipse(&ell, &rb, if is_cur { 2.2 } else { 1.0 }, None);
+                draw_size_dot_button(
+                    dc,
+                    b_rc,
+                    rad_vis,
+                    is_cur,
+                    hovered_kind == Some(ToolbarBtn::EraserSize(lv)),
+                );
+                hit_buttons.push((b_rc, ToolbarBtn::EraserSize(lv)));
+                sx += 30.0;
             }
-            hit_buttons.push((dot_rc, ToolbarBtn::ColorPreset(idx)));
-            sx += 22.0;
-        }
-        sx += 6.0;
-        for (lv, lbl) in [(0u8, "细"), (1u8, "中"), (2u8, "粗")] {
-            let b_rc = RectDip::new(sx, sub_rc.top + 4.0, sx + 26.0, sub_rc.bottom - 4.0);
-            let is_cur = match lv {
-                0 => active_style.stroke_width <= 2.5,
-                2 => active_style.stroke_width >= 5.5,
-                _ => active_style.stroke_width > 2.5 && active_style.stroke_width < 5.5,
-            };
-            draw_toolbar_button(dc, dwrite, b_rc, lbl, is_cur, false, true);
-            hit_buttons.push((b_rc, ToolbarBtn::StrokeLevel(lv)));
-            sx += 29.0;
-        }
-        let toggle_lbl = if active_tool == Some(AnnotationTool::Mosaic) {
-            match active_style.mosaic_mode {
-                MosaicMode::Pixelate => "像素",
-                MosaicMode::Blur => "模糊",
-            }
-        } else if active_style.filled {
-            "实心"
+            let tip_rc = RectDip::new(sx + 6.0, sub_rc.top + 4.0, sub_rc.right - 8.0, sub_rc.bottom - 4.0);
+            draw_subbar_hint(
+                dc,
+                dwrite,
+                tip_rc,
+                &format!("局部擦除 {}px · 滚轮可调", active_style.eraser_radius.round() as i32),
+            );
         } else {
-            "描边"
-        };
-        let t_rc = RectDip::new(sx + 4.0, sub_rc.top + 4.0, sx + 54.0, sub_rc.bottom - 4.0);
-        draw_toolbar_button(dc, dwrite, t_rc, toggle_lbl, active_style.filled, false, true);
-        hit_buttons.push((t_rc, ToolbarBtn::ToggleFillOrBlur));
+            // 8 色圆点色板
+            for (idx, &(r, g, b)) in PRESET_COLORS.iter().enumerate() {
+                let dot_rc = RectDip::new(sx, cy - 9.5, sx + 19.0, cy + 9.5);
+                let is_cur = active_style.r == r && active_style.g == g && active_style.b == b;
+                let c = rgba(r, g, b, 1.0);
+                let ring = if is_cur {
+                    rgba(37, 99, 235, 1.0)
+                } else {
+                    rgba(15, 23, 42, 0.22)
+                };
+                if let (Ok(cb), Ok(rb)) = (
+                    dc.CreateSolidColorBrush(&c, None),
+                    dc.CreateSolidColorBrush(&ring, None),
+                ) {
+                    let ell = D2D1_ELLIPSE {
+                        point: D2D_POINT_2F { x: sx + 9.5, y: cy },
+                        radiusX: 7.0,
+                        radiusY: 7.0,
+                    };
+                    dc.FillEllipse(&ell, &cb);
+                    dc.DrawEllipse(&ell, &rb, if is_cur { 2.2 } else { 1.0 }, None);
+                }
+                hit_buttons.push((dot_rc, ToolbarBtn::ColorPreset(idx)));
+                sx += 22.0;
+            }
+            sx += 6.0;
+
+            if is_text_ctx {
+                // 文字专属：A- / 当前字号 / A+ 步进调节 + 底板开关
+                let btn_dec = RectDip::new(sx, sub_rc.top + 4.0, sx + 30.0, sub_rc.bottom - 4.0);
+                draw_toolbar_button(
+                    dc,
+                    dwrite,
+                    btn_dec,
+                    "A-",
+                    hovered_kind == Some(ToolbarBtn::FontSizeDelta(-4)),
+                    false,
+                    true,
+                );
+                hit_buttons.push((btn_dec, ToolbarBtn::FontSizeDelta(-4)));
+                sx += 32.0;
+
+                let size_lbl = format!("{}px", active_style.font_size.round() as i32);
+                draw_subbar_hint(
+                    dc,
+                    dwrite,
+                    RectDip::new(sx, sub_rc.top + 4.0, sx + 44.0, sub_rc.bottom - 4.0),
+                    &size_lbl,
+                );
+                sx += 46.0;
+
+                let btn_inc = RectDip::new(sx, sub_rc.top + 4.0, sx + 30.0, sub_rc.bottom - 4.0);
+                draw_toolbar_button(
+                    dc,
+                    dwrite,
+                    btn_inc,
+                    "A+",
+                    hovered_kind == Some(ToolbarBtn::FontSizeDelta(4)),
+                    false,
+                    true,
+                );
+                hit_buttons.push((btn_inc, ToolbarBtn::FontSizeDelta(4)));
+                sx += 36.0;
+
+                let btn_bg = RectDip::new(sx, sub_rc.top + 4.0, sx + 48.0, sub_rc.bottom - 4.0);
+                draw_toolbar_button(
+                    dc,
+                    dwrite,
+                    btn_bg,
+                    "底板",
+                    active_style.text_backdrop,
+                    false,
+                    true,
+                );
+                hit_buttons.push((btn_bg, ToolbarBtn::ToggleTextBackdrop));
+            } else if is_mosaic_ctx {
+                // 打码专属：像素 / 模糊 / 纯色(安全防破译) + 框选/涂抹 + 3 档块度圆点
+                for (mode, lbl, bw) in [
+                    (MosaicMode::Pixelate, "像素", 42.0_f32),
+                    (MosaicMode::Blur, "模糊", 42.0_f32),
+                    (MosaicMode::Solid, "纯色(安全)", 72.0_f32),
+                ] {
+                    let brc = RectDip::new(sx, sub_rc.top + 4.0, sx + bw, sub_rc.bottom - 4.0);
+                    draw_toolbar_button(
+                        dc,
+                        dwrite,
+                        brc,
+                        lbl,
+                        active_style.mosaic_mode == mode,
+                        false,
+                        true,
+                    );
+                    hit_buttons.push((brc, ToolbarBtn::SetMosaicMode(mode)));
+                    sx += bw + 4.0;
+                }
+                let shape_rc = RectDip::new(sx + 2.0, sub_rc.top + 4.0, sx + 48.0, sub_rc.bottom - 4.0);
+                draw_toolbar_button(
+                    dc,
+                    dwrite,
+                    shape_rc,
+                    if active_style.mosaic_brush { "涂抹" } else { "框选" },
+                    active_style.mosaic_brush,
+                    false,
+                    true,
+                );
+                hit_buttons.push((shape_rc, ToolbarBtn::ToggleMosaicBrush));
+                sx += 54.0;
+
+                for (lv, rad_vis) in [(0u8, 3.0_f32), (1u8, 4.8_f32), (2u8, 6.6_f32)] {
+                    let b_rc = RectDip::new(sx, sub_rc.top + 4.0, sx + 26.0, sub_rc.bottom - 4.0);
+                    let is_cur = match lv {
+                        0 => active_style.mosaic_block <= 8,
+                        2 => active_style.mosaic_block >= 15,
+                        _ => active_style.mosaic_block > 8 && active_style.mosaic_block < 15,
+                    };
+                    draw_size_dot_button(
+                        dc,
+                        b_rc,
+                        rad_vis,
+                        is_cur,
+                        hovered_kind == Some(ToolbarBtn::StrokeLevel(lv)),
+                    );
+                    hit_buttons.push((b_rc, ToolbarBtn::StrokeLevel(lv)));
+                    sx += 28.0;
+                }
+            } else {
+                // 常规绘图：3 个不同直径的精致圆点代表线宽 + 可选实心开关
+                for (lv, rad_vis) in [(0u8, 2.8_f32), (1u8, 4.6_f32), (2u8, 6.6_f32)] {
+                    let b_rc = RectDip::new(sx, sub_rc.top + 4.0, sx + 28.0, sub_rc.bottom - 4.0);
+                    let is_cur = match lv {
+                        0 => active_style.stroke_width <= 2.5,
+                        2 => active_style.stroke_width >= 5.5,
+                        _ => active_style.stroke_width > 2.5 && active_style.stroke_width < 5.5,
+                    };
+                    draw_size_dot_button(
+                        dc,
+                        b_rc,
+                        rad_vis,
+                        is_cur,
+                        hovered_kind == Some(ToolbarBtn::StrokeLevel(lv)),
+                    );
+                    hit_buttons.push((b_rc, ToolbarBtn::StrokeLevel(lv)));
+                    sx += 30.0;
+                }
+                if is_shape_fill_ctx {
+                    let t_rc = RectDip::new(sx + 4.0, sub_rc.top + 4.0, sx + 54.0, sub_rc.bottom - 4.0);
+                    draw_toolbar_button(
+                        dc,
+                        dwrite,
+                        t_rc,
+                        if active_style.filled { "实心" } else { "描边" },
+                        active_style.filled,
+                        false,
+                        true,
+                    );
+                    hit_buttons.push((t_rc, ToolbarBtn::ToggleFill));
+                }
+            }
+        }
     }
 
     // 原位翻译或 OCR/二维码 顶部紧凑控制条
@@ -1809,8 +2386,15 @@ unsafe fn draw_toolbar_and_subbars(
                 format!("识别:{} ▾", lang_display_label(source_lang)),
                 false,
             ));
+            if ocr_sel_char_count > 0 {
+                items.push((
+                    ToolbarBtn::CopySelectedText,
+                    format!("复制选中({ocr_sel_char_count}字)"),
+                    true,
+                ));
+            }
             items.push((ToolbarBtn::CopyAllText, "复制全文".to_string(), false));
-            items.push((ToolbarBtn::TranslateInPlace, "原位翻译".to_string(), true));
+            items.push((ToolbarBtn::TranslateInPlace, "原位翻译".to_string(), false));
             for (qi, qr) in qr_codes.iter().enumerate().take(2) {
                 items.push((ToolbarBtn::CopyQr(qi), "复制码内容".to_string(), false));
                 if qr.is_url {
@@ -1820,7 +2404,7 @@ unsafe fn draw_toolbar_and_subbars(
         }
         let btn_ws: Vec<f32> = items
             .iter()
-            .map(|(_, s, _)| (s.chars().count() as f32 * 11.0 + 18.0).max(62.0))
+            .map(|(_, s, _)| (s.chars().count() as f32 * 10.6 + 18.0).max(62.0))
             .collect();
         let ctrl_w = btn_ws.iter().sum::<f32>() + (items.len().saturating_sub(1) as f32 * 4.0) + 12.0;
         let ctrl_x = sel_dip
@@ -1835,6 +2419,202 @@ unsafe fn draw_toolbar_and_subbars(
             draw_toolbar_button(dc, dwrite, brc, &label, hl, false, true);
             hit_buttons.push((brc, btn));
             x += bw + 4.0;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_icon_toolbar_button(
+    dc: &windows::Win32::Graphics::Direct2D::ID2D1DeviceContext,
+    d2d_factory: &windows::Win32::Graphics::Direct2D::ID2D1Factory1,
+    dwrite: &windows::Win32::Graphics::DirectWrite::IDWriteFactory,
+    rc: RectDip,
+    icon: ToolbarIcon,
+    active: bool,
+    hovered: bool,
+    primary_accent: bool,
+    enabled: bool,
+) {
+    let rr = D2D1_ROUNDED_RECT {
+        rect: D2D_RECT_F {
+            left: rc.left,
+            top: rc.top,
+            right: rc.right,
+            bottom: rc.bottom,
+        },
+        radiusX: 7.0,
+        radiusY: 7.0,
+    };
+    if primary_accent {
+        let fill = if hovered {
+            rgba(29, 78, 216, 0.98)
+        } else {
+            rgba(37, 99, 235, 0.95)
+        };
+        if let Ok(b) = dc.CreateSolidColorBrush(&fill, None) {
+            dc.FillRoundedRectangle(&rr, &b);
+        }
+    } else if active {
+        let fill = rgba(37, 99, 235, 0.14);
+        let bd = rgba(37, 99, 235, 0.42);
+        if let (Ok(fb), Ok(bb)) = (
+            dc.CreateSolidColorBrush(&fill, None),
+            dc.CreateSolidColorBrush(&bd, None),
+        ) {
+            dc.FillRoundedRectangle(&rr, &fb);
+            dc.DrawRoundedRectangle(&rr, &bb, 1.0, None);
+        }
+    } else if hovered {
+        let fill = rgba(15, 23, 42, 0.075);
+        if let Ok(fb) = dc.CreateSolidColorBrush(&fill, None) {
+            dc.FillRoundedRectangle(&rr, &fb);
+        }
+    }
+
+    let ink = if primary_accent {
+        rgba(255, 255, 255, 1.0)
+    } else if !enabled {
+        rgba(100, 116, 139, 0.38)
+    } else if active {
+        rgba(37, 99, 235, 1.0)
+    } else {
+        rgba(30, 41, 59, 0.92)
+    };
+    draw_toolbar_icon(dc, d2d_factory, dwrite, icon, rc, ink, primary_accent);
+}
+
+unsafe fn draw_size_dot_button(
+    dc: &windows::Win32::Graphics::Direct2D::ID2D1DeviceContext,
+    rc: RectDip,
+    radius: f32,
+    active: bool,
+    hovered: bool,
+) {
+    let rr = D2D1_ROUNDED_RECT {
+        rect: D2D_RECT_F {
+            left: rc.left,
+            top: rc.top,
+            right: rc.right,
+            bottom: rc.bottom,
+        },
+        radiusX: 6.0,
+        radiusY: 6.0,
+    };
+    if active {
+        if let Ok(fb) = dc.CreateSolidColorBrush(&rgba(37, 99, 235, 0.14), None) {
+            dc.FillRoundedRectangle(&rr, &fb);
+        }
+    } else if hovered {
+        if let Ok(fb) = dc.CreateSolidColorBrush(&rgba(15, 23, 42, 0.07), None) {
+            dc.FillRoundedRectangle(&rr, &fb);
+        }
+    }
+    let dot_c = if active {
+        rgba(37, 99, 235, 1.0)
+    } else {
+        rgba(51, 65, 85, 0.85)
+    };
+    if let Ok(db) = dc.CreateSolidColorBrush(&dot_c, None) {
+        let ell = D2D1_ELLIPSE {
+            point: D2D_POINT_2F {
+                x: (rc.left + rc.right) * 0.5,
+                y: (rc.top + rc.bottom) * 0.5,
+            },
+            radiusX: radius,
+            radiusY: radius,
+        };
+        dc.FillEllipse(&ell, &db);
+    }
+}
+
+unsafe fn draw_subbar_hint(
+    dc: &windows::Win32::Graphics::Direct2D::ID2D1DeviceContext,
+    dwrite: &windows::Win32::Graphics::DirectWrite::IDWriteFactory,
+    rc: RectDip,
+    text: &str,
+) {
+    if let Ok(ib) = dc.CreateSolidColorBrush(&rgba(51, 65, 85, 0.92), None) {
+        let fam = to_wide_null("Microsoft YaHei UI");
+        let loc = to_wide_null("zh-CN");
+        if let Ok(fmt) = dwrite.CreateTextFormat(
+            PCWSTR(fam.as_ptr()),
+            None,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL,
+            11.0,
+            PCWSTR(loc.as_ptr()),
+        ) {
+            let _ = fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+            let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            let wide: Vec<u16> = text.encode_utf16().collect();
+            dc.DrawText(
+                &wide,
+                &fmt,
+                &D2D_RECT_F {
+                    left: rc.left,
+                    top: rc.top,
+                    right: rc.right,
+                    bottom: rc.bottom,
+                },
+                &ib,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
+    }
+}
+
+unsafe fn draw_dark_tooltip(
+    dc: &windows::Win32::Graphics::Direct2D::ID2D1DeviceContext,
+    dwrite: &windows::Win32::Graphics::DirectWrite::IDWriteFactory,
+    rc: RectDip,
+    text: &str,
+) {
+    let bg = rgba(15, 23, 42, 0.88);
+    let fg = rgba(255, 255, 255, 0.96);
+    if let (Ok(bg_b), Ok(fg_b)) = (
+        dc.CreateSolidColorBrush(&bg, None),
+        dc.CreateSolidColorBrush(&fg, None),
+    ) {
+        let rr = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: rc.left,
+                top: rc.top,
+                right: rc.right,
+                bottom: rc.bottom,
+            },
+            radiusX: 6.0,
+            radiusY: 6.0,
+        };
+        dc.FillRoundedRectangle(&rr, &bg_b);
+        let fam = to_wide_null("Microsoft YaHei UI");
+        let loc = to_wide_null("zh-CN");
+        if let Ok(fmt) = dwrite.CreateTextFormat(
+            PCWSTR(fam.as_ptr()),
+            None,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL,
+            11.0,
+            PCWSTR(loc.as_ptr()),
+        ) {
+            let _ = fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+            let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            let wide: Vec<u16> = text.encode_utf16().collect();
+            dc.DrawText(
+                &wide,
+                &fmt,
+                &D2D_RECT_F {
+                    left: rc.left + 6.0,
+                    top: rc.top,
+                    right: rc.right - 6.0,
+                    bottom: rc.bottom,
+                },
+                &fg_b,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
         }
     }
 }
@@ -2096,11 +2876,12 @@ unsafe extern "system" fn overlay_wnd_proc(
         }
         _ if OVERLAY_IN_MODAL.with(|f| f.get()) => DefWindowProcW(hwnd, msg, wparam, lparam),
         WM_APP_UIA_HIT => {
-            if let Some(res) = rt.uia_worker.take_latest() {
-                if res.version == rt.uia_version {
-                    rt.session.apply_uia_candidates(res.rects);
-                    rt.repaint_all();
+            let trees = rt.uia_worker.drain_ready_trees();
+            if !trees.is_empty() {
+                for t in trees {
+                    rt.session.apply_window_uia_tree(t.hwnd_raw, t.rects);
                 }
+                rt.repaint_all();
             }
             LRESULT(0)
         }
@@ -2108,16 +2889,73 @@ unsafe extern "system" fn overlay_wnd_proc(
             rt.drain_async_messages();
             LRESULT(0)
         }
+        WM_SETCURSOR => {
+            let cursor_id = if rt.hover_btn.is_some() {
+                IDC_HAND
+            } else if rt.ocr_mode_active && rt.active_tool.is_none() {
+                let over_text = rt.hover_local_px.is_some_and(|(lx, ly)| {
+                    hit_test_glyph(&rt.ocr_glyphs, PointPx::new(lx as i32, ly as i32)).is_some()
+                });
+                if over_text {
+                    IDC_IBEAM
+                } else {
+                    IDC_CROSS
+                }
+            } else {
+                IDC_CROSS
+            };
+            if let Ok(cur) = LoadCursorW(None, cursor_id) {
+                SetCursor(cur);
+            }
+            LRESULT(1)
+        }
         WM_MOUSEMOVE => {
             let Some(mon) = find_mon(rt, hwnd) else {
                 return LRESULT(0);
             };
             let (cx, cy) = lparam_client_px(lparam);
+            let s = mon.scale_factor();
+            let dx_dip = cx as f32 / s;
+            let dy_dip = cy as f32 / s;
             let vpt = PointPx::new(mon.bounds_px.left + cx, mon.bounds_px.top + cy);
+
+            // 更新工具条悬停高亮与 Tooltip 状态
+            let new_hover = if !rt.dragging_new_anno
+                && rt.dragging_existing_id.is_none()
+                && !rt.ocr_dragging
+            {
+                rt.windows
+                    .iter()
+                    .find(|w| w.hwnd == hwnd)
+                    .and_then(|w| {
+                        w.hit_buttons
+                            .iter()
+                            .rev()
+                            .find(|(rc, _)| rc.contains(dx_dip, dy_dip))
+                            .copied()
+                    })
+            } else {
+                None
+            };
+            let hover_changed = rt.hover_btn.map(|(_, b)| b) != new_hover.map(|(_, b)| b);
+            rt.hover_btn = new_hover;
 
             if let Some(sel) = rt.session.selection_px {
                 let lx = (vpt.x - sel.left) as f32;
                 let ly = (vpt.y - sel.top) as f32;
+                rt.hover_local_px = Some((lx, ly));
+
+                if rt.ocr_dragging && rt.ocr_mode_active {
+                    if let Some(g_idx) =
+                        hit_test_glyph(&rt.ocr_glyphs, PointPx::new(lx as i32, ly as i32))
+                    {
+                        if rt.ocr_sel_head != Some(g_idx) {
+                            rt.ocr_sel_head = Some(g_idx);
+                            rt.repaint_all();
+                        }
+                    }
+                    return LRESULT(0);
+                }
 
                 if let (Some(id), Some(handle)) = (rt.dragging_existing_id, rt.dragging_handle) {
                     if !rt.edit_snapshot_taken {
@@ -2125,6 +2963,11 @@ unsafe extern "system" fn overlay_wnd_proc(
                         rt.edit_snapshot_taken = true;
                     }
                     rt.annotations.drag_handle(id, handle, lx, ly);
+                    if let Some(item) = rt.annotations.get_item(id) {
+                        if matches!(item.kind, AnnotationKind::Text { .. }) {
+                            rt.active_style.font_size = item.style.font_size;
+                        }
+                    }
                     rt.invalidate_mosaic_cache();
                     rt.repaint_all();
                     return LRESULT(0);
@@ -2147,21 +2990,36 @@ unsafe extern "system" fn overlay_wnd_proc(
                 if rt.dragging_new_anno {
                     rt.anno_curr_local = (lx, ly);
                     rt.anno_points.push((lx, ly));
-                    if rt.active_tool == Some(AnnotationTool::Eraser) {
-                        if rt.annotations.erase_at(lx, ly, 10.0) {
-                            rt.session.has_annotations = !rt.annotations.is_empty();
-                            rt.invalidate_mosaic_cache();
-                        }
-                    }
                     rt.repaint_all();
+                    return LRESULT(0);
+                }
+                // 悬停在选区态下：若启用橡皮擦（需跟着移动光标圆圈）或工具条 hover 变化则刷新
+                if rt.session.phase == CapturePhase::Selected
+                    && (hover_changed || rt.active_tool == Some(AnnotationTool::Eraser))
+                {
+                    rt.repaint_one(hwnd);
                     return LRESULT(0);
                 }
             }
 
             if rt.session.on_mouse_move(vpt) == CaptureAction::Repaint {
                 if rt.session.phase == CapturePhase::HoverDetect {
-                    rt.uia_version += 1;
-                    rt.uia_worker.request_probe(rt.uia_version, vpt);
+                    if let Some((h, wb)) = rt.session.current_hover_window() {
+                        // 若缓存中尚未命中足够精细的子控件（如最细框仍大于 140×140），后台沿光标位置极速下钻补细！
+                        let need_drill = !rt.session.window_uia_trees.contains_key(&h)
+                            || rt
+                                .session
+                                .current_hover_rect()
+                                .is_none_or(|r| r.width() > 140 && r.height() > 140);
+                        if need_drill {
+                            rt.uia_worker.request_drill_at(h, wb, vpt);
+                        }
+                        let vbox = detect_visual_box_at(&rt.snapshot, vpt, wb);
+                        rt.session.set_visual_box_hint(vbox);
+                    } else if let Some(mon) = rt.snapshot.desktop.monitor_at(vpt) {
+                        let vbox = detect_visual_box_at(&rt.snapshot, vpt, mon.bounds_px);
+                        rt.session.set_visual_box_hint(vbox);
+                    }
                 }
                 rt.repaint_all();
             }
@@ -2216,19 +3074,20 @@ unsafe extern "system" fn overlay_wnd_proc(
                     }
                 }
                 if rt.ocr_mode_active && rt.active_tool.is_none() {
-                    if let Some(ref doc) = rt.ocr_doc {
-                        if let Some((idx, blk)) = doc
-                            .blocks
-                            .iter()
-                            .enumerate()
-                            .find(|(_, b)| b.rect_px.contains(lpt))
-                        {
-                            rt.selected_ocr_indices = vec![idx];
-                            let _ = copy_text_to_clipboard(&blk.text);
-                            rt.status_toast = Some("已复制该段识别文字".to_string());
-                            rt.repaint_all();
-                            return LRESULT(0);
-                        }
+                    if let Some(g_idx) = hit_test_glyph(&rt.ocr_glyphs, lpt) {
+                        let _ = SetCapture(hwnd);
+                        rt.ocr_sel_anchor = Some(g_idx);
+                        rt.ocr_sel_head = Some(g_idx);
+                        rt.ocr_dragging = true;
+                        rt.repaint_all();
+                        return LRESULT(0);
+                    } else if sel.contains(vpt) {
+                        // 点击选区文字外空白：清空当前划选，方便重新框选或拖选
+                        rt.ocr_sel_anchor = None;
+                        rt.ocr_sel_head = None;
+                        rt.ocr_dragging = false;
+                        rt.repaint_all();
+                        return LRESULT(0);
                     }
                 }
 
@@ -2242,11 +3101,12 @@ unsafe extern "system" fn overlay_wnd_proc(
 
                     if rt.active_tool == Some(AnnotationTool::Eraser) {
                         let _ = SetCapture(hwnd);
+                        rt.annotations.selected_id = None;
                         rt.dragging_new_anno = true;
-                        if rt.annotations.erase_at(lx, ly, 10.0 * s) {
-                            rt.session.has_annotations = !rt.annotations.is_empty();
-                            rt.invalidate_mosaic_cache();
-                        }
+                        rt.anno_start_local = (lx, ly);
+                        rt.anno_curr_local = (lx, ly);
+                        rt.anno_points.clear();
+                        rt.anno_points.push((lx, ly));
                         rt.repaint_all();
                         return LRESULT(0);
                     }
@@ -2340,6 +3200,15 @@ unsafe extern "system" fn overlay_wnd_proc(
             let (cx, cy) = lparam_client_px(lparam);
             let vpt = PointPx::new(mon.bounds_px.left + cx, mon.bounds_px.top + cy);
 
+            if rt.ocr_dragging {
+                rt.ocr_dragging = false;
+                if let Some(sel_txt) = rt.current_ocr_selected_text() {
+                    let cnt = sel_txt.chars().count();
+                    rt.status_toast = Some(format!("已划选 {cnt} 字（按 Ctrl+C 或点上方「复制选中」即可复制）"));
+                }
+                rt.repaint_all();
+                return LRESULT(0);
+            }
             if let Some(edit_id) = rt.dragging_existing_id.take() {
                 if rt.dragging_handle.take().is_some() {
                     rt.annotations.normalize_item_geometry(edit_id);
@@ -2352,25 +3221,39 @@ unsafe extern "system" fn overlay_wnd_proc(
                 rt.dragging_new_anno = false;
                 if let Some(sel) = rt.session.selection_px {
                     rt.anno_curr_local = ((vpt.x - sel.left) as f32, (vpt.y - sel.top) as f32);
-                    let drag_dist = (rt.anno_curr_local.0 - rt.anno_start_local.0)
-                        .hypot(rt.anno_curr_local.1 - rt.anno_start_local.1);
-                    let valid_size = drag_dist >= 3.0
-                        || matches!(
-                            rt.active_tool,
-                            Some(AnnotationTool::Pen | AnnotationTool::Highlighter)
-                        ) && rt.anno_points.len() >= 3;
-                    if valid_size {
-                        if let Some(item) = build_preview_item(
-                            rt.active_tool,
-                            rt.active_style,
-                            rt.anno_start_local,
-                            rt.anno_curr_local,
-                            &rt.anno_points,
-                            is_key_down(VK_SHIFT.0),
-                        ) {
-                            rt.annotations.push_item(item.style, item.kind);
-                            rt.session.has_annotations = true;
+                    if rt.active_tool == Some(AnnotationTool::Eraser) {
+                        if !rt.anno_points.is_empty() {
+                            rt.annotations.push_eraser_stroke(
+                                rt.anno_points.clone(),
+                                rt.active_style.eraser_radius,
+                            );
+                            rt.session.has_annotations = !rt.annotations.is_empty();
                             rt.invalidate_mosaic_cache();
+                        }
+                    } else {
+                        let drag_dist = (rt.anno_curr_local.0 - rt.anno_start_local.0)
+                            .hypot(rt.anno_curr_local.1 - rt.anno_start_local.1);
+                        let valid_size = drag_dist >= 3.0
+                            || matches!(
+                                rt.active_tool,
+                                Some(AnnotationTool::Pen | AnnotationTool::Highlighter)
+                            ) && rt.anno_points.len() >= 3
+                            || (rt.active_tool == Some(AnnotationTool::Mosaic)
+                                && rt.active_style.mosaic_brush
+                                && rt.anno_points.len() >= 2);
+                        if valid_size {
+                            if let Some(item) = build_preview_item(
+                                rt.active_tool,
+                                rt.active_style,
+                                rt.anno_start_local,
+                                rt.anno_curr_local,
+                                &rt.anno_points,
+                                is_key_down(VK_SHIFT.0),
+                            ) {
+                                rt.annotations.push_item(item.style, item.kind);
+                                rt.session.has_annotations = true;
+                                rt.invalidate_mosaic_cache();
+                            }
                         }
                     }
                 }
@@ -2392,10 +3275,35 @@ unsafe extern "system" fn overlay_wnd_proc(
             if let Some(sel) = rt.session.selection_px {
                 let lx = (vpt.x - sel.left) as f32;
                 let ly = (vpt.y - sel.top) as f32;
-                // 双击已固化文字标注 -> 原地重新进入 IMM32 编辑！
+                // OCR 模式下双击某行文字 -> 快速选中该整行
+                if rt.ocr_mode_active && rt.active_tool.is_none() {
+                    if let Some(g_idx) =
+                        hit_test_glyph(&rt.ocr_glyphs, PointPx::new(lx as i32, ly as i32))
+                    {
+                        if let Some((first, last)) = line_span_for_glyph(&rt.ocr_glyphs, g_idx) {
+                            rt.ocr_sel_anchor = Some(first);
+                            rt.ocr_sel_head = Some(last);
+                            if let Some(txt) = rt.current_ocr_selected_text() {
+                                let _ = copy_text_to_clipboard(&txt);
+                                rt.status_toast = Some("已双击选中并复制该行文字".to_string());
+                            }
+                            rt.repaint_all();
+                            return LRESULT(0);
+                        }
+                    }
+                }
+                // 双击已固化文字标注 -> 原地重新进入 IMM32 编辑并同步原样式！
                 if let Some(hit_id) = rt.annotations.hit_test(lx, ly, 8.0) {
-                    if let Some(item) = rt.annotations.get_item(hit_id) {
-                        if let AnnotationKind::Text { x, y, text, .. } = &item.kind {
+                    if let Some(item) = rt.annotations.get_item(hit_id).cloned() {
+                        if let AnnotationKind::Text {
+                            x,
+                            y,
+                            text,
+                            with_backdrop,
+                        } = &item.kind
+                        {
+                            rt.active_style = item.style;
+                            rt.active_style.text_backdrop = *with_backdrop;
                             rt.text_edit = Some(ActiveTextEdit {
                                 editing_existing_id: Some(hit_id),
                                 pos_local_px: (*x, *y),
@@ -2408,7 +3316,7 @@ unsafe extern "system" fn overlay_wnd_proc(
                     }
                 }
                 // 选区内双击：对齐 PixPin 快速复制完成！
-                if sel.contains(vpt) && rt.active_tool.is_none() {
+                if sel.contains(vpt) && rt.active_tool.is_none() && !rt.ocr_mode_active {
                     rt.finish_copy();
                     return LRESULT(0);
                 }
@@ -2416,6 +3324,28 @@ unsafe extern "system" fn overlay_wnd_proc(
             LRESULT(0)
         }
         WM_RBUTTONUP => {
+            // 右键点「下载 ↓」图标 -> 弹出另存为对话框！
+            if let Some(mon) = find_mon(rt, hwnd) {
+                let (cx, cy) = lparam_client_px(lparam);
+                let s = mon.scale_factor();
+                let dx_dip = cx as f32 / s;
+                let dy_dip = cy as f32 / s;
+                let hit_save = rt
+                    .windows
+                    .iter()
+                    .find(|w| w.hwnd == hwnd)
+                    .and_then(|w| {
+                        w.hit_buttons
+                            .iter()
+                            .rev()
+                            .find(|(rc, _)| rc.contains(dx_dip, dy_dip))
+                            .map(|(_, b)| *b)
+                    });
+                if hit_save == Some(ToolbarBtn::QuickSave) {
+                    rt.request_save_as();
+                    return LRESULT(0);
+                }
+            }
             if rt.text_edit.is_some() {
                 rt.commit_active_text_edit();
                 rt.repaint_all();
@@ -2434,6 +3364,8 @@ unsafe extern "system" fn overlay_wnd_proc(
                 }
                 CaptureAction::Repaint => {
                     rt.ocr_mode_active = false;
+                    rt.ocr_sel_anchor = None;
+                    rt.ocr_sel_head = None;
                     rt.translate_mode_active = false;
                     rt.show_translated = false;
                     rt.overlay_layouts.clear();
@@ -2445,11 +3377,31 @@ unsafe extern "system" fn overlay_wnd_proc(
         }
         WM_MOUSEWHEEL => {
             let delta = ((wparam.0 >> 16) as i16) as i32;
+            let step = if delta > 0 { 1 } else { -1 };
             if rt.session.phase == CapturePhase::HoverDetect {
-                let step = if delta > 0 { 1 } else { -1 };
                 if rt.session.cycle_hover_depth(step) == CaptureAction::Repaint {
                     rt.repaint_all();
                 }
+            } else if rt.text_edit.is_some()
+                || rt.active_tool == Some(AnnotationTool::Text)
+                || rt.annotations.selected_id.is_some_and(|id| {
+                    rt.annotations
+                        .get_item(id)
+                        .is_some_and(|it| matches!(it.kind, AnnotationKind::Text { .. }))
+                })
+            {
+                // 滚轮实时缩放文字字号（输入态 & 选中文字双生效）
+                let d_fs = (step * 2) as f32;
+                rt.active_style.font_size = (rt.active_style.font_size + d_fs).clamp(12.0, 120.0);
+                if let Some(updated) = rt.annotations.adjust_selected_font_size(d_fs) {
+                    rt.active_style.font_size = updated;
+                }
+                rt.repaint_all();
+            } else if rt.active_tool == Some(AnnotationTool::Eraser) {
+                // 滚轮实时缩放局部橡皮擦直径
+                rt.active_style.eraser_radius =
+                    (rt.active_style.eraser_radius + (step * 3) as f32).clamp(6.0, 56.0);
+                rt.repaint_all();
             }
             LRESULT(0)
         }
@@ -2568,7 +3520,21 @@ unsafe extern "system" fn overlay_wnd_proc(
                 rt.repaint_all();
                 return LRESULT(0);
             }
-            if ctrl && vk == b'C' as u32 || vk == VK_RETURN.0 as u32 {
+            if ctrl && vk == b'C' as u32 {
+                // OCR 模式下若有自由划选的文字，Ctrl+C 优先复制选中文字而不关闭截图，方便继续选其他词！
+                if rt.ocr_mode_active {
+                    if let Some(txt) = rt.current_ocr_selected_text() {
+                        let _ = copy_text_to_clipboard(&txt);
+                        let cnt = txt.chars().count();
+                        rt.status_toast = Some(format!("已复制划选文字（{cnt} 字）"));
+                        rt.repaint_all();
+                        return LRESULT(0);
+                    }
+                }
+                rt.finish_copy();
+                return LRESULT(0);
+            }
+            if vk == VK_RETURN.0 as u32 {
                 rt.finish_copy();
                 return LRESULT(0);
             }
@@ -2577,7 +3543,7 @@ unsafe extern "system" fn overlay_wnd_proc(
                 return LRESULT(0);
             }
             if ctrl && vk == b'S' as u32 {
-                rt.request_save();
+                rt.request_save_as();
                 return LRESULT(0);
             }
             if ctrl && vk == b'Z' as u32 {

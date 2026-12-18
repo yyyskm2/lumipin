@@ -1,6 +1,8 @@
 //! 按需创建、关闭即销毁的高 DPI 原生轻量设置中心（异步 API 连通性测试 + 零 RefCell 重入风险）。
 
-use crate::config::{AppConfig, CustomApiConfig, OcrEngineKind, TranslateEngineKind};
+use crate::config::{
+    resolve_default_save_dir, AppConfig, CustomApiConfig, OcrEngineKind, TranslateEngineKind,
+};
 use crate::coords::PointPx;
 use crate::translate::http::WinHttpTransport;
 use crate::translate::openai_compat::test_openai_connection;
@@ -35,6 +37,7 @@ const ID_EDIT_HK_PIN: i32 = 1002;
 const ID_EDIT_HK_TOGGLE: i32 = 1003;
 const ID_CHK_AUTOSTART: i32 = 1004;
 const ID_CHK_PIN_LOCAL_OCR: i32 = 1005;
+const ID_EDIT_SAVE_DIR: i32 = 1006;
 
 const ID_CMB_SRC_LANG: i32 = 1010;
 const ID_CMB_DST_LANG: i32 = 1011;
@@ -53,6 +56,15 @@ const ID_BTN_TEST_TRANS: i32 = 1035;
 
 const ID_BTN_SAVE: i32 = 1090;
 const ID_BTN_CANCEL: i32 = 1091;
+const ID_BTN_EXIT_APP: i32 = 1092;
+
+/// 设置窗口交互结果。
+#[derive(Debug, Clone)]
+pub enum SettingsDialogOutcome {
+    Saved(AppConfig),
+    Cancelled,
+    ExitApp,
+}
 
 struct PendingBox {
     title: String,
@@ -62,7 +74,7 @@ struct PendingBox {
 
 struct DialogState {
     initial: AppConfig,
-    result: Option<AppConfig>,
+    outcome: SettingsDialogOutcome,
     done: bool,
     testing_api: bool,
     test_rx: Option<mpsc::Receiver<Result<String, String>>>,
@@ -74,12 +86,12 @@ thread_local! {
     static DIALOG_STATE: RefCell<Option<DialogState>> = const { RefCell::new(None) };
 }
 
-/// 打开模态设置窗口；保存返回 `Some(AppConfig)`，取消返回 `None`；退出前销毁全部窗口句柄。
+/// 打开模态设置窗口；保存返回 `Saved(AppConfig)`，点击退出后台返回 `ExitApp`，取消返回 `Cancelled`。
 pub fn show_settings_dialog(
     owner: HWND,
     current: &AppConfig,
     portable: bool,
-) -> Option<AppConfig> {
+) -> SettingsDialogOutcome {
     let class_w = to_wide_null(SETTINGS_CLASS);
     let title = if portable {
         "LumiPin 设置中心（便携模式：API Key 明文保存于 data\\config.json）"
@@ -98,7 +110,7 @@ pub fn show_settings_dialog(
     let dpi_scale = mon.map_or(1.0, |m| m.scale_factor());
     let s = |v: i32| ((v as f32) * dpi_scale).round() as i32;
     let win_w = s(624);
-    let win_h = s(648);
+    let win_h = s(684);
     let (win_x, win_y) = if let Some(m) = mon {
         let wa = m.work_area_px;
         (
@@ -110,7 +122,10 @@ pub fn show_settings_dialog(
     };
 
     unsafe {
-        let hinst: HINSTANCE = GetModuleHandleW(None).ok()?.into();
+        let Ok(hmod) = GetModuleHandleW(None) else {
+            return SettingsDialogOutcome::Cancelled;
+        };
+        let hinst: HINSTANCE = hmod.into();
         let wc = WNDCLASSW {
             lpfnWndProc: Some(settings_wnd_proc),
             hInstance: hinst,
@@ -121,7 +136,7 @@ pub fn show_settings_dialog(
         };
         RegisterClassW(&wc);
 
-        let hwnd = CreateWindowExW(
+        let Ok(hwnd) = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             PCWSTR(class_w.as_ptr()),
             PCWSTR(title_w.as_ptr()),
@@ -134,8 +149,9 @@ pub fn show_settings_dialog(
             None,
             hinst,
             None,
-        )
-        .ok()?;
+        ) else {
+            return SettingsDialogOutcome::Cancelled;
+        };
 
         let font_name = to_wide_null("Microsoft YaHei UI");
         let hfont: HFONT = CreateFontW(
@@ -161,7 +177,7 @@ pub fn show_settings_dialog(
         DIALOG_STATE.with(|cell| {
             *cell.borrow_mut() = Some(DialogState {
                 initial: current.clone(),
-                result: None,
+                outcome: SettingsDialogOutcome::Cancelled,
                 done: false,
                 testing_api: false,
                 test_rx: None,
@@ -195,7 +211,9 @@ pub fn show_settings_dialog(
             }
         }
 
-        let out = DIALOG_STATE.with(|c| c.borrow_mut().take().and_then(|d| d.result));
+        let out = DIALOG_STATE
+            .with(|c| c.borrow_mut().take().map(|d| d.outcome))
+            .unwrap_or(SettingsDialogOutcome::Cancelled);
         let _ = DestroyWindow(hwnd);
         if !hfont.0.is_null() {
             let _ = DeleteObject(HGDIOBJ(hfont.0));
@@ -300,6 +318,17 @@ unsafe fn build_settings_controls(
         BM_SETCHECK,
         WPARAM(usize::from(cfg.pin_auto_local_ocr)),
         LPARAM(0),
+    );
+
+    y += 30;
+    label(y, 20, 88, "默认保存：", controls);
+    let default_dir_str = resolve_default_save_dir(&cfg.last_save_dir)
+        .to_string_lossy()
+        .to_string();
+    add_ctrl(
+        hwnd, hinst, hfont, dpi_scale, "EDIT", &default_dir_str,
+        WS_BORDER | WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+        108, y, 480, 24, ID_EDIT_SAVE_DIR, controls,
     );
 
     y += 38;
@@ -444,7 +473,12 @@ unsafe fn build_settings_controls(
         108, y, 174, 28, ID_BTN_TEST_TRANS, controls,
     );
 
-    y += 56;
+    y += 50;
+    add_ctrl(
+        hwnd, hinst, hfont, dpi_scale, "BUTTON", "退出 LumiPin 后台",
+        WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
+        20, y, 148, 32, ID_BTN_EXIT_APP, controls,
+    );
     add_ctrl(
         hwnd, hinst, hfont, dpi_scale, "BUTTON", "保存并生效",
         WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
@@ -539,7 +573,16 @@ unsafe extern "system" fn settings_wnd_proc(
                 ID_BTN_CANCEL => {
                     DIALOG_STATE.with(|s| {
                         if let Some(ref mut st) = *s.borrow_mut() {
-                            st.result = None;
+                            st.outcome = SettingsDialogOutcome::Cancelled;
+                            st.done = true;
+                        }
+                    });
+                    return LRESULT(0);
+                }
+                ID_BTN_EXIT_APP => {
+                    DIALOG_STATE.with(|s| {
+                        if let Some(ref mut st) = *s.borrow_mut() {
+                            st.outcome = SettingsDialogOutcome::ExitApp;
                             st.done = true;
                         }
                     });
@@ -621,6 +664,7 @@ unsafe extern "system" fn settings_wnd_proc(
                         cfg.hotkey_toggle_pins = hk_tog;
                         cfg.auto_start = get_checkbox(&st.controls, ID_CHK_AUTOSTART);
                         cfg.pin_auto_local_ocr = get_checkbox(&st.controls, ID_CHK_PIN_LOCAL_OCR);
+                        cfg.last_save_dir = get_ctrl_text(&st.controls, ID_EDIT_SAVE_DIR);
 
                         let src_i = get_combobox_idx(&st.controls, ID_CMB_SRC_LANG);
                         let dst_i = get_combobox_idx(&st.controls, ID_CMB_DST_LANG);
@@ -652,7 +696,7 @@ unsafe extern "system" fn settings_wnd_proc(
                         cfg.translate_api.model =
                             get_ctrl_text(&st.controls, ID_EDIT_TRANS_MODEL);
                         cfg.translate_api.api_key = get_ctrl_text(&st.controls, ID_EDIT_TRANS_KEY);
-                        st.result = Some(cfg);
+                        st.outcome = SettingsDialogOutcome::Saved(cfg);
                         st.done = true;
                     });
                     return LRESULT(0);
@@ -664,7 +708,7 @@ unsafe extern "system" fn settings_wnd_proc(
         WM_CLOSE => {
             DIALOG_STATE.with(|s| {
                 if let Some(ref mut st) = *s.borrow_mut() {
-                    st.result = None;
+                    st.outcome = SettingsDialogOutcome::Cancelled;
                     st.done = true;
                 }
             });

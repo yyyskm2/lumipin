@@ -4,8 +4,8 @@ pub mod mosaic;
 pub mod render;
 
 use crate::annotate::mosaic::{
-    apply_blur_rect, apply_blur_stroke, apply_mosaic_rect, apply_mosaic_stroke,
-    dist_sq_point_segment,
+    apply_blur_rect, apply_blur_stroke, apply_mosaic_rect, apply_mosaic_stroke, apply_solid_rect,
+    apply_solid_stroke, dist_sq_point_segment, restore_from_base_stroke,
 };
 use crate::coords::RectPx;
 use crate::win::clipboard::BgraImage;
@@ -58,11 +58,13 @@ pub const PRESET_COLORS: &[(u8, u8, u8)] = &[
     (255, 255, 255), // 纯白   #FFFFFF
 ];
 
-/// 马赛克/模糊样式。
+/// 马赛克/模糊/安全纯色遮盖样式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MosaicMode {
     Pixelate,
     Blur,
+    /// 纯色实心遮盖（零原始像素统计残留，防止 AI 图像复原破译）。
+    Solid,
 }
 
 /// 标注通用视觉样式。
@@ -78,6 +80,8 @@ pub struct AnnotationStyle {
     pub mosaic_mode: MosaicMode,
     pub mosaic_block: u32,
     pub mosaic_brush: bool,
+    pub eraser_radius: f32,
+    pub text_backdrop: bool,
 }
 
 impl Default for AnnotationStyle {
@@ -93,6 +97,8 @@ impl Default for AnnotationStyle {
             mosaic_mode: MosaicMode::Pixelate,
             mosaic_block: 10,
             mosaic_brush: false,
+            eraser_radius: 14.0,
+            text_backdrop: true,
         }
     }
 }
@@ -149,6 +155,11 @@ pub enum AnnotationKind {
         number: u32,
         radius: f32,
         tail: Option<(f32, f32)>,
+    },
+    /// 局部像素级非破坏性橡皮擦笔触（按时间顺序局部切开/擦除此前绘制的标注与打码，支持 Undo/Redo）。
+    EraserStroke {
+        points: Vec<(f32, f32)>,
+        radius: f32,
     },
 }
 
@@ -254,9 +265,63 @@ impl AnnotationDoc {
         self.items.iter_mut().find(|it| it.id == id)
     }
 
-    /// 命中测试顶层矢量图元（从后向前，优先命中最新绘制元素）。
+    /// 新增局部橡皮擦笔触并压入 Undo 栈（绝不选中橡皮擦自身，也不误删整块标注）。
+    pub fn push_eraser_stroke(&mut self, points: Vec<(f32, f32)>, radius: f32) -> Option<u64> {
+        if points.is_empty() {
+            return None;
+        }
+        self.record_undo();
+        if self.next_id == 0 {
+            self.next_id = 1;
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        self.items.push(AnnotationItem {
+            id,
+            style: AnnotationStyle::default(),
+            kind: AnnotationKind::EraserStroke {
+                points,
+                radius: radius.clamp(4.0, 64.0),
+            },
+        });
+        self.selected_id = None;
+        Some(id)
+    }
+
+    /// 检查当前文档是否包含局部橡皮擦笔触（无橡皮擦时渲染管线走零开销直绘快路径）。
+    pub fn has_eraser_strokes(&self) -> bool {
+        self.items
+            .iter()
+            .any(|it| matches!(it.kind, AnnotationKind::EraserStroke { .. }))
+    }
+
+    /// 事后按增量调节当前选中文字图元的字号并记入 Undo 栈。
+    pub fn adjust_selected_font_size(&mut self, delta: f32) -> Option<f32> {
+        let sel_id = self.selected_id?;
+        let cur_size = {
+            let item = self.get_item(sel_id)?;
+            if !matches!(item.kind, AnnotationKind::Text { .. }) {
+                return None;
+            }
+            item.style.font_size
+        };
+        let next = (cur_size + delta).clamp(12.0, 120.0);
+        if (next - cur_size).abs() < 0.01 {
+            return Some(cur_size);
+        }
+        self.record_undo();
+        if let Some(item) = self.get_item_mut(sel_id) {
+            item.style.font_size = next;
+        }
+        Some(next)
+    }
+
+    /// 命中测试顶层矢量图元（从后向前，优先命中最新绘制元素；跳过透明橡皮擦笔触）。
     pub fn hit_test(&self, x: f32, y: f32, tol: f32) -> Option<u64> {
         for item in self.items.iter().rev() {
+            if matches!(item.kind, AnnotationKind::EraserStroke { .. }) {
+                continue;
+            }
             if hit_test_item(item, x, y, tol) {
                 return Some(item.id);
             }
@@ -281,7 +346,8 @@ impl AnnotationDoc {
             }
             AnnotationKind::Rect { .. }
             | AnnotationKind::Ellipse { .. }
-            | AnnotationKind::MosaicRect { .. } => {
+            | AnnotationKind::MosaicRect { .. }
+            | AnnotationKind::Text { .. } => {
                 let (l, t, r, b) = Self::item_bounds(item);
                 let corners = [
                     (EditHandle::TopLeft, l, t),
@@ -318,7 +384,8 @@ impl AnnotationDoc {
             AnnotationKind::Polyline { points }
             | AnnotationKind::Pen { points }
             | AnnotationKind::Highlighter { points }
-            | AnnotationKind::MosaicBrush { points, .. } => {
+            | AnnotationKind::MosaicBrush { points, .. }
+            | AnnotationKind::EraserStroke { points, .. } => {
                 for p in points.iter_mut() {
                     p.0 += dx;
                     p.1 += dy;
@@ -403,6 +470,38 @@ impl AnnotationDoc {
                 }
                 _ => false,
             },
+            AnnotationKind::Text { x: tx, y: ty, text, .. } => {
+                let (l, t, r, b) = estimate_text_bounds(*tx, *ty, text, item.style.font_size);
+                let old_w = (r - l).max(16.0);
+                let old_h = (b - t).max(16.0);
+                let (anchor_x, anchor_y) = match handle {
+                    EditHandle::TopLeft => (r, b),
+                    EditHandle::TopRight => (l, b),
+                    EditHandle::BottomRight => (l, t),
+                    EditHandle::BottomLeft => (r, t),
+                    _ => return false,
+                };
+                let new_w = (x - anchor_x).abs().max(16.0);
+                let new_h = (y - anchor_y).abs().max(16.0);
+                let scale = (new_w / old_w).max(new_h / old_h);
+                let next_fs = (item.style.font_size * scale).clamp(12.0, 120.0);
+                item.style.font_size = next_fs;
+                let (_, _, nr, nb) = estimate_text_bounds(0.0, 0.0, text, next_fs);
+                match handle {
+                    EditHandle::TopLeft => {
+                        *tx = anchor_x - nr;
+                        *ty = anchor_y - nb;
+                    }
+                    EditHandle::TopRight => {
+                        *ty = anchor_y - nb;
+                    }
+                    EditHandle::BottomLeft => {
+                        *tx = anchor_x - nr;
+                    }
+                    _ => {}
+                }
+                true
+            }
             _ => false,
         }
     }
@@ -505,7 +604,7 @@ impl AnnotationDoc {
         true
     }
 
-    /// 对底图副本按顺序应用全部非破坏性马赛克与高斯模糊图元。
+    /// 对底图副本按时间顺序应用全部非破坏性马赛克、模糊、纯色安全遮盖与局部橡皮擦还原。
     pub fn apply_mosaics_to_image(&self, base: &BgraImage) -> BgraImage {
         let mut out = base.clone();
         for item in &self.items {
@@ -524,6 +623,9 @@ impl AnnotationDoc {
                         MosaicMode::Blur => {
                             apply_blur_rect(&mut out, rc, (item.style.mosaic_block / 2).max(2));
                         }
+                        MosaicMode::Solid => {
+                            apply_solid_rect(&mut out, rc, item.style.r, item.style.g, item.style.b);
+                        }
                     }
                 }
                 AnnotationKind::MosaicBrush { points, radius } => match item.style.mosaic_mode {
@@ -538,7 +640,20 @@ impl AnnotationDoc {
                             (item.style.mosaic_block / 2).max(2),
                         );
                     }
+                    MosaicMode::Solid => {
+                        apply_solid_stroke(
+                            &mut out,
+                            points,
+                            *radius,
+                            item.style.r,
+                            item.style.g,
+                            item.style.b,
+                        );
+                    }
                 },
+                AnnotationKind::EraserStroke { points, radius } => {
+                    restore_from_base_stroke(&mut out, base, points, *radius);
+                }
                 _ => {}
             }
         }
@@ -557,7 +672,8 @@ impl AnnotationDoc {
             AnnotationKind::Polyline { points }
             | AnnotationKind::Pen { points }
             | AnnotationKind::Highlighter { points }
-            | AnnotationKind::MosaicBrush { points, .. } => {
+            | AnnotationKind::MosaicBrush { points, .. }
+            | AnnotationKind::EraserStroke { points, .. } => {
                 if points.is_empty() {
                     return (0.0, 0.0, 0.0, 0.0);
                 }
@@ -670,6 +786,7 @@ fn hit_test_item(item: &AnnotationItem, x: f32, y: f32, tol: f32) -> bool {
         AnnotationKind::StepNumber { cx, cy, radius, .. } => {
             (x - cx).powi(2) + (y - cy).powi(2) <= (radius + tol).powi(2)
         }
+        AnnotationKind::EraserStroke { .. } => false,
     }
 }
 
@@ -846,5 +963,72 @@ mod tests {
         doc.selected_id = Some(rid);
         assert!(doc.redo());
         assert_eq!(doc.selected_id, None, "redo 删除后必须清理悬空 selected_id");
+    }
+
+    #[test]
+    fn test_text_corner_resize_and_font_size_step_with_undo() {
+        let mut doc = AnnotationDoc::new();
+        let mut style = AnnotationStyle::default();
+        style.font_size = 20.0;
+        let tid = doc.push_item(
+            style,
+            AnnotationKind::Text {
+                x: 40.0,
+                y: 40.0,
+                text: "测试文字".to_string(),
+                with_backdrop: true,
+            },
+        );
+        doc.selected_id = Some(tid);
+        let (_, _, r, b) = AnnotationDoc::item_bounds(&doc.items[0]);
+        assert_eq!(
+            doc.hit_test_selected_handle(r, b, 8.0),
+            Some(EditHandle::BottomRight)
+        );
+        doc.begin_edit_snapshot();
+        assert!(doc.drag_handle(tid, EditHandle::BottomRight, r + 60.0, b + 40.0));
+        assert!(
+            doc.items[0].style.font_size > 26.0,
+            "拖拽文字角点应放大字号，实际={}",
+            doc.items[0].style.font_size
+        );
+        let after_drag = doc.items[0].style.font_size;
+        let bumped = doc.adjust_selected_font_size(6.0).unwrap();
+        assert!((bumped - (after_drag + 6.0)).abs() < 0.01);
+        assert!(doc.undo());
+        assert!((doc.items[0].style.font_size - after_drag).abs() < 0.01);
+        assert!(doc.undo());
+        assert!((doc.items[0].style.font_size - 20.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn test_eraser_stroke_chronological_split_on_solid_mosaic_and_undo() {
+        let base = BgraImage::new_solid(24, 24, 200, 180, 160, 255);
+        let mut doc = AnnotationDoc::new();
+        let mut s_solid = AnnotationStyle::default();
+        s_solid.mosaic_mode = MosaicMode::Solid;
+        s_solid.r = 15;
+        s_solid.g = 23;
+        s_solid.b = 42;
+        doc.push_item(
+            s_solid,
+            AnnotationKind::MosaicRect {
+                x0: 2.0,
+                y0: 4.0,
+                x1: 22.0,
+                y1: 20.0,
+            },
+        );
+        doc.push_eraser_stroke(vec![(12.0, 2.0), (12.0, 22.0)], 2.2);
+        assert!(doc.has_eraser_strokes());
+        let out = doc.apply_mosaics_to_image(&base);
+        // 中间被橡皮擦切开露出底图，左右保持纯色打码
+        assert_eq!(out.get_rgba(12, 12), Some((200, 180, 160, 255)));
+        assert_eq!(out.get_rgba(5, 12), Some((15, 23, 42, 255)));
+        assert_eq!(out.get_rgba(19, 12), Some((15, 23, 42, 255)));
+        // 撤销橡皮擦，恢复完整打码
+        assert!(doc.undo());
+        let out_undo = doc.apply_mosaics_to_image(&base);
+        assert_eq!(out_undo.get_rgba(12, 12), Some((15, 23, 42, 255)));
     }
 }

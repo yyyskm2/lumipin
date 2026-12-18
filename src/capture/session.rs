@@ -1,8 +1,11 @@
 //! 截屏交互状态机（悬停智能吸附、框选、8 控点缩放、1px 微调、右键回退与取色，对齐 PixPin）。
 
-use crate::capture::detect::{hit_test_window_rect, normalize_candidate_hierarchy, WindowRect};
+use crate::capture::detect::{
+    hit_test_window_entry, hit_test_window_rect, normalize_candidate_hierarchy, WindowRect,
+};
 use crate::capture::ColorFormat;
 use crate::coords::{PointPx, RectPx, VirtualDesktop};
+use std::collections::HashMap;
 
 /// 截屏会话阶段。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,6 +58,10 @@ pub struct CaptureSession {
     pub has_annotations: bool,
     pub recent_selections: Vec<RectPx>,
     pub history_cursor: Option<usize>,
+    /// 按真实窗口句柄缓存的后台 UIA 细粒度子控件树（窗口内移动鼠标零 IPC 延迟、120Hz 瞬时吸附）。
+    pub window_uia_trees: HashMap<isize, Vec<RectPx>>,
+    /// 冻结桌面像素边缘检测给出的视觉卡片补充框。
+    pub visual_box_hint: Option<RectPx>,
 }
 
 impl CaptureSession {
@@ -73,6 +80,8 @@ impl CaptureSession {
             has_annotations: false,
             recent_selections: Vec::new(),
             history_cursor: None,
+            window_uia_trees: HashMap::new(),
+            visual_box_hint: None,
         }
     }
 
@@ -81,16 +90,64 @@ impl CaptureSession {
         self.hover_candidates.get(self.hover_depth_idx).copied()
     }
 
+    /// 返回当前光标命中的最顶层真实桌面窗口 `(hwnd_raw, rect_px)`（用于按需触发后台 UIA 树抓取）。
+    pub fn current_hover_window(&self) -> Option<(isize, RectPx)> {
+        hit_test_window_entry(&self.window_rects, self.cursor_px).map(|w| (w.hwnd_raw, w.rect_px))
+    }
+
     fn refresh_hover_from_windows(&mut self, pt: PointPx) {
         let mut rects = Vec::new();
-        if let Some(win_rc) = hit_test_window_rect(&self.window_rects, pt) {
-            rects.push(win_rc);
+        if let Some(win) = hit_test_window_entry(&self.window_rects, pt) {
+            for &cr in &win.child_rects {
+                if cr.contains(pt) {
+                    rects.push(cr);
+                }
+            }
+            if let Some(uia_list) = self.window_uia_trees.get(&win.hwnd_raw) {
+                for &ur in uia_list {
+                    if ur.contains(pt) {
+                        rects.push(ur);
+                    }
+                }
+            }
+            rects.push(win.rect_px);
+        }
+        if let Some(vbox) = self.visual_box_hint {
+            if vbox.contains(pt) {
+                rects.push(vbox);
+            }
         }
         if let Some(mon) = self.desktop.monitor_at(pt) {
             rects.push(mon.bounds_px);
         }
         self.hover_candidates = normalize_candidate_hierarchy(rects, self.desktop.bounds_px);
         self.hover_depth_idx = 0;
+    }
+
+    /// 增量合并某真实窗口的 UIA 子控件树缓存；若当前正悬停于该窗口上则即时刷新吸附框。
+    pub fn apply_window_uia_tree(&mut self, hwnd_raw: isize, rects: Vec<RectPx>) {
+        let entry = self.window_uia_trees.entry(hwnd_raw).or_default();
+        for r in rects {
+            if !entry.contains(&r) && entry.len() < 1200 {
+                entry.push(r);
+            }
+        }
+        if self.phase == CapturePhase::HoverDetect {
+            if self
+                .current_hover_window()
+                .is_some_and(|(h, _)| h == hwnd_raw)
+            {
+                self.refresh_hover_from_windows(self.cursor_px);
+            }
+        }
+    }
+
+    /// 注入冻结图像的视觉边缘检测补充框并同步刷新悬停候选层级。
+    pub fn set_visual_box_hint(&mut self, hint: Option<RectPx>) {
+        self.visual_box_hint = hint;
+        if self.phase == CapturePhase::HoverDetect {
+            self.refresh_hover_from_windows(self.cursor_px);
+        }
     }
 
     /// 更新光标位置并驱动悬停吸附 / 框选 / 平移 / 缩放。
@@ -354,6 +411,7 @@ mod tests {
             hwnd_raw: 1,
             rect_px: RectPx::new(100, 100, 600, 500),
             title: "Win".to_string(),
+            child_rects: Vec::new(),
         }];
         CaptureSession::new(desktop, wins)
     }
@@ -411,5 +469,26 @@ mod tests {
 
         s.select_current_monitor();
         assert_eq!(s.selection_px, Some(RectPx::new(0, 0, 1920, 1080)));
+    }
+
+    #[test]
+    fn test_cached_window_uia_tree_instant_child_hit_without_ipc() {
+        let mut s = make_session();
+        s.apply_window_uia_tree(
+            1,
+            vec![
+                RectPx::new(120, 120, 200, 160), // 按钮 A
+                RectPx::new(260, 120, 360, 160), // 按钮 B
+                RectPx::new(110, 110, 580, 180), // 工具栏容器
+            ],
+        );
+        s.on_mouse_move(PointPx::new(150, 140));
+        assert_eq!(s.current_hover_rect(), Some(RectPx::new(120, 120, 200, 160)));
+        s.cycle_hover_depth(1);
+        assert_eq!(s.current_hover_rect(), Some(RectPx::new(110, 110, 580, 180)));
+
+        // 瞬间滑动到按钮 B：零 IPC 直接从本地缓存命中按钮 B
+        s.on_mouse_move(PointPx::new(300, 140));
+        assert_eq!(s.current_hover_rect(), Some(RectPx::new(260, 120, 360, 160)));
     }
 }
