@@ -32,26 +32,27 @@ pub fn parse_openai_batch_json(raw: &str, expected_count: usize) -> Result<Vec<S
         .or_else(|| val.as_array())
         .ok_or_else(|| "模型译文 JSON 缺少 items 数组".to_string())?;
 
-    let mut out = vec![None::<String>; expected_count];
-    for (fallback_idx, item) in arr.iter().enumerate() {
-        let id = item
+    if arr.len() != expected_count {
+        return Err("译文条目数与请求不一致".into());
+    }
+    let mut out = vec![String::new(); expected_count];
+    for item in arr {
+        let slot = item
             .get("id")
-            .and_then(|v| v.as_u64())
-            .map(|n| n as usize)
-            .unwrap_or(fallback_idx);
+            .and_then(Value::as_u64)
+            .and_then(|id| usize::try_from(id).ok())
+            .and_then(|id| out.get_mut(id))
+            .filter(|slot| slot.is_empty())
+            .ok_or("译文编号缺失、重复或越界")?;
         let text = item
             .get("text")
-            .and_then(|v| v.as_str())
-            .map(|s| s.trim().to_string())
-            .unwrap_or_default();
-        if id < expected_count {
-            out[id] = Some(text);
-        }
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or("模型漏译或返回空白译文")?;
+        slot.push_str(text);
     }
-    if out.iter().any(|x| x.is_none()) {
-        return Err("模型返回的译文条目数不完整".to_string());
-    }
-    Ok(out.into_iter().map(|x| x.unwrap_or_default()).collect())
+    Ok(out)
 }
 
 impl<T: HttpTransport> TranslateBackend for OpenAiCompatTranslateBackend<T> {
@@ -131,12 +132,29 @@ pub fn test_openai_connection<T: HttpTransport>(
     let mut backend = OpenAiCompatTranslateBackend::new(api.clone(), transport);
     let sample = vec!["Hello".to_string()];
     let out = backend.translate_batch(&sample, "en", "zh-CN")?;
-    Ok(format!("连接成功，示例译文：{}", out.first().map(String::as_str).unwrap_or("")))
+    Ok(format!(
+        "连接成功，示例译文：{}",
+        out.first().map(String::as_str).unwrap_or("")
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reject_missing_or_duplicate_translation() {
+        for sample in [
+            r#"[{"id":0}]"#,
+            r#"[{"id":1,"text":"x"}]"#,
+            r#"[{"id":0,"text":" "}]"#,
+        ] {
+            assert!(parse_openai_batch_json(sample, 1).is_err());
+        }
+        assert!(
+            parse_openai_batch_json(r#"[{"id":0,"text":"a"},{"id":0,"text":"b"}]"#, 2).is_err()
+        );
+    }
 
     #[test]
     fn test_parse_openai_batch_json_orders_by_id_and_strips_markdown_fence() {

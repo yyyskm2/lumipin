@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HLOCAL, LocalFree};
+use windows::Win32::Foundation::{LocalFree, HLOCAL};
 use windows::Win32::Security::Cryptography::{
     CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
 };
@@ -159,10 +159,7 @@ pub fn resolve_default_save_dir_with(
     }
     // 若运行的是 cargo 构建产物 `<project>\target\release\lumipin.exe` 或 `target\debug`，直接落在 `<project>\captures`
     if let Some(target_dir) = exe_dir.parent() {
-        let exe_name = exe_dir
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("");
+        let exe_name = exe_dir.file_name().and_then(|s| s.to_str()).unwrap_or("");
         let target_name = target_dir
             .file_name()
             .and_then(|s| s.to_str())
@@ -195,21 +192,50 @@ pub fn resolve_default_save_dir(configured_dir: &str) -> PathBuf {
     resolve_default_save_dir_with(configured_dir, &exe_dir, d_exists)
 }
 
-/// 在目标目录下生成不重名的本地时间戳 PNG 文件路径（自动创建目录，格式 `LumiPin_YYYYMMDD_HHMMSS.png`）。
-pub fn next_capture_file_path(dir: &Path) -> Result<PathBuf, String> {
+fn capture_paths(dir: &Path) -> Result<impl Iterator<Item = PathBuf> + '_, String> {
     fs::create_dir_all(dir).map_err(|e| format!("创建保存目录失败 ({}): {e}", dir.display()))?;
     let st = unsafe { GetLocalTime() };
     let base = format!(
         "LumiPin_{:04}{:02}{:02}_{:02}{:02}{:02}",
         st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond
     );
-    let mut candidate = dir.join(format!("{base}.png"));
-    let mut seq = 1u32;
-    while candidate.exists() && seq < 1000 {
-        candidate = dir.join(format!("{base}_{seq}.png"));
-        seq += 1;
+    Ok((0..10000).map(move |seq| {
+        if seq == 0 {
+            dir.join(format!("{base}.png"))
+        } else {
+            dir.join(format!("{base}_{seq}.png"))
+        }
+    }))
+}
+
+/// 生成候选名供显示。写入新文件必须使用独占创建。
+pub fn next_capture_file_path(dir: &Path) -> Result<PathBuf, String> {
+    capture_paths(dir)?
+        .find(|p| !p.exists())
+        .ok_or_else(|| "同名文件过多".into())
+}
+
+/// 以独占创建方式保存，确保快速连拍、并发贴图不会覆盖已有 PNG。
+pub fn save_new_png(dir: &Path, bytes: &[u8]) -> Result<PathBuf, String> {
+    use std::io::Write;
+    for path in capture_paths(dir)? {
+        let mut f = match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("无法新建 {} {e}", path.display())),
+        };
+        if let Err(e) = f.write_all(bytes) {
+            drop(f);
+            let _ = fs::remove_file(&path);
+            return Err(format!("写入失败 {e}"));
+        }
+        return Ok(path);
     }
-    Ok(candidate)
+    Err("同名文件过多".into())
 }
 
 /// 使用 Windows 原生 DPAPI 加密当前用户密钥（输出 `dpapi:<base64>`）。
@@ -271,7 +297,8 @@ pub fn unprotect_secret_dpapi(stored: &str) -> Result<String, String> {
         )
         .map_err(|e| format!("DPAPI 解密失败: {e}"))?;
         let bytes = std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize);
-        let text = String::from_utf8(bytes.to_vec()).map_err(|e| format!("密钥 UTF-8 无效: {e}"))?;
+        let text =
+            String::from_utf8(bytes.to_vec()).map_err(|e| format!("密钥 UTF-8 无效: {e}"))?;
         let _ = LocalFree(HLOCAL(out_blob.pbData as *mut _));
         Ok(text)
     }
@@ -305,15 +332,12 @@ pub fn base64_encode(input: &[u8]) -> String {
 
 /// 标准 Base64 解码（无外部依赖）。
 pub fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
-    let cleaned: Vec<u8> = input
-        .bytes()
-        .filter(|b| !b.is_ascii_whitespace())
-        .collect();
-    if cleaned.len() % 4 != 0 {
+    let cleaned: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if !cleaned.len().is_multiple_of(4) {
         return Err("Base64 长度无效".to_string());
     }
     let mut out = Vec::with_capacity(cleaned.len() / 4 * 3);
-    for chunk in cleaned.chunks_exact(4) {
+    for chunk in cleaned.as_chunks::<4>().0 {
         let mut vals = [0u8; 4];
         let mut pad = 0usize;
         for (i, &c) in chunk.iter().enumerate() {
@@ -348,6 +372,11 @@ pub fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
 
 fn encode_api_secret(api: &mut CustomApiConfig, portable: bool) -> Result<(), String> {
     if api.api_key.is_empty() {
+        if api.encrypted_api_key.starts_with("dpapi:")
+            && unprotect_secret_dpapi(&api.encrypted_api_key).is_err()
+        {
+            return Ok(());
+        }
         api.encrypted_api_key.clear();
         return Ok(());
     }
@@ -367,6 +396,12 @@ fn decode_api_secret(api: &mut CustomApiConfig) {
     }
 }
 
+pub fn key_unavailable(api: &CustomApiConfig) -> bool {
+    api.api_key.is_empty()
+        && api.encrypted_api_key.starts_with("dpapi:")
+        && unprotect_secret_dpapi(&api.encrypted_api_key).is_err()
+}
+
 /// 原子写入配置文件（按便携/标准模式自动处理密钥加密）。
 pub fn save_config(paths: &DataPaths, cfg: &AppConfig) -> Result<(), String> {
     fs::create_dir_all(&paths.data_dir).map_err(|e| format!("创建配置目录失败: {e}"))?;
@@ -374,8 +409,8 @@ pub fn save_config(paths: &DataPaths, cfg: &AppConfig) -> Result<(), String> {
     encode_api_secret(&mut to_save.translate_api, paths.portable)?;
     encode_api_secret(&mut to_save.vision_ocr_api, paths.portable)?;
 
-    let json = serde_json::to_string_pretty(&to_save)
-        .map_err(|e| format!("序列化配置失败: {e}"))?;
+    let json =
+        serde_json::to_string_pretty(&to_save).map_err(|e| format!("序列化配置失败: {e}"))?;
     let tmp = paths.config_file.with_extension("json.tmp");
     fs::write(&tmp, json.as_bytes()).map_err(|e| format!("写入临时配置失败: {e}"))?;
     // 使用 Windows 原生 MoveFileExW 原子覆盖替换，杜绝先删后改导致崩溃丢配置。
@@ -467,7 +502,10 @@ mod tests {
         cfg.translate_api.api_key = "sk-secret-standard".to_string();
         save_config(&std_paths, &cfg).unwrap();
         let raw_json = fs::read_to_string(&std_paths.config_file).unwrap();
-        assert!(!raw_json.contains("sk-secret-standard"), "标准模式禁止明文落盘");
+        assert!(
+            !raw_json.contains("sk-secret-standard"),
+            "标准模式禁止明文落盘"
+        );
         assert!(raw_json.contains("dpapi:"));
         let loaded = load_config(&std_paths);
         assert_eq!(loaded.translate_api.api_key, "sk-secret-standard");
@@ -486,6 +524,34 @@ mod tests {
         let _ = fs::remove_dir_all(&appdata);
     }
 
+    #[test]
+    fn simultaneous_saves_are_exclusive() {
+        let dir = std::env::temp_dir().join(format!(
+            "LumiPin-exclusive-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let paths = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..8)
+                .map(|id| {
+                    let dir = &dir;
+                    s.spawn(move || save_new_png(dir, &[id]).unwrap())
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        for (id, path) in paths.iter().enumerate() {
+            assert_eq!(fs::read(path).unwrap(), [id as u8]);
+            fs::remove_file(path).unwrap();
+        }
+        fs::remove_dir(dir).unwrap();
+    }
     #[test]
     fn test_default_save_dir_prefers_project_captures_and_d_drive() {
         let proj_release = PathBuf::from(r"D:\Project\lumipin\target\release");

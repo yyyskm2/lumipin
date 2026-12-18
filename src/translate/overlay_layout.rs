@@ -254,90 +254,114 @@ pub fn layout_translation_overlay(
     out
 }
 
-fn trans_char_visual_width(ch: char, font_size: f32) -> f32 {
-    if ch.is_ascii_whitespace() {
-        font_size * 0.32
-    } else if ch.is_ascii() {
-        font_size * 0.56
-    } else {
-        font_size * 1.02
+fn fitted_layout(
+    dwrite: &IDWriteFactory,
+    item: &OverlayBlockLayout,
+) -> Option<windows::Win32::Graphics::DirectWrite::IDWriteTextLayout> {
+    let family = to_wide_null("Microsoft YaHei UI");
+    let locale = to_wide_null("zh-CN");
+
+    unsafe {
+        let r = item.render_rect_px;
+        let avail_w = (r.width() as f32 - 4.0).max(8.0);
+        let avail_h = (r.height() as f32 - 2.0).max(8.0);
+        let wide: Vec<u16> = item.translated_text.encode_utf16().collect();
+
+        // 通过 DirectWrite 实测微调字号，确保真实汉字排版高度完全落入底块内。
+        let mut font_sz = item.font_size_px;
+        let mut chosen_layout = None;
+        for _ in 0..4 {
+            if let Ok(fmt) = dwrite.CreateTextFormat(
+                PCWSTR(family.as_ptr()),
+                None,
+                DWRITE_FONT_WEIGHT_MEDIUM,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                font_sz.max(9.5),
+                PCWSTR(locale.as_ptr()),
+            ) {
+                let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+                let _ = fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+                let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                if let Ok(layout) = dwrite.CreateTextLayout(&wide, &fmt, avail_w, avail_h) {
+                    let mut metrics = DWRITE_TEXT_METRICS::default();
+                    let fits = layout
+                        .GetMetrics(&mut metrics)
+                        .is_ok_and(|()| metrics.height <= avail_h + 1.5);
+                    chosen_layout = Some(layout);
+                    if fits || font_sz <= 10.0 {
+                        break;
+                    }
+                    font_sz = (font_sz * 0.86).max(9.5);
+                }
+            }
+        }
+
+        chosen_layout
     }
 }
 
-/// 为原位覆盖翻译布局构建精确的逐字符可选单元（与 DirectWrite 折行与垂直居中对齐），
-/// 使翻译后的译图与提取文字一样支持鼠标自由划选任意单字、词组、跨行或跨块译文。
-pub fn build_translation_selectable_glyphs(layouts: &[OverlayBlockLayout]) -> Vec<OcrSelectableGlyph> {
-    let mut order: Vec<usize> = (0..layouts.len()).collect();
-    order.sort_by_key(|&i| {
-        let r = layouts[i].render_rect_px;
-        (((r.top + r.bottom) / 2) / 14, r.left)
+/// 与绘制共享最终字号、换行及对齐方式，按 UTF-16 位置查询实际字形区域。
+pub fn build_translation_selectable_glyphs(
+    layouts: &[OverlayBlockLayout],
+) -> Vec<OcrSelectableGlyph> {
+    use windows::Win32::Graphics::DirectWrite::{
+        DWriteCreateFactory, DWRITE_FACTORY_TYPE_SHARED, DWRITE_HIT_TEST_METRICS,
+    };
+    let Ok(factory) =
+        (unsafe { DWriteCreateFactory::<IDWriteFactory>(DWRITE_FACTORY_TYPE_SHARED) })
+    else {
+        return Vec::new();
+    };
+    let mut order: Vec<_> = layouts.iter().collect();
+    order.sort_by_key(|l| {
+        let r = l.render_rect_px;
+        ((r.top + r.bottom) / 28, r.left)
     });
-
     let mut glyphs = Vec::new();
-    let mut global_line_idx = 0usize;
-
-    for idx in order {
-        let item = &layouts[idx];
-        let text = item.translated_text.trim();
-        if text.is_empty() || item.render_rect_px.is_empty() {
+    let mut line_idx = 0;
+    for item in order {
+        let Some(layout) = fitted_layout(&factory, item) else {
             continue;
-        }
+        };
         let r = item.render_rect_px;
-        let pad_x = 2.0_f32;
-        let avail_w = ((r.width() as f32) - pad_x * 2.0).max(8.0);
-        let avail_h = ((r.height() as f32) - 2.0).max(8.0);
-        let fs = item.font_size_px.max(9.5);
-        let line_h = (fs * 1.28).max(11.0);
-
-        // 按字符宽度模拟 DirectWrite 折行，生成若干视觉行
-        let mut wrapped_lines: Vec<Vec<(char, f32)>> = Vec::new();
-        for raw_para in text.split('\n') {
-            let mut cur_line: Vec<(char, f32)> = Vec::new();
-            let mut cur_w = 0.0_f32;
-            for ch in raw_para.chars() {
-                let cw = trans_char_visual_width(ch, fs);
-                if !cur_line.is_empty() && cur_w + cw > avail_w + 1.0 {
-                    wrapped_lines.push(cur_line);
-                    cur_line = Vec::new();
-                    cur_w = 0.0;
-                }
-                cur_line.push((ch, cw));
-                cur_w += cw;
+        let mut pos = 0;
+        let mut prev_y = None;
+        for ch in item.translated_text.chars() {
+            let at = pos;
+            pos += ch.len_utf16() as u32;
+            if ch == '\r' || ch == '\n' {
+                continue;
             }
-            if !cur_line.is_empty() {
-                wrapped_lines.push(cur_line);
+            let (mut x, mut y, mut hit) = (0., 0., DWRITE_HIT_TEST_METRICS::default());
+            if unsafe { layout.HitTestTextPosition(at, false, &mut x, &mut y, &mut hit) }.is_err() {
+                continue;
             }
-        }
-        if wrapped_lines.is_empty() {
-            continue;
-        }
-
-        let total_text_h = wrapped_lines.len() as f32 * line_h;
-        // 与 DWRITE_PARAGRAPH_ALIGNMENT_CENTER 对齐的起始垂直坐标
-        let start_y = (r.top as f32 + 1.0 + ((avail_h - total_text_h) * 0.5).max(0.0))
-            .max(r.top as f32);
-
-        for (li, line_chars) in wrapped_lines.into_iter().enumerate() {
-            let y0 = (start_y + li as f32 * line_h).round() as i32;
-            let y1 = ((y0 as f32 + line_h).round() as i32)
-                .min(r.bottom)
-                .max(y0 + 1);
-            let mut x_acc = r.left as f32 + pad_x;
-            for (ch, cw) in line_chars {
-                let x0 = x_acc.floor() as i32;
-                let x1 = ((x_acc + cw).ceil() as i32).min(r.right).max(x0 + 1);
-                x_acc += cw;
-                glyphs.push(OcrSelectableGlyph {
-                    rect_px: RectPx::new(x0, y0, x1, y1),
-                    ch,
-                    line_idx: global_line_idx,
-                    space_after: false,
-                });
+            let top = r.top + 1 + hit.top.floor() as i32;
+            let left = r.left + 2 + hit.left.floor() as i32;
+            let rect_px = RectPx::new(
+                left,
+                top,
+                left + hit.width.ceil().max(1.) as i32,
+                top + hit.height.ceil().max(1.) as i32,
+            )
+            .intersect(r);
+            if rect_px.is_empty() {
+                continue;
             }
-            global_line_idx += 1;
+            if prev_y.is_some_and(|y| y != top) {
+                line_idx += 1;
+            }
+            prev_y = Some(top);
+            glyphs.push(OcrSelectableGlyph {
+                rect_px,
+                ch,
+                line_idx,
+                space_after: false,
+            });
         }
+        line_idx += 1;
     }
-
     glyphs
 }
 
@@ -348,8 +372,6 @@ pub fn draw_translation_overlay_d2d(
     layouts: &[OverlayBlockLayout],
     selected_block_indices: &[usize],
 ) {
-    let family = to_wide_null("Microsoft YaHei UI");
-    let locale = to_wide_null("zh-CN");
     unsafe {
         for (idx, item) in layouts.iter().enumerate() {
             let r = item.render_rect_px;
@@ -395,40 +417,7 @@ pub fn draw_translation_overlay_d2d(
                 }
             }
 
-            let avail_w = (d2d_rc.right - d2d_rc.left - 4.0).max(8.0);
-            let avail_h = (d2d_rc.bottom - d2d_rc.top - 2.0).max(8.0);
-            let wide: Vec<u16> = item.translated_text.encode_utf16().collect();
-
-            // 通过 DirectWrite 实测微调字号，确保真实汉字排版高度完全落入底块内。
-            let mut font_sz = item.font_size_px;
-            let mut chosen_layout = None;
-            for _ in 0..4 {
-                if let Ok(fmt) = dwrite.CreateTextFormat(
-                    PCWSTR(family.as_ptr()),
-                    None,
-                    DWRITE_FONT_WEIGHT_MEDIUM,
-                    DWRITE_FONT_STYLE_NORMAL,
-                    DWRITE_FONT_STRETCH_NORMAL,
-                    font_sz.max(9.5),
-                    PCWSTR(locale.as_ptr()),
-                ) {
-                    let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
-                    let _ = fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
-                    let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-                    if let Ok(layout) = dwrite.CreateTextLayout(&wide, &fmt, avail_w, avail_h) {
-                        let mut metrics = DWRITE_TEXT_METRICS::default();
-                        let fits = layout
-                            .GetMetrics(&mut metrics)
-                            .is_ok_and(|()| metrics.height <= avail_h + 1.5);
-                        chosen_layout = Some(layout);
-                        if fits || font_sz <= 10.0 {
-                            break;
-                        }
-                        font_sz = (font_sz * 0.86).max(9.5);
-                    }
-                }
-            }
-
+            let chosen_layout = fitted_layout(dwrite, item);
             if let Some(layout) = chosen_layout {
                 let tc = rgba(item.text_rgb.0, item.text_rgb.1, item.text_rgb.2, 1.0);
                 if let Ok(tb) = dc.CreateSolidColorBrush(&tc, None) {

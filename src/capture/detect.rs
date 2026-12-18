@@ -12,19 +12,15 @@ use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
 };
-use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
-    COINIT_MULTITHREADED,
-};
+use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED};
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationCondition,
     IUIAutomationElement, TreeScope_Children, UIA_BoundingRectanglePropertyId,
     UIA_IsOffscreenPropertyId,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, EnumWindows, GetWindowLongW, GetWindowRect, GetWindowTextW, IsIconic,
-    IsWindowVisible, PostMessageW, GWL_EXSTYLE, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
-    WS_EX_TRANSPARENT,
+    EnumChildWindows, EnumWindows, GetWindowLongW, GetWindowRect, IsIconic, IsWindowVisible,
+    PostMessageW, GWL_EXSTYLE, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
 };
 
 /// 可见顶层窗口的物理像素扩展边界（Z-Order 由前到后），附带截屏前同步采集到的可见子窗口矩形。
@@ -178,10 +174,8 @@ pub fn collect_visible_window_rects(exclude_hwnds: &[isize]) -> Vec<WindowRect> 
             return BOOL(1);
         }
 
-        let mut title_buf = [0u16; 128];
-        let len = GetWindowTextW(hwnd, &mut title_buf) as usize;
-        let title = String::from_utf16_lossy(&title_buf[..len]);
-        let child_rects = collect_child_window_rects(hwnd, rect_px);
+        let title = String::new();
+        let child_rects = Vec::new();
 
         ctx.out.push(WindowRect {
             hwnd_raw: raw,
@@ -197,7 +191,10 @@ pub fn collect_visible_window_rects(exclude_hwnds: &[isize]) -> Vec<WindowRect> 
         out: Vec::with_capacity(64),
     };
     unsafe {
-        let _ = EnumWindows(Some(enum_proc), LPARAM(&mut ctx as *mut EnumCtx<'_> as isize));
+        let _ = EnumWindows(
+            Some(enum_proc),
+            LPARAM(&mut ctx as *mut EnumCtx<'_> as isize),
+        );
     }
     ctx.out
 }
@@ -230,7 +227,7 @@ impl UiaProbeWorker {
         let cancel_bg = Arc::clone(&cancelled);
 
         let _ = thread::spawn(move || unsafe {
-            let com_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+            let _com = crate::win::ComGuard::enter(COINIT_MULTITHREADED).ok();
             {
                 let automation: Option<IUIAutomation> =
                     CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok();
@@ -257,7 +254,12 @@ impl UiaProbeWorker {
                     if target_hwnd == 0 {
                         continue;
                     }
-                    let mut collected = Vec::with_capacity(128);
+                    let first = shallow_done.insert(target_hwnd);
+                    let mut collected = if first {
+                        collect_child_window_rects(HWND(target_hwnd as *mut c_void), win_bound)
+                    } else {
+                        Vec::with_capacity(128)
+                    };
                     if let (Some(ref uia), Some(ref cond), Some(ref creq)) =
                         (&automation, &control_cond, &cache_req)
                     {
@@ -276,7 +278,7 @@ impl UiaProbeWorker {
                                 &mut collected,
                             );
                             // 阶段 2：首次进入该窗口时顺手做一轮轻量 3 层批量骨架预热
-                            if shallow_done.insert(target_hwnd) && !cancel_bg.load(Ordering::Acquire) {
+                            if first && !cancel_bg.load(Ordering::Acquire) {
                                 prefetch_window_layout_batch(
                                     &root,
                                     cond,
@@ -308,9 +310,6 @@ impl UiaProbeWorker {
                         }
                     }
                 }
-            }
-            if com_ok {
-                CoUninitialize();
             }
         });
 
@@ -435,10 +434,7 @@ unsafe fn prefetch_window_layout_batch(
     let mut calls = 0usize;
 
     while let Some((elem, depth)) = queue.pop_front() {
-        if cancelled.load(Ordering::Acquire)
-            || calls >= MAX_CALLS
-            || Instant::now() >= deadline
-        {
+        if cancelled.load(Ordering::Acquire) || calls >= MAX_CALLS || Instant::now() >= deadline {
             break;
         }
         calls += 1;
@@ -510,10 +506,22 @@ mod tests {
     #[test]
     fn test_meaningful_control_rect_filters_tiny_noise_and_hairlines() {
         let bound = RectPx::new(0, 0, 1920, 1080);
-        assert!(!is_meaningful_control_rect(RectPx::new(10, 10, 20, 20), bound));
-        assert!(!is_meaningful_control_rect(RectPx::new(10, 10, 800, 24), bound));
-        assert!(is_meaningful_control_rect(RectPx::new(10, 10, 90, 42), bound));
-        assert!(is_meaningful_control_rect(RectPx::new(50, 50, 450, 320), bound));
+        assert!(!is_meaningful_control_rect(
+            RectPx::new(10, 10, 20, 20),
+            bound
+        ));
+        assert!(!is_meaningful_control_rect(
+            RectPx::new(10, 10, 800, 24),
+            bound
+        ));
+        assert!(is_meaningful_control_rect(
+            RectPx::new(10, 10, 90, 42),
+            bound
+        ));
+        assert!(is_meaningful_control_rect(
+            RectPx::new(50, 50, 450, 320),
+            bound
+        ));
     }
 
     #[test]

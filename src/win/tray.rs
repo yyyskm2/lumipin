@@ -9,7 +9,7 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIIF_INFO, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
+    Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE,
     NIM_MODIFY, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -55,7 +55,7 @@ pub fn load_embedded_icon() -> Option<HICON> {
         let hinst = GetModuleHandleW(None).ok()?;
         let handle = LoadImageW(
             hinst,
-            PCWSTR(1usize as *const u16),
+            PCWSTR(std::ptr::without_provenance(1usize)),
             IMAGE_ICON,
             0,
             0,
@@ -115,10 +115,10 @@ pub fn create_app_icon() -> Result<HICON, String> {
                 };
                 // 中心强调蓝圆点 + 取景框角标
                 let center_d = (fx - 16.0).hypot(fy - 16.0);
-                let in_corner = ((fx >= 8.0 && fx <= 13.0) || (fx >= 19.0 && fx <= 24.0))
-                    && ((fy >= 8.0 && fy <= 10.2) || (fy >= 21.8 && fy <= 24.0))
-                    || ((fy >= 8.0 && fy <= 13.0) || (fy >= 19.0 && fy <= 24.0))
-                        && ((fx >= 8.0 && fx <= 10.2) || (fx >= 21.8 && fx <= 24.0));
+                let in_corner = ((8.0..=13.0).contains(&fx) || (19.0..=24.0).contains(&fx))
+                    && ((8.0..=10.2).contains(&fy) || (21.8..=24.0).contains(&fy))
+                    || ((8.0..=13.0).contains(&fy) || (19.0..=24.0).contains(&fy))
+                        && ((8.0..=10.2).contains(&fx) || (21.8..=24.0).contains(&fx));
                 if (center_d <= 3.6 || in_corner) && alpha > 0.5 {
                     r = 37.0;
                     g = 99.0;
@@ -155,7 +155,7 @@ pub struct TrayIcon {
 
 impl TrayIcon {
     pub fn new(hwnd: HWND, hicon: HICON) -> Result<Self, String> {
-        let owns_icon = load_embedded_icon().map_or(true, |shared| shared.0 != hicon.0);
+        let owns_icon = load_embedded_icon().is_none_or(|shared| shared.0 != hicon.0);
         let mut nid = NOTIFYICONDATAW {
             cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: hwnd,
@@ -224,8 +224,7 @@ fn write_wide_fixed(dst: &mut [u16], text: &str) {
 /// 弹出托盘右键菜单并返回选中的命令。
 pub fn show_tray_menu(
     hwnd: HWND,
-    capture_hotkey: &str,
-    pin_hotkey: &str,
+    (capture_hotkey, pin_hotkey): (&str, &str),
     auto_start: bool,
     pins_count: usize,
     pins_visible: bool,
@@ -313,7 +312,10 @@ mod tests {
     fn test_tray_cmd_mapping() {
         assert_eq!(tray_cmd_to_action(101), Some(TrayAction::StartCapture));
         assert_eq!(tray_cmd_to_action(102), Some(TrayAction::PinClipboard));
-        assert_eq!(tray_cmd_to_action(105), Some(TrayAction::DisableAllClickThrough));
+        assert_eq!(
+            tray_cmd_to_action(105),
+            Some(TrayAction::DisableAllClickThrough)
+        );
         assert_eq!(tray_cmd_to_action(108), Some(TrayAction::Exit));
         assert_eq!(tray_cmd_to_action(999), None);
     }

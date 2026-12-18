@@ -104,7 +104,10 @@ impl<T: HttpTransport> FreeMultiTranslateBackend<T> {
 
     fn get_cached_bing_auth(&self) -> Option<BingAuth> {
         if self.use_shared_cache {
-            global_free_cache().lock().ok().and_then(|g| g.bing_auth.clone())
+            global_free_cache()
+                .lock()
+                .ok()
+                .and_then(|g| g.bing_auth.clone())
         } else {
             self.local_cache.bing_auth.clone()
         }
@@ -121,7 +124,12 @@ impl<T: HttpTransport> FreeMultiTranslateBackend<T> {
     }
 
     /// 执行单次多源降级请求（不写入 LRU，供合批请求调用避免拼接串污染单块缓存）。
-    fn translate_raw_uncached(&mut self, text: &str, src: &str, dst: &str) -> Result<String, String> {
+    fn translate_raw_uncached(
+        &mut self,
+        text: &str,
+        src: &str,
+        dst: &str,
+    ) -> Result<String, String> {
         let trimmed = text.trim();
         if trimmed.is_empty() {
             return Ok(String::new());
@@ -367,7 +375,11 @@ impl<T: HttpTransport> TranslateBackend for FreeMultiTranslateBackend<T> {
             return Ok(Vec::new());
         }
         if texts.len() == 1 {
-            return Ok(vec![self.translate_single(&texts[0], source_lang, target_lang)?]);
+            return Ok(vec![self.translate_single(
+                &texts[0],
+                source_lang,
+                target_lang,
+            )?]);
         }
 
         // 先查 LRU 缓存，仅对未命中条目做智能分批打包。
@@ -412,8 +424,7 @@ impl<T: HttpTransport> TranslateBackend for FreeMultiTranslateBackend<T> {
             // 单块直接走单条翻译，不加锚点标记防止锚点被翻译源改写透传给用户。
             if chunk.len() == 1 {
                 let orig_idx = chunk[0];
-                let single =
-                    self.translate_single(&texts[orig_idx], source_lang, target_lang)?;
+                let single = self.translate_single(&texts[orig_idx], source_lang, target_lang)?;
                 results[orig_idx] = single;
                 continue;
             }
@@ -426,7 +437,7 @@ impl<T: HttpTransport> TranslateBackend for FreeMultiTranslateBackend<T> {
                 .and_then(|raw| unpack_batch_payload(&raw, chunk.len()));
 
             if let Some(unpacked) = batch_parsed {
-                for (&orig_idx, translated) in chunk.iter().zip(unpacked.into_iter()) {
+                for (&orig_idx, translated) in chunk.iter().zip(unpacked) {
                     let key = (
                         texts[orig_idx].trim().to_string(),
                         source_lang.to_string(),

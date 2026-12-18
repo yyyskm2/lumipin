@@ -14,9 +14,9 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_LINE_JOIN_ROUND, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
 };
 use windows::Win32::Graphics::DirectWrite::{
-    IDWriteFactory, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-    DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_NATURAL,
-    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER,
+    IDWriteFactory, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_BOLD,
+    DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+    DWRITE_TEXT_ALIGNMENT_CENTER,
 };
 
 /// 悬浮工具条图标枚举（全矢量自绘，一眼可识）。
@@ -60,8 +60,7 @@ unsafe fn draw_poly(
     dc: &ID2D1DeviceContext,
     factory: &ID2D1Factory1,
     pts: &[(f32, f32)],
-    closed: bool,
-    filled: bool,
+    (closed, filled): (bool, bool),
     stroke_w: f32,
     brush: &ID2D1SolidColorBrush,
     style: Option<&ID2D1StrokeStyle>,
@@ -143,6 +142,9 @@ unsafe fn draw_small_label(
 }
 
 /// 在目标按钮矩形居中绘制 PixPin 风格 18×18 DIP 精致矢量图标。
+///
+/// # Safety
+/// 调用者必须在所属图形线程的有效绘制区间内使用同一设备上下文。
 pub unsafe fn draw_toolbar_icon(
     dc: &ID2D1DeviceContext,
     factory: &ID2D1Factory1,
@@ -206,8 +208,7 @@ pub unsafe fn draw_toolbar_icon(
                     (cx + 5.8, cy - 5.8),
                     (cx + 5.8, cy - 0.2),
                 ],
-                false,
-                false,
+                (false, false),
                 sw + 0.15,
                 &brush,
                 style,
@@ -222,7 +223,7 @@ pub unsafe fn draw_toolbar_icon(
                 (cx + 6.0, cy - 3.0),
                 (cx - 2.0, cy + 5.0),
             ];
-            draw_poly(dc, factory, &body, true, false, 1.5, &brush, style);
+            draw_poly(dc, factory, &body, (true, false), 1.5, &brush, style);
             dc.DrawLine(
                 D2D_POINT_2F {
                     x: cx + 1.0,
@@ -262,7 +263,7 @@ pub unsafe fn draw_toolbar_icon(
                 (cx + 5.8, cy - 2.0),
                 (cx - 1.2, cy + 5.0),
             ];
-            draw_poly(dc, factory, &body, true, false, 1.5, &brush, style);
+            draw_poly(dc, factory, &body, (true, false), 1.5, &brush, style);
         }
         ToolbarIcon::Text => {
             // 精致大写 T（带细微顶边横饰）
@@ -361,7 +362,7 @@ pub unsafe fn draw_toolbar_icon(
                 (cx + 6.0, cy - 0.6),
                 (cx + 0.6, cy + 5.6),
             ];
-            draw_poly(dc, factory, &outline, true, false, 1.55, &brush, style);
+            draw_poly(dc, factory, &outline, (true, false), 1.55, &brush, style);
             dc.DrawLine(
                 D2D_POINT_2F {
                     x: cx - 2.4,
@@ -400,7 +401,7 @@ pub unsafe fn draw_toolbar_icon(
                 (cx + 1.4, cy + 5.8),
                 (cx - 2.2, cy + 5.8),
             ];
-            draw_poly(dc, factory, &path, false, false, 1.55, &brush, style);
+            draw_poly(dc, factory, &path, (false, false), 1.55, &brush, style);
             draw_poly(
                 dc,
                 factory,
@@ -409,8 +410,7 @@ pub unsafe fn draw_toolbar_icon(
                     (cx - 6.0, cy - 1.5),
                     (cx - 2.4, cy + 1.8),
                 ],
-                false,
-                false,
+                (false, false),
                 1.55,
                 &brush,
                 style,
@@ -426,7 +426,7 @@ pub unsafe fn draw_toolbar_icon(
                 (cx - 1.4, cy + 5.8),
                 (cx + 2.2, cy + 5.8),
             ];
-            draw_poly(dc, factory, &path, false, false, 1.55, &brush, style);
+            draw_poly(dc, factory, &path, (false, false), 1.55, &brush, style);
             draw_poly(
                 dc,
                 factory,
@@ -435,8 +435,7 @@ pub unsafe fn draw_toolbar_icon(
                     (cx + 6.0, cy - 1.5),
                     (cx + 2.4, cy + 1.8),
                 ],
-                false,
-                false,
+                (false, false),
                 1.55,
                 &brush,
                 style,
@@ -465,13 +464,8 @@ pub unsafe fn draw_toolbar_icon(
             draw_poly(
                 dc,
                 factory,
-                &[
-                    (cx - 3.0, cy + 4.0),
-                    (cx, cy + 7.0),
-                    (cx + 3.0, cy + 4.0),
-                ],
-                false,
-                false,
+                &[(cx - 3.0, cy + 4.0), (cx, cy + 7.0), (cx + 3.0, cy + 4.0)],
+                (false, false),
                 1.55,
                 &brush,
                 style,
@@ -485,9 +479,12 @@ pub unsafe fn draw_toolbar_icon(
             draw_poly(
                 dc,
                 factory,
-                &[(cx - d, cy - d + arm), (cx - d, cy - d), (cx - d + arm, cy - d)],
-                false,
-                false,
+                &[
+                    (cx - d, cy - d + arm),
+                    (cx - d, cy - d),
+                    (cx - d + arm, cy - d),
+                ],
+                (false, false),
                 1.55,
                 &brush,
                 style,
@@ -495,9 +492,12 @@ pub unsafe fn draw_toolbar_icon(
             draw_poly(
                 dc,
                 factory,
-                &[(cx + d - arm, cy - d), (cx + d, cy - d), (cx + d, cy - d + arm)],
-                false,
-                false,
+                &[
+                    (cx + d - arm, cy - d),
+                    (cx + d, cy - d),
+                    (cx + d, cy - d + arm),
+                ],
+                (false, false),
                 1.55,
                 &brush,
                 style,
@@ -505,9 +505,12 @@ pub unsafe fn draw_toolbar_icon(
             draw_poly(
                 dc,
                 factory,
-                &[(cx - d, cy + d - arm), (cx - d, cy + d), (cx - d + arm, cy + d)],
-                false,
-                false,
+                &[
+                    (cx - d, cy + d - arm),
+                    (cx - d, cy + d),
+                    (cx - d + arm, cy + d),
+                ],
+                (false, false),
                 1.55,
                 &brush,
                 style,
@@ -515,9 +518,12 @@ pub unsafe fn draw_toolbar_icon(
             draw_poly(
                 dc,
                 factory,
-                &[(cx + d - arm, cy + d), (cx + d, cy + d), (cx + d, cy + d - arm)],
-                false,
-                false,
+                &[
+                    (cx + d - arm, cy + d),
+                    (cx + d, cy + d),
+                    (cx + d, cy + d - arm),
+                ],
+                (false, false),
                 1.55,
                 &brush,
                 style,
@@ -581,7 +587,7 @@ pub unsafe fn draw_toolbar_icon(
                     (sx - 3.0, sy),
                     (sx - 0.9, sy - 0.9),
                 ];
-                draw_poly(dc, factory, &star, true, true, 1.0, &gb, None);
+                draw_poly(dc, factory, &star, (true, true), 1.0, &gb, None);
             }
         }
         ToolbarIcon::Pin => {
@@ -600,7 +606,7 @@ pub unsafe fn draw_toolbar_icon(
                 (cx + 0.4, cy - 3.4),
                 (cx - 1.0, cy - 5.0),
             ];
-            draw_poly(dc, factory, &head, true, false, 1.4, &brush, style);
+            draw_poly(dc, factory, &head, (true, false), 1.4, &brush, style);
             dc.DrawLine(
                 D2D_POINT_2F {
                     x: cx - 2.6,
@@ -627,13 +633,8 @@ pub unsafe fn draw_toolbar_icon(
             draw_poly(
                 dc,
                 factory,
-                &[
-                    (cx - 3.6, cy - 0.4),
-                    (cx, cy + 3.2),
-                    (cx + 3.6, cy - 0.4),
-                ],
-                false,
-                false,
+                &[(cx - 3.6, cy - 0.4), (cx, cy + 3.2), (cx + 3.6, cy - 0.4)],
+                (false, false),
                 sw,
                 &brush,
                 style,
@@ -647,8 +648,7 @@ pub unsafe fn draw_toolbar_icon(
                     (cx + 6.4, cy + 6.4),
                     (cx + 6.4, cy + 3.0),
                 ],
-                false,
-                false,
+                (false, false),
                 sw,
                 &brush,
                 style,
@@ -730,7 +730,10 @@ pub unsafe fn draw_toolbar_icon(
     }
 }
 
-/// 绘制悬浮工具条左侧经典的 2×3 极淡抓握圆点装饰。
+/// 绘制悬浮工具条左侧经典的 2×3 可拖动手柄。
+///
+/// # Safety
+/// 调用者必须在所属图形线程的有效绘制区间内使用同一设备上下文。
 pub unsafe fn draw_grip_dots(dc: &ID2D1DeviceContext, x: f32, cy: f32) {
     let c = rgba(100, 116, 139, 0.36);
     if let Ok(b) = dc.CreateSolidColorBrush(&c, None) {

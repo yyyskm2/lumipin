@@ -8,7 +8,7 @@ use windows::Globalization::Language;
 use windows::Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap};
 use windows::Media::Ocr::OcrEngine;
 use windows::Storage::Streams::DataWriter;
-use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+use windows::Win32::System::Com::COINIT_MULTITHREADED;
 
 /// 默认本地离线 WinRT OCR 引擎。
 #[derive(Debug, Default, Clone)]
@@ -16,9 +16,9 @@ pub struct WinRtOcrBackend;
 
 /// 查询当前 Windows 11 系统已安装的 OCR 语言包 `(language_tag, display_name)`。
 pub fn list_installed_ocr_languages() -> Vec<(String, String)> {
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-    }
+    let Ok(_com) = crate::win::ComGuard::enter(COINIT_MULTITHREADED) else {
+        return Vec::new();
+    };
     let Ok(langs) = OcrEngine::AvailableRecognizerLanguages() else {
         return Vec::new();
     };
@@ -26,7 +26,10 @@ pub fn list_installed_ocr_languages() -> Vec<(String, String)> {
     let count = langs.Size().unwrap_or(0);
     for i in 0..count {
         if let Ok(lang) = langs.GetAt(i) {
-            let tag = lang.LanguageTag().map(|s| s.to_string()).unwrap_or_default();
+            let tag = lang
+                .LanguageTag()
+                .map(|s| s.to_string())
+                .unwrap_or_default();
             let name = lang
                 .DisplayName()
                 .map(|s| s.to_string())
@@ -59,8 +62,7 @@ fn create_engine_for_lang(source_lang: &str) -> Result<(OcrEngine, Option<String
     let matched_tag = installed
         .iter()
         .find(|(tag, _)| {
-            tag.eq_ignore_ascii_case(trimmed)
-                || tag.to_ascii_lowercase().starts_with(&norm)
+            tag.eq_ignore_ascii_case(trimmed) || tag.to_ascii_lowercase().starts_with(&norm)
         })
         .map(|(tag, _)| tag.clone());
 
@@ -110,17 +112,15 @@ impl OcrBackend for WinRtOcrBackend {
         if image.width == 0 || image.height == 0 {
             return Ok(OcrDocument::default());
         }
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        }
+        let _com = crate::win::ComGuard::enter(COINIT_MULTITHREADED)?;
         // WinRT OcrEngine 要求单边不超过 MaxImageDimension（通常约 8192–10000 px）。
         let max_dim = OcrEngine::MaxImageDimension().unwrap_or(4096).min(8192);
         let (work_img, scale_back) = if image.width > max_dim || image.height > max_dim {
             let resized = image.downscale_to_max_dim(max_dim);
             let ratio = image.width as f32 / resized.width.max(1) as f32;
-            (resized, ratio)
+            (std::borrow::Cow::Owned(resized), ratio)
         } else {
-            (image.clone(), 1.0_f32)
+            (std::borrow::Cow::Borrowed(image), 1.0_f32)
         };
 
         let (engine, detected_tag) = create_engine_for_lang(source_lang)?;

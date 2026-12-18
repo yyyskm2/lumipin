@@ -5,7 +5,8 @@ pub mod render;
 
 use crate::annotate::mosaic::{
     apply_blur_rect, apply_blur_stroke, apply_mosaic_rect, apply_mosaic_stroke, apply_solid_rect,
-    apply_solid_stroke, dist_sq_point_segment, restore_from_base_stroke,
+    apply_solid_stroke, dist_sq_point_segment, mark_mosaic_stroke_mask, mark_rect_mask,
+    mark_stroke_mask, restore_from_base_stroke,
 };
 use crate::coords::RectPx;
 use crate::win::clipboard::BgraImage;
@@ -81,6 +82,7 @@ pub struct AnnotationStyle {
     pub mosaic_block: u32,
     pub mosaic_brush: bool,
     pub eraser_radius: f32,
+    pub step_radius: f32,
     pub text_backdrop: bool,
 }
 
@@ -98,6 +100,7 @@ impl Default for AnnotationStyle {
             mosaic_block: 10,
             mosaic_brush: false,
             eraser_radius: 14.0,
+            step_radius: 14.0,
             text_backdrop: true,
         }
     }
@@ -295,6 +298,114 @@ impl AnnotationDoc {
             .any(|it| matches!(it.kind, AnnotationKind::EraserStroke { .. }))
     }
 
+    /// 选中对象优先同步样式和几何，并保存一次可撤销操作。没有选中对象时调整下一笔。
+    pub fn wheel_size(
+        &mut self,
+        tool: Option<AnnotationTool>,
+        style: &mut AnnotationStyle,
+        step: i32,
+    ) -> bool {
+        let selected = self.selected_id.and_then(|id| self.get_item(id));
+        let selected_tool = selected.map(|it| match it.kind {
+            AnnotationKind::StepNumber { .. } => AnnotationTool::StepNumber,
+            AnnotationKind::Text { .. } => AnnotationTool::Text,
+            AnnotationKind::Arrow { .. } => AnnotationTool::Arrow,
+            AnnotationKind::Rect { .. } => AnnotationTool::Rect,
+            AnnotationKind::Ellipse { .. } => AnnotationTool::Ellipse,
+            AnnotationKind::MosaicBrush { .. } | AnnotationKind::MosaicRect { .. } => {
+                AnnotationTool::Mosaic
+            }
+            AnnotationKind::Highlighter { .. } => AnnotationTool::Highlighter,
+            AnnotationKind::Pen { .. } => AnnotationTool::Pen,
+            AnnotationKind::EraserStroke { .. } => AnnotationTool::Eraser,
+            AnnotationKind::Polyline { .. } => AnnotationTool::Polyline,
+        });
+        let Some(kind) = selected_tool.or(tool) else {
+            return false;
+        };
+        let mut next = selected.map(|it| it.style).unwrap_or(*style);
+        if let Some(AnnotationItem {
+            kind: AnnotationKind::StepNumber { radius, .. },
+            ..
+        }) = selected
+        {
+            next.step_radius = *radius;
+        }
+        let d = step.clamp(-12, 12) as f32;
+        match kind {
+            AnnotationTool::Select => return false,
+            AnnotationTool::StepNumber => {
+                next.step_radius = (next.step_radius + d * 2.).clamp(8., 64.)
+            }
+            AnnotationTool::Text => next.font_size = (next.font_size + d * 2.).clamp(12., 120.),
+            AnnotationTool::Eraser => {
+                next.eraser_radius = (next.eraser_radius + d * 3.).clamp(6., 56.)
+            }
+            AnnotationTool::Mosaic => {
+                next.mosaic_block = (next.mosaic_block as i32 + 2 * d as i32).clamp(4, 48) as u32
+            }
+            _ => next.stroke_width = (next.stroke_width + d).clamp(1., 24.),
+        }
+        *style = next;
+        if let Some(item) = selected {
+            if item.style == next {
+                return false;
+            }
+            let id = item.id;
+            self.record_undo();
+            if let Some(it) = self.get_item_mut(id) {
+                it.style = next;
+                match &mut it.kind {
+                    AnnotationKind::StepNumber { radius, .. } => *radius = next.step_radius,
+                    AnnotationKind::MosaicBrush { radius, .. } => {
+                        *radius = (next.mosaic_block as f32 * 1.4).max(8.)
+                    }
+                    _ => {}
+                }
+            }
+        }
+        true
+    }
+
+    /// 生成滚轮调整尺寸后的简短视觉提示文本。
+    pub fn wheel_size_hint(
+        &self,
+        tool: Option<AnnotationTool>,
+        style: AnnotationStyle,
+    ) -> Option<String> {
+        let selected = self.selected_id.and_then(|id| self.get_item(id));
+        let kind = selected
+            .map(|it| match it.kind {
+                AnnotationKind::StepNumber { .. } => AnnotationTool::StepNumber,
+                AnnotationKind::Text { .. } => AnnotationTool::Text,
+                AnnotationKind::Arrow { .. } => AnnotationTool::Arrow,
+                AnnotationKind::Rect { .. } => AnnotationTool::Rect,
+                AnnotationKind::Ellipse { .. } => AnnotationTool::Ellipse,
+                AnnotationKind::MosaicBrush { .. } | AnnotationKind::MosaicRect { .. } => {
+                    AnnotationTool::Mosaic
+                }
+                AnnotationKind::Highlighter { .. } => AnnotationTool::Highlighter,
+                AnnotationKind::Pen { .. } => AnnotationTool::Pen,
+                AnnotationKind::EraserStroke { .. } => AnnotationTool::Eraser,
+                AnnotationKind::Polyline { .. } => AnnotationTool::Polyline,
+            })
+            .or(tool)?;
+        Some(match kind {
+            AnnotationTool::Select => return None,
+            AnnotationTool::StepNumber => {
+                format!("序号半径 {}px", style.step_radius.round() as i32)
+            }
+            AnnotationTool::Text => format!("文字字号 {}px", style.font_size.round() as i32),
+            AnnotationTool::Eraser => {
+                format!("橡皮擦半径 {}px", style.eraser_radius.round() as i32)
+            }
+            AnnotationTool::Mosaic => format!("打码粒度 {}px", style.mosaic_block),
+            AnnotationTool::Arrow => format!("箭头粗细 {:.0}px", style.stroke_width),
+            AnnotationTool::Highlighter => format!("荧光笔粗细 {:.0}px", style.stroke_width),
+            _ => format!("线条粗细 {:.0}px", style.stroke_width),
+        })
+    }
+
     /// 事后按增量调节当前选中文字图元的字号并记入 Undo 栈。
     pub fn adjust_selected_font_size(&mut self, delta: f32) -> Option<f32> {
         let sel_id = self.selected_id?;
@@ -470,7 +581,9 @@ impl AnnotationDoc {
                 }
                 _ => false,
             },
-            AnnotationKind::Text { x: tx, y: ty, text, .. } => {
+            AnnotationKind::Text {
+                x: tx, y: ty, text, ..
+            } => {
                 let (l, t, r, b) = estimate_text_bounds(*tx, *ty, text, item.style.font_size);
                 let old_w = (r - l).max(16.0);
                 let old_h = (b - t).max(16.0);
@@ -581,7 +694,8 @@ impl AnnotationDoc {
         let Some(prev) = self.undo_stack.pop() else {
             return false;
         };
-        self.redo_stack.push(std::mem::replace(&mut self.items, prev));
+        self.redo_stack
+            .push(std::mem::replace(&mut self.items, prev));
         if let Some(sel) = self.selected_id {
             if self.get_item(sel).is_none() {
                 self.selected_id = None;
@@ -595,7 +709,8 @@ impl AnnotationDoc {
         let Some(next) = self.redo_stack.pop() else {
             return false;
         };
-        self.undo_stack.push(std::mem::replace(&mut self.items, next));
+        self.undo_stack
+            .push(std::mem::replace(&mut self.items, next));
         if let Some(sel) = self.selected_id {
             if self.get_item(sel).is_none() {
                 self.selected_id = None;
@@ -606,8 +721,184 @@ impl AnnotationDoc {
 
     /// 对底图副本按时间顺序应用全部非破坏性马赛克、模糊、纯色安全遮盖与局部橡皮擦还原。
     pub fn apply_mosaics_to_image(&self, base: &BgraImage) -> BgraImage {
-        let mut out = base.clone();
+        self.masked_preview(base, None)
+    }
+    /// 保守跳过与遮罩相交的译文，避免扩展排版覆盖隐藏区域。
+    pub fn overlaps_mask(&self, rect: crate::coords::RectPx) -> bool {
+        self.items.iter().any(|i| {
+            let pad = match i.kind {
+                AnnotationKind::MosaicRect { .. } => 1.,
+                AnnotationKind::MosaicBrush { radius, .. } => radius + 1.,
+                _ => return false,
+            };
+            let (l, t, r, b) = Self::item_bounds(i);
+            l - pad < rect.right as f32
+                && r + pad > rect.left as f32
+                && t - pad < rect.bottom as f32
+                && b + pad > rect.top as f32
+        })
+    }
+    pub fn has_masks(&self) -> bool {
+        self.items.iter().any(|it| {
+            matches!(
+                it.kind,
+                AnnotationKind::MosaicRect { .. } | AnnotationKind::MosaicBrush { .. }
+            )
+        })
+    }
+
+    /// 检查文档是否包含除打码与局部橡皮擦之外的矢量图元（矩形/椭圆/箭头/画笔/荧光笔/文字/序号）。
+    pub fn has_vector_items(&self) -> bool {
+        self.items.iter().any(|it| {
+            !matches!(
+                it.kind,
+                AnnotationKind::MosaicRect { .. }
+                    | AnnotationKind::MosaicBrush { .. }
+                    | AnnotationKind::EraserStroke { .. }
+            )
+        })
+    }
+
+    /// 计算与打码层及作用其上的局部橡皮擦严格相关的稳定指纹。
+    /// 普通矢量标注的增删移动改色不会改变此指纹，避免误清 OCR/译文与击穿打码 GPU 缓存。
+    pub fn mask_signature(&self) -> u64 {
+        if !self.has_masks() {
+            return 0;
+        }
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut mix = |bytes: &[u8]| {
+            for &b in bytes {
+                h ^= b as u64;
+                h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        };
         for item in &self.items {
+            match &item.kind {
+                AnnotationKind::MosaicRect { x0, y0, x1, y1 } => {
+                    mix(&[
+                        1,
+                        item.style.mosaic_mode as u8,
+                        item.style.r,
+                        item.style.g,
+                        item.style.b,
+                    ]);
+                    mix(&item.style.mosaic_block.to_le_bytes());
+                    for v in [*x0, *y0, *x1, *y1] {
+                        mix(&v.to_bits().to_le_bytes());
+                    }
+                }
+                AnnotationKind::MosaicBrush { points, radius } => {
+                    mix(&[
+                        2,
+                        item.style.mosaic_mode as u8,
+                        item.style.r,
+                        item.style.g,
+                        item.style.b,
+                    ]);
+                    mix(&item.style.mosaic_block.to_le_bytes());
+                    mix(&radius.to_bits().to_le_bytes());
+                    mix(&(points.len() as u64).to_le_bytes());
+                    for &(x, y) in points {
+                        mix(&x.to_bits().to_le_bytes());
+                        mix(&y.to_bits().to_le_bytes());
+                    }
+                }
+                AnnotationKind::EraserStroke { points, radius } => {
+                    mix(&[3]);
+                    mix(&radius.to_bits().to_le_bytes());
+                    mix(&(points.len() as u64).to_le_bytes());
+                    for &(x, y) in points {
+                        mix(&x.to_bits().to_le_bytes());
+                        mix(&y.to_bits().to_le_bytes());
+                    }
+                }
+                _ => {}
+            }
+        }
+        if h == 0 {
+            1
+        } else {
+            h
+        }
+    }
+
+    /// 基于纯底图 `base` 计算安全打码结果，并按时序最终有效遮罩像素覆写到 `target`（如底图+译文合成图）。
+    /// 既保证译文绝不可能穿透或覆盖安全打码，也保证马赛克/模糊仅采样原始底图且被橡皮擦还原处保留目标内容。
+    pub fn apply_masks_over(&self, base: &BgraImage, target: &mut BgraImage) {
+        if !self.has_masks() || base.width != target.width || base.height != target.height {
+            return;
+        }
+        let w = base.width;
+        let h = base.height;
+        let total_px = (w as usize) * (h as usize);
+        if total_px == 0 {
+            return;
+        }
+        let mut active_mask = vec![0u64; total_px.div_ceil(64)];
+        for item in &self.items {
+            match &item.kind {
+                AnnotationKind::MosaicRect { x0, y0, x1, y1 } => {
+                    let rc = RectPx::new(
+                        x0.min(*x1).floor() as i32,
+                        y0.min(*y1).floor() as i32,
+                        x0.max(*x1).ceil() as i32,
+                        y0.max(*y1).ceil() as i32,
+                    );
+                    mark_rect_mask(&mut active_mask, w, h, rc, true);
+                }
+                AnnotationKind::MosaicBrush { points, radius } => match item.style.mosaic_mode {
+                    MosaicMode::Pixelate => {
+                        mark_mosaic_stroke_mask(
+                            &mut active_mask,
+                            w,
+                            h,
+                            points,
+                            *radius,
+                            item.style.mosaic_block,
+                        );
+                    }
+                    MosaicMode::Blur => {
+                        mark_stroke_mask(&mut active_mask, w, h, points, radius.max(4.0), true);
+                    }
+                    MosaicMode::Solid => {
+                        mark_stroke_mask(&mut active_mask, w, h, points, radius.max(3.0), true);
+                    }
+                },
+                AnnotationKind::EraserStroke { points, radius } => {
+                    mark_stroke_mask(&mut active_mask, w, h, points, radius.max(2.0), false);
+                }
+                _ => {}
+            }
+        }
+        if active_mask.iter().all(|&word| word == 0) {
+            return;
+        }
+        let masked_base = self.apply_mosaics_to_image(base);
+        for (word_idx, &word) in active_mask.iter().enumerate() {
+            let mut bits = word;
+            let base_px = word_idx * 64;
+            while bits != 0 {
+                let tz = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let p = base_px + tz;
+                if p < total_px {
+                    let off = p * 4;
+                    target.pixels[off..off + 4].copy_from_slice(&masked_base.pixels[off..off + 4]);
+                }
+            }
+        }
+    }
+    /// 只对实际打码分配额外图像。普通标注不参与 OCR。
+    pub fn recognition_image<'a>(&self, base: &'a BgraImage) -> std::borrow::Cow<'a, BgraImage> {
+        if self.has_masks() {
+            std::borrow::Cow::Owned(self.apply_mosaics_to_image(base))
+        } else {
+            std::borrow::Cow::Borrowed(base)
+        }
+    }
+    pub fn masked_preview(&self, base: &BgraImage, preview: Option<&AnnotationItem>) -> BgraImage {
+        let mut out = base.clone();
+        for item in self.items.iter().chain(preview) {
             match &item.kind {
                 AnnotationKind::MosaicRect { x0, y0, x1, y1 } => {
                     let rc = RectPx::new(
@@ -624,7 +915,13 @@ impl AnnotationDoc {
                             apply_blur_rect(&mut out, rc, (item.style.mosaic_block / 2).max(2));
                         }
                         MosaicMode::Solid => {
-                            apply_solid_rect(&mut out, rc, item.style.r, item.style.g, item.style.b);
+                            apply_solid_rect(
+                                &mut out,
+                                rc,
+                                item.style.r,
+                                item.style.g,
+                                item.style.b,
+                            );
                         }
                     }
                 }
@@ -689,7 +986,9 @@ impl AnnotationDoc {
                 }
                 (l, t, r, b)
             }
-            AnnotationKind::Text { x, y, text, .. } => estimate_text_bounds(*x, *y, text, item.style.font_size),
+            AnnotationKind::Text { x, y, text, .. } => {
+                estimate_text_bounds(*x, *y, text, item.style.font_size)
+            }
             AnnotationKind::StepNumber { cx, cy, radius, .. } => {
                 (cx - radius, cy - radius, cx + radius, cy + radius)
             }
@@ -795,6 +1094,44 @@ mod tests {
     use super::*;
 
     #[test]
+    fn wheel_size_undo_and_limits() {
+        let mut d = AnnotationDoc::new();
+        let mut st = AnnotationStyle::default();
+        d.push_item(
+            st,
+            AnnotationKind::StepNumber {
+                cx: 4.,
+                cy: 4.,
+                number: 1,
+                radius: 14.,
+                tail: None,
+            },
+        );
+        assert!(d.wheel_size(None, &mut st, 1));
+        assert!(matches!(
+            d.items[0].kind,
+            AnnotationKind::StepNumber { radius: 16., .. }
+        ));
+        d.undo();
+        assert!(matches!(
+            d.items[0].kind,
+            AnnotationKind::StepNumber { radius: 14., .. }
+        ));
+        d.push_item(
+            st,
+            AnnotationKind::Arrow {
+                x0: 0.,
+                y0: 0.,
+                x1: 40.,
+                y1: 10.,
+            },
+        );
+        for _ in 0..40 {
+            d.wheel_size(None, &mut st, 1);
+        }
+        assert_eq!(d.items.last().unwrap().style.stroke_width, 24.);
+    }
+    #[test]
     fn test_secondary_edit_select_move_resize_restyle_and_undo_redo() {
         let mut doc = AnnotationDoc::new();
         let arrow_id = doc.push_item(
@@ -837,11 +1174,13 @@ mod tests {
             }
         );
 
-        let mut blue = AnnotationStyle::default();
-        blue.r = 37;
-        blue.g = 99;
-        blue.b = 235;
-        blue.stroke_width = 7.0;
+        let blue = AnnotationStyle {
+            r: 37,
+            g: 99,
+            b: 235,
+            stroke_width: 7.,
+            ..Default::default()
+        };
         assert!(doc.update_selected_style(blue));
         assert_eq!(doc.items[0].style.b, 235);
 
@@ -968,8 +1307,10 @@ mod tests {
     #[test]
     fn test_text_corner_resize_and_font_size_step_with_undo() {
         let mut doc = AnnotationDoc::new();
-        let mut style = AnnotationStyle::default();
-        style.font_size = 20.0;
+        let style = AnnotationStyle {
+            font_size: 20.,
+            ..Default::default()
+        };
         let tid = doc.push_item(
             style,
             AnnotationKind::Text {
@@ -1005,11 +1346,13 @@ mod tests {
     fn test_eraser_stroke_chronological_split_on_solid_mosaic_and_undo() {
         let base = BgraImage::new_solid(24, 24, 200, 180, 160, 255);
         let mut doc = AnnotationDoc::new();
-        let mut s_solid = AnnotationStyle::default();
-        s_solid.mosaic_mode = MosaicMode::Solid;
-        s_solid.r = 15;
-        s_solid.g = 23;
-        s_solid.b = 42;
+        let s_solid = AnnotationStyle {
+            mosaic_mode: MosaicMode::Solid,
+            r: 15,
+            g: 23,
+            b: 42,
+            ..Default::default()
+        };
         doc.push_item(
             s_solid,
             AnnotationKind::MosaicRect {
@@ -1030,5 +1373,83 @@ mod tests {
         assert!(doc.undo());
         let out_undo = doc.apply_mosaics_to_image(&base);
         assert_eq!(out_undo.get_rgba(12, 12), Some((15, 23, 42, 255)));
+    }
+
+    #[test]
+    fn mask_signature_ignores_vector_edits_but_tracks_masks_and_undo() {
+        let mut doc = AnnotationDoc::new();
+        assert_eq!(doc.mask_signature(), 0);
+        assert!(!doc.has_vector_items());
+
+        let mask_style = AnnotationStyle {
+            mosaic_mode: MosaicMode::Solid,
+            r: 0,
+            g: 0,
+            b: 0,
+            ..Default::default()
+        };
+        doc.push_item(
+            mask_style,
+            AnnotationKind::MosaicRect {
+                x0: 4.0,
+                y0: 4.0,
+                x1: 40.0,
+                y1: 40.0,
+            },
+        );
+        let sig_with_mask = doc.mask_signature();
+        assert_ne!(sig_with_mask, 0);
+        assert!(!doc.has_vector_items());
+
+        // 添加、移动、修改和撤销普通矢量箭头均不应改变打码指纹
+        let aid = doc.push_item(
+            AnnotationStyle::default(),
+            AnnotationKind::Arrow {
+                x0: 10.0,
+                y0: 10.0,
+                x1: 60.0,
+                y1: 50.0,
+            },
+        );
+        assert!(doc.has_vector_items());
+        assert_eq!(doc.mask_signature(), sig_with_mask);
+        doc.translate_item(aid, 5.0, -3.0);
+        assert_eq!(doc.mask_signature(), sig_with_mask);
+
+        // 添加局部橡皮擦后，打码指纹必须变化，撤销后恢复一致
+        doc.push_eraser_stroke(vec![(20.0, 20.0)], 6.0);
+        let sig_erased = doc.mask_signature();
+        assert_ne!(sig_erased, sig_with_mask);
+        assert!(doc.undo());
+        assert_eq!(doc.mask_signature(), sig_with_mask);
+    }
+
+    #[test]
+    fn apply_masks_over_preserves_unmasked_and_erased_regions() {
+        let base = BgraImage::new_solid(32, 32, 100, 120, 140, 255);
+        let mut target = BgraImage::new_solid(32, 32, 250, 250, 250, 255);
+        let mut doc = AnnotationDoc::new();
+        doc.push_item(
+            AnnotationStyle {
+                mosaic_mode: MosaicMode::Solid,
+                r: 10,
+                g: 20,
+                b: 30,
+                ..Default::default()
+            },
+            AnnotationKind::MosaicRect {
+                x0: 4.0,
+                y0: 4.0,
+                x1: 28.0,
+                y1: 28.0,
+            },
+        );
+        doc.push_eraser_stroke(vec![(16.0, 16.0)], 3.0);
+        doc.apply_masks_over(&base, &mut target);
+        // 遮罩区被纯色安全覆写，盖住 target 上的白色译文
+        assert_eq!(target.get_rgba(8, 8), Some((10, 20, 30, 255)));
+        // 遮罩外区域与被橡皮擦还原区域保持 target 原内容
+        assert_eq!(target.get_rgba(1, 1), Some((250, 250, 250, 255)));
+        assert_eq!(target.get_rgba(16, 16), Some((250, 250, 250, 255)));
     }
 }

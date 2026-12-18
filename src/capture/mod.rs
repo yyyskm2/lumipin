@@ -47,7 +47,6 @@ pub fn format_color(r: u8, g: u8, b: u8, fmt: ColorFormat) -> String {
 pub struct DesktopSnapshot {
     pub desktop: VirtualDesktop,
     pub image: BgraImage,
-    pub hdr_detected: bool,
 }
 
 impl DesktopSnapshot {
@@ -148,6 +147,12 @@ pub fn capture_region_px(rect: RectPx) -> Result<BgraImage, String> {
         };
 
         let old_obj = SelectObject(mem_dc, hbmp);
+        if old_obj.is_invalid() {
+            let _ = DeleteObject(hbmp);
+            let _ = DeleteDC(mem_dc);
+            let _ = ReleaseDC(HWND::default(), screen_dc);
+            return Err("无法绑定截图位图".into());
+        }
         let blt = BitBlt(
             mem_dc,
             0,
@@ -158,11 +163,17 @@ pub fn capture_region_px(rect: RectPx) -> Result<BgraImage, String> {
             rect.left,
             rect.top,
             SRCCOPY | CAPTUREBLT,
-        );
-        let len = (width as usize) * (height as usize) * 4;
-        let mut pixels = vec![0u8; len];
+        )
+        .and_then(|_| windows::Win32::Graphics::Gdi::GdiFlush().ok());
+        let mut pixels = Vec::new();
         if blt.is_ok() {
-            std::ptr::copy_nonoverlapping(bits as *const u8, pixels.as_mut_ptr(), len);
+            let len = width as usize * height as usize;
+            let src = std::slice::from_raw_parts(bits.cast::<u32>(), len);
+            pixels.resize(len * 4, 0);
+            // 一次线性遍历完成复制及不透明度归一化，DIB 本身不提供有效 Alpha。
+            for (dst, p) in pixels.as_chunks_mut::<4>().0.iter_mut().zip(src) {
+                *dst = (p | 0xff00_0000).to_ne_bytes();
+            }
         }
 
         let _ = SelectObject(mem_dc, old_obj);
@@ -174,10 +185,6 @@ pub fn capture_region_px(rect: RectPx) -> Result<BgraImage, String> {
             return Err(format!("BitBlt 抓屏失败: {e}"));
         }
 
-        // GDI BitBlt 不填充第 4 字节 Alpha，强制置 255 保障 Premultiplied D2D 与 PNG 完全不透明。
-        for px in pixels.chunks_exact_mut(4) {
-            px[3] = 255;
-        }
         Ok(BgraImage {
             width: width as u32,
             height: height as u32,
@@ -192,13 +199,9 @@ pub fn capture_virtual_desktop() -> Result<DesktopSnapshot, String> {
     if desktop.bounds_px.is_empty() {
         return Err("未枚举到有效显示器".to_string());
     }
-    let hdr_detected = detect_any_hdr_display();
+
     let image = capture_region_px(desktop.bounds_px)?;
-    Ok(DesktopSnapshot {
-        desktop,
-        image,
-        hdr_detected,
-    })
+    Ok(DesktopSnapshot { desktop, image })
 }
 
 #[cfg(test)]
@@ -240,7 +243,6 @@ mod tests {
         let snap = DesktopSnapshot {
             desktop,
             image: img,
-            hdr_detected: false,
         };
         assert_eq!(
             snap.sample_pixel_rgb(PointPx::new(-90, 10)),

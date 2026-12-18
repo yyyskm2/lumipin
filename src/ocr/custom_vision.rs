@@ -228,8 +228,8 @@ impl<T: HttpTransport> OcrBackend for CustomVisionOcrBackend<T> {
                     "image_base64": b64,
                     "source_lang": source_lang,
                 });
-                let body = serde_json::to_vec(&payload)
-                    .map_err(|e| format!("序列化请求失败: {e}"))?;
+                let body =
+                    serde_json::to_vec(&payload).map_err(|e| format!("序列化请求失败: {e}"))?;
                 let mut headers = vec![("Content-Type", "application/json")];
                 let auth_val = if !self.api.api_key.trim().is_empty() {
                     Some(format!("Bearer {}", self.api.api_key.trim()))

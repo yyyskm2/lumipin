@@ -1,14 +1,18 @@
 //! 悬浮贴图（Pin）独立窗口实现（共享 GPU、ValidateRect 零死循环、可激活快捷键、防重入模态、
 //! 统一 base_image 坐标系、旋转扶正重译、单调请求号防乱序、二次标注实时预览与离线划词 OCR）。
 
-use crate::annotate::render::{bake_document_to_bgra, draw_annotations_d2d_layered};
+use crate::annotate::render::{
+    bake_annotations_only, bake_document_to_bgra, draw_annotations_d2d_layered,
+};
 use crate::annotate::{AnnotationItem, AnnotationKind, AnnotationStyle, AnnotationTool};
 use crate::config::AppConfig;
 use crate::coords::PointPx;
+use crate::coords::RectPx;
 use crate::ocr::winrt_ocr::WinRtOcrBackend;
 use crate::ocr::{OcrBackend, OcrDocument};
+use crate::pin::PinTransform;
 use crate::pin::{ClosedPinHistory, PinDocument, PinHitZone, PinId, PinTranslatedBlock};
-use crate::translate::http::WinHttpTransport;
+use crate::translate::http::CurrentTransport;
 use crate::translate::overlay_layout::{
     draw_translation_overlay_d2d, layout_translation_overlay, OverlayBlockLayout,
 };
@@ -18,20 +22,40 @@ use crate::win::clipboard::{
     save_image_wic, show_save_image_dialog, BgraImage,
 };
 use crate::win::gpu::{apply_lumina_acrylic_style, rgba, SharedGpu, WindowRenderSurface};
+use crate::win::jobs::{Generation, IO, OCR, TRANSLATE};
+use crate::win::text_input::{MultilineTextInput, TextEditAction};
 use crate::win::{to_wide_null, WM_APP_PIN_EVENT};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::sync::{mpsc, Arc};
-use std::thread;
+use windows::Win32::UI::Input::Ime::{
+    ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext, GCS_COMPSTR, GCS_RESULTSTR,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    KillTimer, SetTimer, WM_ACTIVATE, WM_CHAR, WM_CLOSE, WM_DPICHANGED, WM_IME_COMPOSITION,
+    WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION,
+};
+pub const HISTORY_TIMER: usize = 921;
+fn notify(host: isize) {
+    unsafe {
+        let _ = PostMessageW(
+            HWND(host as *mut c_void),
+            WM_APP_PIN_EVENT,
+            WPARAM(0),
+            LPARAM(0),
+        );
+    }
+}
 use windows::core::PCWSTR;
 use windows::Foundation::Numerics::Matrix3x2;
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
+use windows::Win32::Graphics::Direct2D::Common::{D2D1_GRADIENT_STOP, D2D_POINT_2F, D2D_RECT_F};
 use windows::Win32::Graphics::Direct2D::{
-    ID2D1Bitmap1, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
-    D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, D2D1_ROUNDED_RECT,
+    ID2D1Bitmap1, ID2D1RenderTarget, D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2,
+    D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
@@ -55,16 +79,22 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
+const REBUILD_SURFACE: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 51;
 const PIN_WINDOW_CLASS: &str = "LumiPin_PinWindowClass";
 
 /// 后台异步贴图事件（本地离线预 OCR 完成 / 主动原位翻译完成，携带单调 `request_id` 防乱序）。
 pub enum PinAsyncEvent {
+    Saved(Result<PathBuf, String>),
+    Compressed(PinId, Result<Vec<u8>, String>),
     LocalOcrReady {
         pin_id: PinId,
+        request_id: u64,
+        copy: bool,
         doc: OcrDocument,
     },
     TranslateReady {
         pin_id: PinId,
+        orientation: PinTransform,
         request_id: u64,
         target_lang: String,
         ocr_doc: OcrDocument,
@@ -84,9 +114,15 @@ struct LivePinWindow {
     surface: WindowRenderSurface,
     base_bitmap: ID2D1Bitmap1,
     mosaiced_bitmap: Option<ID2D1Bitmap1>,
+    cached_mask_sig: u64,
     overlay_layouts: Vec<OverlayBlockLayout>,
     target_lang: String,
-    latest_translate_req_id: u64,
+    requests: Generation,
+    orientation: PinTransform,
+    focused: bool,
+    text_input: Option<MultilineTextInput>,
+    last_transform: PinTransform,
+    repair_attempted: Cell<bool>,
     active_tool: AnnotationTool,
     active_style: AnnotationStyle,
     dragging_window: bool,
@@ -106,6 +142,7 @@ struct LivePinWindow {
 pub struct PinWindowManager {
     host_hwnd: HWND,
     class_registered: bool,
+    repair_requested: bool,
     next_id: u64,
     pins: HashMap<isize, LivePinWindow>,
     pub all_visible: bool,
@@ -117,6 +154,7 @@ pub struct PinWindowManager {
 struct PinMenuSnapshot {
     hwnd: HWND,
     has_layouts: bool,
+    copy_label: &'static str,
     show_translated: bool,
     target_lang: String,
     editing_annotations: bool,
@@ -128,6 +166,7 @@ thread_local! {
     static ACTIVE_MANAGER_PTR: RefCell<*mut PinWindowManager> = const { RefCell::new(std::ptr::null_mut()) };
     static ACTIVE_GPU_PTR: RefCell<*const SharedGpu> = const { RefCell::new(std::ptr::null()) };
     static ACTIVE_CONFIG_PTR: RefCell<*const AppConfig> = const { RefCell::new(std::ptr::null()) };
+    static DEFERRED_CLOSE:RefCell<Vec<isize>>=const{RefCell::new(Vec::new())};
     static PIN_IN_MODAL: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -137,6 +176,7 @@ impl PinWindowManager {
         Self {
             host_hwnd,
             class_registered: false,
+            repair_requested: false,
             next_id: 1,
             pins: HashMap::new(),
             all_visible: true,
@@ -147,6 +187,13 @@ impl PinWindowManager {
     }
 
     pub fn bind_thread_context(&mut self, gpu: &SharedGpu, cfg: &AppConfig) {
+        for key in DEFERRED_CLOSE.with(|q| q.take()) {
+            if let Some(pin) = self.pins.get(&key) {
+                unsafe {
+                    let _ = PostMessageW(pin.hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+                }
+            }
+        }
         ACTIVE_MANAGER_PTR.with(|p| *p.borrow_mut() = self as *mut PinWindowManager);
         ACTIVE_GPU_PTR.with(|p| *p.borrow_mut() = gpu as *const SharedGpu);
         ACTIVE_CONFIG_PTR.with(|p| *p.borrow_mut() = cfg as *const AppConfig);
@@ -156,6 +203,53 @@ impl PinWindowManager {
         ACTIVE_MANAGER_PTR.with(|p| *p.borrow_mut() = std::ptr::null_mut());
         ACTIVE_GPU_PTR.with(|p| *p.borrow_mut() = std::ptr::null());
         ACTIVE_CONFIG_PTR.with(|p| *p.borrow_mut() = std::ptr::null());
+    }
+
+    /// 主循环在解除回调借用后统一重建图形设备。文档、遮罩和窗口位置保留。
+    pub fn take_repair_request(&mut self) -> bool {
+        std::mem::take(&mut self.repair_requested)
+    }
+    pub fn rebind_surfaces(&mut self, gpu: &SharedGpu) -> Result<(), String> {
+        let mut error = None;
+        for pin in self.pins.values_mut() {
+            let result = (|| {
+                let (w, h) = pin.doc.window_pixel_size();
+                pin.surface.dcomp_target = None;
+                let surface = gpu.create_surface(pin.hwnd, w, h, pin.surface.dpi)?;
+                let bmp = |img: &BgraImage| {
+                    SharedGpu::create_bitmap_bgra(&surface.dc, img.width, img.height, &img.pixels)
+                };
+                let base = bmp(&pin.doc.display_image)?;
+                let masked = if pin.doc.annotations.has_masks() {
+                    let m = recognition_snapshot(&pin.doc);
+                    Some(
+                        if m.width == pin.doc.display_image.width
+                            && m.height == pin.doc.display_image.height
+                        {
+                            bmp(&m)?
+                        } else {
+                            bmp(&m.downscale_to_max_dim(
+                                pin.doc
+                                    .display_image
+                                    .width
+                                    .max(pin.doc.display_image.height),
+                            ))?
+                        },
+                    )
+                } else {
+                    None
+                };
+                pin.surface = surface;
+                pin.base_bitmap = base;
+                pin.mosaiced_bitmap = masked;
+                render_pin_window(pin, gpu);
+                Ok::<(), String>(())
+            })();
+            if let Err(e) = result {
+                error = Some(e);
+            }
+        }
+        error.map_or(Ok(()), Err)
     }
 
     pub fn active_count(&self) -> usize {
@@ -198,13 +292,31 @@ impl PinWindowManager {
         &mut self,
         gpu: &SharedGpu,
         cfg: &AppConfig,
+        doc: PinDocument,
+        initial_layouts: Vec<OverlayBlockLayout>,
+    ) -> Result<PinId, String> {
+        self.spawn_impl(gpu, cfg, doc, initial_layouts, true)
+    }
+    fn spawn_impl(
+        &mut self,
+        gpu: &SharedGpu,
+        cfg: &AppConfig,
         mut doc: PinDocument,
         initial_layouts: Vec<OverlayBlockLayout>,
+        auto_save: bool,
     ) -> Result<PinId, String> {
         self.ensure_class_registered()?;
         let pin_id = PinId(self.next_id);
         self.next_id += 1;
         doc.id = pin_id;
+        let desktop = crate::win::enumerate_virtual_desktop();
+        if let Some(mon) = desktop
+            .monitor_at(doc.screen_pos_px)
+            .or_else(|| desktop.monitors.first())
+        {
+            doc.fit_work_area(mon.work_area_px);
+        }
+        let last_transform = doc.transform;
 
         let (w, h) = doc.window_pixel_size();
         let class_w = to_wide_null(PIN_WINDOW_CLASS);
@@ -260,23 +372,30 @@ impl PinWindowManager {
                 return Err(e);
             }
         };
-        let mosaiced_bitmap = if doc.annotations.is_empty() {
+        let mosaiced_bitmap = if !doc.annotations.has_masks() {
             None
         } else {
             let m = doc.annotations.apply_mosaics_to_image(&doc.base_image);
-            let m_disp = if m.width != doc.display_image.width || m.height != doc.display_image.height
-            {
-                m.downscale_to_max_dim(doc.display_image.width.max(doc.display_image.height))
-            } else {
-                m
-            };
+            let m_disp =
+                if m.width != doc.display_image.width || m.height != doc.display_image.height {
+                    m.downscale_to_max_dim(doc.display_image.width.max(doc.display_image.height))
+                } else {
+                    m
+                };
             SharedGpu::create_bitmap_bgra(&surface.dc, m_disp.width, m_disp.height, &m_disp.pixels)
                 .ok()
         };
 
+        let mut initial_layouts = initial_layouts;
+        if doc.annotations.has_masks() {
+            initial_layouts.retain(|l| !doc.annotations.overlaps_mask(l.render_rect_px));
+            doc.translated_blocks
+                .retain(|b| !doc.annotations.overlaps_mask(b.rect_px));
+        }
+        let cached_mask_sig = doc.annotations.mask_signature();
         let should_pre_ocr = cfg.pin_auto_local_ocr && doc.ocr_doc.is_none();
         let bg_image = if should_pre_ocr {
-            Some(doc.base_image.clone())
+            Some(recognition_snapshot(&doc))
         } else {
             None
         };
@@ -287,9 +406,15 @@ impl PinWindowManager {
             surface,
             base_bitmap,
             mosaiced_bitmap,
+            cached_mask_sig,
             overlay_layouts: initial_layouts,
             target_lang: cfg.target_lang.clone(),
-            latest_translate_req_id: 0,
+            requests: Generation::default(),
+            orientation: PinTransform::default(),
+            focused: false,
+            text_input: None,
+            last_transform,
+            repair_attempted: Cell::new(false),
             active_tool: AnnotationTool::Arrow,
             active_style: AnnotationStyle::default(),
             dragging_window: false,
@@ -305,9 +430,46 @@ impl PinWindowManager {
             status_badge: None,
         };
 
+        if live.doc.annotations.has_masks() && live.mosaiced_bitmap.is_none() {
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+            }
+            return Err("打码纹理创建失败".into());
+        }
+        if auto_save {
+            let tx = self.async_tx.clone();
+            let host = self.host_hwnd.0 as isize;
+            let dir = crate::config::resolve_default_save_dir(&cfg.last_save_dir);
+            match export_pin_final_image(&live, gpu) {
+                Ok(image) => {
+                    let backup = image.clone();
+                    let fallback = dir.clone();
+                    if IO
+                        .submit(move || {
+                            let res = save_snapshot(&image, &dir);
+                            let _ = tx.send(PinAsyncEvent::Saved(res));
+                            notify(host);
+                        })
+                        .is_err()
+                    {
+                        let _ = self
+                            .async_tx
+                            .send(PinAsyncEvent::Saved(save_snapshot(&backup, &fallback)));
+                        notify(host);
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(PinAsyncEvent::Saved(Err(e)));
+                    notify(host);
+                }
+            }
+        }
+        let ticket = live.requests.next();
         render_pin_window(&live, gpu);
-        unsafe {
-            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        if !cfg!(test) {
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            }
         }
         self.pins.insert(hwnd.0 as isize, live);
         self.all_visible = true;
@@ -316,12 +478,17 @@ impl PinWindowManager {
         if let Some(img) = bg_image {
             let tx = self.async_tx.clone();
             let host = self.host_hwnd.0 as isize;
-            thread::spawn(move || {
+            let _ = OCR.latest(&ticket.clone(), move || {
+                if !ticket.valid() {
+                    return;
+                }
                 let local_backend = WinRtOcrBackend;
                 if local_backend.is_local_offline() {
                     if let Ok(ocr_doc) = local_backend.recognize(&img, "auto") {
                         let _ = tx.send(PinAsyncEvent::LocalOcrReady {
                             pin_id,
+                            request_id: ticket.1,
+                            copy: false,
                             doc: ocr_doc,
                         });
                         unsafe {
@@ -341,12 +508,41 @@ impl PinWindowManager {
     }
 
     /// 消费后台预 OCR 或贴图原位翻译异步结果并刷新对应贴图（带 `request_id` 乱序保护与 `ocr_doc` 回填）。
-    pub fn drain_async_events(&mut self, gpu: &SharedGpu) {
+    pub fn drain_async_events(
+        &mut self,
+        gpu: &SharedGpu,
+        mut report: impl FnMut(Result<PathBuf, String>),
+    ) {
         while let Ok(ev) = self.async_rx.try_recv() {
             match ev {
-                PinAsyncEvent::LocalOcrReady { pin_id, doc } => {
+                PinAsyncEvent::Saved(res) => report(res),
+                PinAsyncEvent::Compressed(id, res) => {
+                    match res {
+                        Ok(png) => self.closed_history.compressed(id, png),
+                        Err(e) => {
+                            self.closed_history.compression_failed(id);
+                            report(Err(e));
+                        }
+                    }
+                    self.prune_history();
+                    if self.pins.is_empty() {
+                        gpu.trim_memory();
+                    }
+                }
+                PinAsyncEvent::LocalOcrReady {
+                    pin_id,
+                    request_id,
+                    copy,
+                    doc,
+                } => {
                     if let Some(pin) = self.pins.values_mut().find(|p| p.doc.id == pin_id) {
-                        if pin.doc.ocr_doc.is_none() {
+                        if pin.requests.current() == request_id {
+                            if copy {
+                                pin.status_badge = Some(
+                                    copy_text_to_clipboard(pin.hwnd, &doc.full_text())
+                                        .map_or_else(|e| e, |_| "已复制识别文字".into()),
+                                );
+                            }
                             pin.doc.ocr_doc = Some(doc);
                             render_pin_window(pin, gpu);
                         }
@@ -354,6 +550,7 @@ impl PinWindowManager {
                 }
                 PinAsyncEvent::TranslateReady {
                     pin_id,
+                    orientation,
                     request_id,
                     target_lang,
                     ocr_doc,
@@ -361,13 +558,29 @@ impl PinWindowManager {
                     blocks,
                 } => {
                     if let Some(pin) = self.pins.values_mut().find(|p| p.doc.id == pin_id) {
-                        if request_id != pin.latest_translate_req_id {
+                        if request_id != pin.requests.current() {
                             continue;
                         }
                         pin.target_lang = target_lang;
+                        pin.orientation = orientation;
+                        pin.doc.selected_ocr_lines.clear();
+                        pin.doc.selected_translated_blocks.clear();
                         pin.doc.ocr_doc = Some(ocr_doc);
-                        pin.overlay_layouts = layouts;
-                        pin.doc.translated_blocks = blocks;
+                        pin.overlay_layouts = layouts
+                            .into_iter()
+                            .filter(|l| {
+                                !pin.doc.annotations.overlaps_mask(inverse_rect(
+                                    orientation,
+                                    pin.doc.base_image.width,
+                                    pin.doc.base_image.height,
+                                    l.render_rect_px,
+                                ))
+                            })
+                            .collect();
+                        pin.doc.translated_blocks = blocks
+                            .into_iter()
+                            .filter(|b| !pin.doc.annotations.overlaps_mask(b.rect_px))
+                            .collect();
                         pin.doc.show_translated = true;
                         pin.status_badge = Some("译图 (Tab 对比原图)".to_string());
                         render_pin_window(pin, gpu);
@@ -379,10 +592,10 @@ impl PinWindowManager {
                     error,
                 } => {
                     if let Some(pin) = self.pins.values_mut().find(|p| p.doc.id == pin_id) {
-                        if request_id != pin.latest_translate_req_id {
+                        if request_id != pin.requests.current() {
                             continue;
                         }
-                        pin.status_badge = Some(format!("翻译失败: {error}"));
+                        pin.status_badge = Some(format!("识别或翻译失败 {error}"));
                         render_pin_window(pin, gpu);
                     }
                 }
@@ -423,24 +636,76 @@ impl PinWindowManager {
         let Some(entry) = self.closed_history.pop_latest() else {
             return Ok(false);
         };
-        let img = decode_image_wic(&entry.png_bytes)?;
-        let doc = PinDocument::new(PinId(0), img, entry.screen_pos_px);
-        self.spawn_pin(gpu, cfg, doc, Vec::new())?;
-        Ok(true)
+        let result = (|| {
+            let img = match &entry.pending {
+                Some((_, Some(img))) => img.clone(),
+                Some((_, None)) => return Err("长图正在压缩，请稍后重试".into()),
+                None => Arc::new(decode_image_wic(&entry.png_bytes)?),
+            };
+            let doc = PinDocument::from_shared(PinId(0), img, entry.screen_pos_px);
+            self.spawn_impl(gpu, cfg, doc, Vec::new(), false)?;
+            Ok(true)
+        })();
+        if result.is_err() {
+            self.closed_history.entries.push(entry);
+        }
+        self.prune_history();
+        result
     }
 
+    pub fn prune_history(&mut self) {
+        let ttl = std::time::Duration::from_secs(crate::pin::CLOSED_HISTORY_TTL_SECS);
+        self.closed_history.prune_expired(ttl);
+        unsafe {
+            let _ = KillTimer(self.host_hwnd, HISTORY_TIMER);
+            if let Some(first) = self.closed_history.entries.first() {
+                let delay = ttl.saturating_sub(first.closed_at.elapsed()).as_millis() as u32;
+                SetTimer(self.host_hwnd, HISTORY_TIMER, delay.max(10), None);
+            }
+        }
+    }
     pub fn close_pin(&mut self, hwnd_raw: isize, gpu: &SharedGpu) {
-        if let Some(pin) = self.pins.remove(&hwnd_raw) {
-            if let Ok(png) = encode_png_wic(&pin.doc.base_image) {
-                self.closed_history.push(png, pin.doc.screen_pos_px);
-            }
+        if let Some(mut pin) = self.pins.remove(&hwnd_raw) {
+            pin.requests.cancel();
+            commit_pin_text(&mut pin);
             unsafe {
-                let _ = DestroyWindow(pin.hwnd);
+                if !pin.hwnd.is_invalid() {
+                    let _ = DestroyWindow(pin.hwnd);
+                }
+            }
+            let tx = self.async_tx.clone();
+            let host = self.host_hwnd.0 as isize;
+            match export_pin_final_image(&pin, gpu) {
+                Ok(img) => {
+                    let id = pin.doc.id;
+                    self.closed_history
+                        .remember(id, img.clone(), pin.doc.screen_pos_px);
+                    self.prune_history();
+                    if self
+                        .closed_history
+                        .entries
+                        .last()
+                        .is_some_and(|e| e.pending.as_ref().is_some_and(|(i, _)| *i == id))
+                    {
+                        if let Err(e) = IO.submit(move || {
+                            let res = encode_png_wic(&img);
+                            drop(img);
+                            let _ = tx.send(PinAsyncEvent::Compressed(id, res));
+                            notify(host);
+                        }) {
+                            self.closed_history.compression_failed(id);
+                            let _ = self.async_tx.send(PinAsyncEvent::Compressed(id, Err(e)));
+                            notify(host);
+                        }
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(PinAsyncEvent::Compressed(pin.doc.id, Err(e)));
+                    notify(host);
+                }
             }
         }
-        if self.pins.is_empty() {
-            gpu.trim_memory();
-        }
+        gpu.trim_memory();
     }
 
     /// 退出主程序前销毁所有活跃贴图窗口，保证后台彻底干净释放。
@@ -453,136 +718,146 @@ impl PinWindowManager {
         }
     }
 
-    /// 触发单张贴图异步原位翻译（若当前贴图经过旋转/翻转，自动扶正烘焙底图再识别，并分配单调 `request_id`）。
-    fn trigger_pin_translate(&mut self, hwnd_raw: isize, cfg: &AppConfig, target_lang: String) {
-        let Some(pin) = self.pins.get_mut(&hwnd_raw) else {
+    /// 只旋转识别快照。识别区域映回原文档，绘制时单独恢复译文方向。
+    fn trigger_pin_translate(&mut self, key: isize, cfg: &AppConfig, target_lang: String) {
+        let Some(pin) = self.pins.get_mut(&key) else {
             return;
         };
-        // 若用户把歪图/竖图旋转或翻转扶正后再点翻译，先将当前朝向正向烘焙为底图并清零变换，确保 OCR 与译文方向端正！
-        if pin.doc.transform.rotation_quarter_turns != 0
-            || pin.doc.transform.flip_h
-            || pin.doc.transform.flip_v
-        {
-            let oriented = pin.doc.base_image.transformed(
-                pin.doc.transform.rotation_quarter_turns,
-                pin.doc.transform.flip_h,
-                pin.doc.transform.flip_v,
-            );
-            let disp = if oriented.width > crate::pin::MAX_GPU_TEXTURE_DIM
-                || oriented.height > crate::pin::MAX_GPU_TEXTURE_DIM
-            {
-                oriented.downscale_to_max_dim(crate::pin::MAX_GPU_TEXTURE_DIM)
-            } else {
-                oriented.clone()
-            };
-            if let Ok(new_bmp) = SharedGpu::create_bitmap_bgra(
-                &pin.surface.dc,
-                disp.width,
-                disp.height,
-                &disp.pixels,
-            ) {
-                pin.doc.base_image = oriented;
-                pin.doc.display_image = disp;
-                pin.base_bitmap = new_bmp;
-                pin.mosaiced_bitmap = None;
-                pin.doc.transform.rotation_quarter_turns = 0;
-                pin.doc.transform.flip_h = false;
-                pin.doc.transform.flip_v = false;
-                pin.doc.ocr_doc = None;
-                pin.doc.translated_blocks.clear();
-                pin.overlay_layouts.clear();
-                sync_pin_window_geometry(pin, None);
-            }
-        }
-
-        pin.latest_translate_req_id += 1;
-        let request_id = pin.latest_translate_req_id;
+        let copy = target_lang.is_empty();
+        let ticket = pin.requests.next();
+        let request_id = ticket.1;
         let pin_id = pin.doc.id;
-        let base_img = pin.doc.base_image.clone();
-        let src_lang = cfg.source_lang.clone();
-        let cfg_clone = cfg.clone();
+        let mut orientation = pin.doc.transform;
+        orientation.scale = 1.;
+        let (w, h) = (pin.doc.base_image.width, pin.doc.base_image.height);
+        let img = recognition_snapshot(&pin.doc);
+        let cfg = cfg.clone();
         let tx = self.async_tx.clone();
         let host = self.host_hwnd.0 as isize;
-        pin.status_badge = Some("正在原位翻译...".to_string());
-
-        thread::spawn(move || {
-            let ocr_res = match cfg_clone.ocr_engine {
-                crate::config::OcrEngineKind::WinRt => {
-                    WinRtOcrBackend.recognize(&base_img, &src_lang)
-                }
-                kind => {
-                    let backend = crate::ocr::custom_vision::CustomVisionOcrBackend::new(
+        let queue = if copy { &OCR } else { &TRANSLATE };
+        pin.status_badge = Some(
+            if copy {
+                "正在取字…"
+            } else {
+                "正在翻译…"
+            }
+            .into(),
+        );
+        if let Err(e) = queue.latest(&ticket.clone(), move || {
+            if !ticket.valid() {
+                return;
+            }
+            let base = orient(img, orientation);
+            let result = (|| {
+                let mut doc = match cfg.ocr_engine {
+                    crate::config::OcrEngineKind::WinRt => {
+                        WinRtOcrBackend.recognize(&base, &cfg.source_lang)
+                    }
+                    kind => crate::ocr::custom_vision::CustomVisionOcrBackend::new(
                         kind,
-                        cfg_clone.vision_ocr_api.clone(),
-                        Arc::new(WinHttpTransport),
-                    );
-                    backend.recognize(&base_img, &src_lang)
+                        cfg.vision_ocr_api.clone(),
+                        Arc::new(CurrentTransport(ticket.clone())),
+                    )
+                    .recognize(&base, &cfg.source_lang),
+                }?;
+                if !ticket.valid() {
+                    return Err("已取消".to_string());
                 }
-            };
-            match ocr_res {
-                Ok(ocr_doc) if !ocr_doc.blocks.is_empty() => {
-                    let texts: Vec<String> =
-                        ocr_doc.blocks.iter().map(|b| b.text.clone()).collect();
-                    let mut disp = TranslateDispatcher::new_shared(Arc::new(WinHttpTransport));
-                    let rid = disp.next_request_id();
-                    match disp.translate_blocks(rid, &texts, &src_lang, &target_lang, &cfg_clone) {
-                        Ok(out) => {
-                            let layouts = layout_translation_overlay(
-                                &base_img,
-                                &ocr_doc.blocks,
-                                &out.translations,
-                            );
-                            let blocks = layouts
-                                .iter()
-                                .map(|l| PinTranslatedBlock {
-                                    block_id: l.block_id,
-                                    rect_px: l.render_rect_px,
-                                    original_text: l.original_text.clone(),
-                                    translated_text: l.translated_text.clone(),
-                                })
-                                .collect();
-                            let _ = tx.send(PinAsyncEvent::TranslateReady {
-                                pin_id,
-                                request_id,
-                                target_lang,
-                                ocr_doc,
-                                layouts,
-                                blocks,
-                            });
-                        }
-                        Err(e) => {
-                            let _ = tx.send(PinAsyncEvent::TranslateFailed {
-                                pin_id,
-                                request_id,
-                                error: e,
-                            });
-                        }
+                let back = |r| inverse_rect(orientation, w, h, r);
+                for l in &mut doc.lines {
+                    l.rect_px = back(l.rect_px);
+                    for wd in &mut l.words {
+                        wd.rect_px = back(wd.rect_px);
                     }
                 }
-                Ok(_) => {
-                    let _ = tx.send(PinAsyncEvent::TranslateFailed {
+                let texts: Vec<_> = doc.blocks.iter().map(|b| b.text.clone()).collect();
+                let layouts = if copy {
+                    if doc.full_text().trim().is_empty() {
+                        return Err("未检测到文字".into());
+                    }
+                    Vec::new()
+                } else {
+                    if texts.is_empty() {
+                        return Err("未检测到文字".into());
+                    }
+                    let mut disp =
+                        TranslateDispatcher::new_shared(Arc::new(CurrentTransport(ticket.clone())));
+                    let rid = disp.next_request_id();
+                    let out =
+                        disp.translate_blocks(rid, &texts, &cfg.source_lang, &target_lang, &cfg)?;
+                    layout_translation_overlay(&base, &doc.blocks, &out.translations)
+                };
+                for b in &mut doc.blocks {
+                    b.rect_px = back(b.rect_px);
+                }
+                if copy {
+                    return Ok(PinAsyncEvent::LocalOcrReady {
                         pin_id,
                         request_id,
-                        error: "未检测到可翻译文字".to_string(),
+                        doc,
+                        copy,
                     });
                 }
-                Err(e) => {
-                    let _ = tx.send(PinAsyncEvent::TranslateFailed {
+                let blocks = layouts
+                    .iter()
+                    .map(|l| PinTranslatedBlock {
+                        block_id: l.block_id,
+                        rect_px: back(l.render_rect_px),
+                        original_text: l.original_text.clone(),
+                        translated_text: l.translated_text.clone(),
+                    })
+                    .collect();
+                Ok(PinAsyncEvent::TranslateReady {
+                    pin_id,
+                    request_id,
+                    orientation,
+                    target_lang,
+                    ocr_doc: doc,
+                    layouts,
+                    blocks,
+                })
+            })();
+            if ticket.valid() {
+                let _ = tx.send(
+                    result.unwrap_or_else(|error| PinAsyncEvent::TranslateFailed {
                         pin_id,
                         request_id,
-                        error: e,
-                    });
-                }
-            }
-            unsafe {
-                let _ = PostMessageW(
-                    HWND(host as *mut c_void),
-                    WM_APP_PIN_EVENT,
-                    WPARAM(0),
-                    LPARAM(0),
+                        error,
+                    }),
                 );
+                notify(host);
             }
-        });
+        }) {
+            pin.status_badge = Some(e);
+        }
+    }
+}
+
+fn inverse_rect(tf: PinTransform, w: u32, h: u32, r: RectPx) -> RectPx {
+    let (x, y) = tf.view_to_base_px(r.left as f32, r.top as f32, w, h);
+    let (a, b) = tf.view_to_base_px(r.right as f32, r.bottom as f32, w, h);
+    RectPx::new(
+        x.min(a) as i32,
+        y.min(b) as i32,
+        x.max(a) as i32,
+        y.max(b) as i32,
+    )
+}
+fn save_snapshot(img: &BgraImage, dir: &std::path::Path) -> Result<PathBuf, String> {
+    crate::config::save_new_png(dir, &encode_png_wic(img)?)
+}
+fn recognition_snapshot(doc: &PinDocument) -> Arc<BgraImage> {
+    if doc.annotations.has_masks() {
+        Arc::new(doc.annotations.apply_mosaics_to_image(&doc.base_image))
+    } else {
+        doc.base_image.clone()
+    }
+}
+fn orient(img: Arc<BgraImage>, tf: PinTransform) -> Arc<BgraImage> {
+    if tf.rotation_quarter_turns.is_multiple_of(4) && !tf.flip_h && !tf.flip_v {
+        img
+    } else {
+        Arc::new(img.transformed(tf.rotation_quarter_turns, tf.flip_h, tf.flip_v))
     }
 }
 
@@ -606,6 +881,7 @@ fn apply_window_opacity(hwnd: HWND, opacity: f32) {
 }
 
 fn sync_pin_window_geometry(pin: &mut LivePinWindow, anchor_cursor: Option<POINT>) {
+    pin.doc.constrain_scale();
     let (new_w, new_h) = pin.doc.window_pixel_size();
     let mut new_x = pin.doc.screen_pos_px.x;
     let mut new_y = pin.doc.screen_pos_px.y;
@@ -623,15 +899,21 @@ fn sync_pin_window_geometry(pin: &mut LivePinWindow, anchor_cursor: Option<POINT
         new_y = cur.y - (ry * new_h as f32).round() as i32;
     }
 
-    pin.doc.screen_pos_px = PointPx::new(new_x, new_y);
     let dpi = unsafe { GetDpiForWindow(pin.hwnd).max(96) as f32 };
+    if let Err(e) = pin.surface.resize(new_w, new_h, dpi) {
+        pin.doc.transform = pin.last_transform;
+        let (w, h) = pin.doc.window_pixel_size();
+        let _ = pin.surface.resize(w, h, dpi);
+        pin.status_badge = Some(e);
+        return;
+    }
     let z = if pin.doc.transform.topmost {
         HWND_TOPMOST
     } else {
         HWND_NOTOPMOST
     };
     unsafe {
-        let _ = SetWindowPos(
+        if let Err(e) = SetWindowPos(
             pin.hwnd,
             z,
             new_x,
@@ -639,43 +921,146 @@ fn sync_pin_window_geometry(pin: &mut LivePinWindow, anchor_cursor: Option<POINT
             new_w as i32,
             new_h as i32,
             SWP_NOACTIVATE,
-        );
+        ) {
+            pin.doc.transform = pin.last_transform;
+            let (w, h) = pin.doc.window_pixel_size();
+            let _ = pin.surface.resize(w, h, dpi);
+            pin.status_badge = Some(e.to_string());
+            return;
+        }
     }
-    let _ = pin.surface.resize(new_w, new_h, dpi);
+    pin.doc.screen_pos_px = PointPx::new(new_x, new_y);
+    pin.last_transform = pin.doc.transform;
 }
 
 fn rebuild_mosaiced_bitmap(pin: &mut LivePinWindow) {
-    if pin.doc.annotations.is_empty() {
+    let sig = pin.doc.annotations.mask_signature();
+    if sig == pin.cached_mask_sig {
+        return;
+    }
+    pin.cached_mask_sig = sig;
+    pin.requests.cancel();
+    pin.doc.ocr_doc = None;
+    pin.doc.show_translated = false;
+    pin.doc.translated_blocks.clear();
+    pin.doc.selected_ocr_lines.clear();
+    pin.doc.selected_translated_blocks.clear();
+    pin.overlay_layouts.clear();
+    pin.status_badge = None;
+    if !pin.doc.annotations.has_masks() {
         pin.mosaiced_bitmap = None;
         return;
     }
-    let m = pin.doc.annotations.apply_mosaics_to_image(&pin.doc.base_image);
-    let m_disp = if m.width != pin.doc.display_image.width || m.height != pin.doc.display_image.height
-    {
-        m.downscale_to_max_dim(pin.doc.display_image.width.max(pin.doc.display_image.height))
-    } else {
-        m
-    };
+    let m = pin
+        .doc
+        .annotations
+        .apply_mosaics_to_image(&pin.doc.base_image);
+    let m_disp =
+        if m.width != pin.doc.display_image.width || m.height != pin.doc.display_image.height {
+            m.downscale_to_max_dim(
+                pin.doc
+                    .display_image
+                    .width
+                    .max(pin.doc.display_image.height),
+            )
+        } else {
+            m
+        };
     pin.mosaiced_bitmap =
         SharedGpu::create_bitmap_bgra(&pin.surface.dc, m_disp.width, m_disp.height, &m_disp.pixels)
             .ok();
 }
 
-fn export_pin_final_image(pin: &LivePinWindow, gpu: &SharedGpu) -> Result<BgraImage, String> {
-    let show_trans = pin.doc.show_translated && !pin.overlay_layouts.is_empty();
-    let baked = bake_document_to_bgra(gpu, &pin.doc.base_image, &pin.doc.annotations, |dc| {
-        if show_trans {
-            draw_translation_overlay_d2d(dc, &gpu.dwrite_factory, &pin.overlay_layouts, &[]);
+fn draw_pin_translation(
+    pin: &LivePinWindow,
+    gpu: &SharedGpu,
+    dc: &windows::Win32::Graphics::Direct2D::ID2D1DeviceContext,
+    selected: &[usize],
+) {
+    let tf = pin.orientation;
+    let (w, h) = (pin.doc.base_image.width, pin.doc.base_image.height);
+    let (ox, oy) = tf.view_to_base_px(0., 0., w, h);
+    let (ax, ay) = tf.view_to_base_px(1., 0., w, h);
+    let (bx, by) = tf.view_to_base_px(0., 1., w, h);
+    let inv = Matrix3x2 {
+        M11: ax - ox,
+        M12: ay - oy,
+        M21: bx - ox,
+        M22: by - oy,
+        M31: ox,
+        M32: oy,
+    };
+    unsafe {
+        let mut old = Matrix3x2::identity();
+        dc.GetTransform(&mut old);
+        dc.SetTransform(&(inv * old));
+        draw_translation_overlay_d2d(dc, &gpu.dwrite_factory, &pin.overlay_layouts, selected);
+        dc.SetTransform(&old);
+    }
+}
+fn export_pin_final_image(pin: &LivePinWindow, gpu: &SharedGpu) -> Result<Arc<BgraImage>, String> {
+    let trans = pin.doc.show_translated && !pin.overlay_layouts.is_empty();
+    let img = if !trans && pin.doc.annotations.is_empty() {
+        pin.doc.base_image.clone()
+    } else if !trans {
+        Arc::new(bake_annotations_only(
+            gpu,
+            &pin.doc.base_image,
+            &pin.doc.annotations,
+        )?)
+    } else {
+        Arc::new(bake_document_to_bgra(
+            gpu,
+            &pin.doc.base_image,
+            &pin.doc.annotations,
+            |dc| {
+                draw_pin_translation(pin, gpu, dc, &[]);
+            },
+        )?)
+    };
+    Ok(orient(img, pin.doc.transform))
+}
+
+fn commit_pin_text(pin: &mut LivePinWindow) {
+    if let Some(te) = pin.text_input.take() {
+        if !te.text.trim().is_empty() {
+            pin.doc.annotations.push_item(
+                pin.active_style,
+                AnnotationKind::Text {
+                    x: pin.draw_start_base.0,
+                    y: pin.draw_start_base.1,
+                    text: te.text,
+                    with_backdrop: pin.active_style.text_backdrop,
+                },
+            );
         }
-    })?;
-    Ok(baked.transformed(
-        pin.doc.transform.rotation_quarter_turns,
-        pin.doc.transform.flip_h,
-        pin.doc.transform.flip_v,
-    ))
+        pin.status_badge = None;
+    }
 }
 
 fn build_pin_preview_annotation(pin: &LivePinWindow) -> Option<AnnotationItem> {
+    if let Some(te) = &pin.text_input {
+        let mut text = te.text.clone();
+        let ix = text
+            .char_indices()
+            .nth(te.cursor)
+            .map_or(text.len(), |(ix, _)| ix);
+        if te.ime_composing && !te.ime_comp_str.is_empty() {
+            text.insert_str(ix, &format!("{}│", te.ime_comp_str));
+        } else {
+            text.insert(ix, '│');
+        }
+        return Some(AnnotationItem {
+            id: 0,
+            style: pin.active_style,
+            kind: AnnotationKind::Text {
+                x: pin.draw_start_base.0,
+                y: pin.draw_start_base.1,
+                text,
+                with_backdrop: pin.active_style.text_backdrop,
+            },
+        });
+    }
     if !pin.drawing_annotation {
         return None;
     }
@@ -710,7 +1095,11 @@ fn build_pin_preview_annotation(pin: &LivePinWindow) -> Option<AnnotationItem> {
             points: pin.draw_points.clone(),
             radius: pin.active_style.eraser_radius,
         },
-        _ => AnnotationKind::Arrow {
+        AnnotationTool::Select | AnnotationTool::StepNumber | AnnotationTool::Text => return None,
+        AnnotationTool::Polyline => AnnotationKind::Polyline {
+            points: pin.draw_points.clone(),
+        },
+        AnnotationTool::Arrow => AnnotationKind::Arrow {
             x0: sx,
             y0: sy,
             x1: bx,
@@ -737,56 +1126,32 @@ fn render_pin_window(pin: &LivePinWindow, gpu: &SharedGpu) {
         dc.SetTransform(&Matrix3x2::identity());
         dc.Clear(Some(&rgba(248, 250, 252, 1.0)));
 
-        if pin.doc.transform.collapsed {
-            let dest = D2D_RECT_F {
-                left: 3.0,
-                top: 3.0,
-                right: w_dip - 3.0,
-                bottom: h_dip - 3.0,
-            };
-            dc.DrawBitmap(
-                &pin.base_bitmap,
-                Some(&dest),
-                1.0,
-                D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
-                None,
-                None,
-            );
-            let accent = rgba(37, 99, 235, 0.85);
-            if let Ok(b) = dc.CreateSolidColorBrush(&accent, None) {
-                let rr = D2D1_ROUNDED_RECT {
-                    rect: D2D_RECT_F {
-                        left: 1.0,
-                        top: 1.0,
-                        right: w_dip - 1.0,
-                        bottom: h_dip - 1.0,
-                    },
-                    radiusX: 8.0,
-                    radiusY: 8.0,
-                };
-                dc.DrawRoundedRectangle(&rr, &b, 2.0, None);
+        let bmp_ref = match pin.mosaiced_bitmap.as_ref() {
+            Some(b) => b,
+            None if !pin.doc.annotations.has_masks() => &pin.base_bitmap,
+            None => {
+                dc.Clear(Some(&rgba(0, 0, 0, 1.)));
+                draw_pin_status_pill(dc, &gpu.dwrite_factory, w_dip, "打码预览失败，已隐藏原图");
+                let _ = dc.EndDraw(None, None);
+                let _ = pin.surface.present(gpu);
+                return;
             }
-            let _ = dc.EndDraw(None, None);
-            pin.surface.present(gpu);
-            return;
-        }
-
+        };
         // 统一以 base_image 物理尺寸为文档坐标系（即使超长图降采样为 display_image 也 100% 对齐标注/划词/译文）。
         let bw = pin.doc.base_image.width.max(1) as f32;
         let bh = pin.doc.base_image.height.max(1) as f32;
         let tf = pin.doc.transform;
         let (ow, oh) = tf.oriented_size(pin.doc.base_image.width, pin.doc.base_image.height);
-        let eff_scale = tf.scale / scale_dpi;
-        let m = build_pin_d2d_transform(
-            bw,
-            bh,
-            ow as f32,
-            oh as f32,
-            tf.rotation_quarter_turns,
-            tf.flip_h,
-            tf.flip_v,
-            eff_scale,
-        );
+        let eff_scale = if tf.collapsed {
+            ((w_dip - 4.) / ow.max(1) as f32).min((h_dip - 4.) / oh.max(1) as f32)
+        } else {
+            tf.scale / scale_dpi
+        };
+        let mut m = build_pin_d2d_transform(bw, bh, ow as f32, oh as f32, tf, eff_scale);
+        if tf.collapsed {
+            m.M31 += (w_dip - ow as f32 * eff_scale) * 0.5;
+            m.M32 += (h_dip - oh as f32 * eff_scale) * 0.5;
+        }
         dc.SetTransform(&m);
 
         let interp = if tf.scale >= 2.0 {
@@ -800,16 +1165,11 @@ fn render_pin_window(pin: &LivePinWindow, gpu: &SharedGpu) {
             right: bw,
             bottom: bh,
         };
-        let bmp_ref = pin.mosaiced_bitmap.as_ref().unwrap_or(&pin.base_bitmap);
+
         dc.DrawBitmap(bmp_ref, Some(&img_rect), 1.0, interp, None, None);
 
         if pin.doc.show_translated && !pin.overlay_layouts.is_empty() {
-            draw_translation_overlay_d2d(
-                dc,
-                &gpu.dwrite_factory,
-                &pin.overlay_layouts,
-                &pin.doc.selected_translated_blocks,
-            );
+            draw_pin_translation(pin, gpu, dc, &pin.doc.selected_translated_blocks);
         } else if !pin.doc.selected_ocr_lines.is_empty() {
             if let Some(ref ocr) = pin.doc.ocr_doc {
                 let hi = rgba(37, 99, 235, 0.28);
@@ -839,40 +1199,103 @@ fn render_pin_window(pin: &LivePinWindow, gpu: &SharedGpu) {
             &pin.doc.annotations,
             preview.as_ref(),
             Some((pin.doc.base_image.width, pin.doc.base_image.height)),
-            pin.doc.editing_annotations,
+            pin.doc.editing_annotations && !tf.collapsed,
         );
 
         dc.SetTransform(&Matrix3x2::identity());
-        let border_c = if pin.doc.editing_annotations {
-            rgba(37, 99, 235, 0.92)
-        } else if pin.doc.transform.shadow_enabled {
-            rgba(15, 23, 42, 0.22)
+        if pin.focused {
+            // 激活聚焦态：原生 Direct2D 青蓝 → 强调蓝 → 淡靛紫对角线渐变边框 + 内侧柔白高光，清晰区分当前选中钉图。
+            let b_w = 2.5_f32;
+            let outer = D2D_RECT_F {
+                left: b_w * 0.5,
+                top: b_w * 0.5,
+                right: (w_dip - b_w * 0.5).max(b_w),
+                bottom: (h_dip - b_w * 0.5).max(b_w),
+            };
+            let stops = [
+                D2D1_GRADIENT_STOP {
+                    position: 0.0,
+                    color: rgba(56, 189, 248, 1.0),
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 0.5,
+                    color: rgba(37, 99, 235, 1.0),
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 1.0,
+                    color: rgba(129, 140, 248, 1.0),
+                },
+            ];
+            let grad_props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                startPoint: D2D_POINT_2F { x: 0.0, y: 0.0 },
+                endPoint: D2D_POINT_2F { x: w_dip, y: h_dip },
+            };
+            if let Ok(collection) = ID2D1RenderTarget::CreateGradientStopCollection(
+                dc,
+                &stops,
+                D2D1_GAMMA_2_2,
+                D2D1_EXTEND_MODE_CLAMP,
+            ) {
+                if let Ok(grad) = dc.CreateLinearGradientBrush(&grad_props, None, &collection) {
+                    dc.DrawRectangle(&outer, &grad, b_w, None);
+                }
+            } else if let Ok(fb) = dc.CreateSolidColorBrush(&rgba(37, 99, 235, 1.0), None) {
+                dc.DrawRectangle(&outer, &fb, b_w, None);
+            }
+            if w_dip > 8.0 && h_dip > 8.0 {
+                if let Ok(hi) = dc.CreateSolidColorBrush(&rgba(255, 255, 255, 0.52), None) {
+                    dc.DrawRectangle(
+                        &D2D_RECT_F {
+                            left: b_w + 0.5,
+                            top: b_w + 0.5,
+                            right: w_dip - b_w - 0.5,
+                            bottom: h_dip - b_w - 0.5,
+                        },
+                        &hi,
+                        0.75,
+                        None,
+                    );
+                }
+            }
         } else {
-            rgba(0, 0, 0, 0.0)
-        };
-        if border_c.a > 0.01 {
-            if let Ok(bb) = dc.CreateSolidColorBrush(&border_c, None) {
-                let b_w = if pin.doc.editing_annotations { 2.0 } else { 1.0 };
-                dc.DrawRectangle(
-                    &D2D_RECT_F {
-                        left: b_w * 0.5,
-                        top: b_w * 0.5,
-                        right: w_dip - b_w * 0.5,
-                        bottom: h_dip - b_w * 0.5,
-                    },
-                    &bb,
-                    b_w,
-                    None,
-                );
+            let border_c = if pin.doc.editing_annotations {
+                rgba(37, 99, 235, 0.85)
+            } else if pin.doc.transform.shadow_enabled {
+                rgba(15, 23, 42, 0.22)
+            } else {
+                rgba(0, 0, 0, 0.0)
+            };
+            if border_c.a > 0.01 {
+                if let Ok(bb) = dc.CreateSolidColorBrush(&border_c, None) {
+                    let b_w = if pin.doc.editing_annotations {
+                        2.0
+                    } else {
+                        1.0
+                    };
+                    dc.DrawRectangle(
+                        &D2D_RECT_F {
+                            left: b_w * 0.5,
+                            top: b_w * 0.5,
+                            right: w_dip - b_w * 0.5,
+                            bottom: h_dip - b_w * 0.5,
+                        },
+                        &bb,
+                        b_w,
+                        None,
+                    );
+                }
             }
         }
 
-        if let Some(ref badge) = pin.status_badge {
+        if let Some(badge) = pin.status_badge.as_ref().filter(|_| !tf.collapsed) {
             draw_pin_status_pill(dc, &gpu.dwrite_factory, w_dip, badge);
         }
 
-        let _ = dc.EndDraw(None, None);
-        pin.surface.present(gpu);
+        if dc.EndDraw(None, None).is_err() || pin.surface.present(gpu).is_err() {
+            let _ = PostMessageW(pin.hwnd, REBUILD_SURFACE, WPARAM(0), LPARAM(0));
+        } else {
+            pin.repair_attempted.set(false);
+        }
     }
 }
 
@@ -881,11 +1304,15 @@ fn build_pin_d2d_transform(
     bh: f32,
     ow: f32,
     oh: f32,
-    turns: u8,
-    flip_h: bool,
-    flip_v: bool,
+    tf: PinTransform,
     scale: f32,
 ) -> Matrix3x2 {
+    let PinTransform {
+        rotation_quarter_turns: turns,
+        flip_h,
+        flip_v,
+        ..
+    } = tf;
     let (cos_a, sin_a) = match turns % 4 {
         1 => (0.0_f32, 1.0_f32),
         2 => (-1.0_f32, 0.0_f32),
@@ -974,13 +1401,15 @@ fn show_pin_context_menu(snap: &PinMenuSnapshot) -> i32 {
             return 0;
         };
         let add =
-            |id: usize, label: &str, flags: windows::Win32::UI::WindowsAndMessaging::MENU_ITEM_FLAGS| {
+            |id: usize,
+             label: &str,
+             flags: windows::Win32::UI::WindowsAndMessaging::MENU_ITEM_FLAGS| {
                 let w = to_wide_null(label);
                 let _ = AppendMenuW(hmenu, flags, id, PCWSTR(w.as_ptr()));
             };
         add(201, "复制图像 (Ctrl+C)", MF_STRING);
         add(202, "保存图片... (Ctrl+S)", MF_STRING);
-        add(203, "复制全部 OCR 文字", MF_STRING);
+        add(203, snap.copy_label, MF_STRING);
         let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
         add(204, "原位翻译当前贴图", MF_STRING);
         if snap.has_layouts {
@@ -1005,7 +1434,12 @@ fn show_pin_context_menu(snap: &PinMenuSnapshot) -> i32 {
                 let _ = AppendMenuW(lang_sub, fl, 400 + idx, PCWSTR(w.as_ptr()));
             }
             let sub_lbl = to_wide_null("翻译目标语言");
-            let _ = AppendMenuW(hmenu, MF_POPUP, lang_sub.0 as usize, PCWSTR(sub_lbl.as_ptr()));
+            let _ = AppendMenuW(
+                hmenu,
+                MF_POPUP,
+                lang_sub.0 as usize,
+                PCWSTR(sub_lbl.as_ptr()),
+            );
         }
         let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
         add(
@@ -1068,6 +1502,38 @@ fn is_key_down(vk: u16) -> bool {
     unsafe { (GetKeyState(vk as i32) as u16 & 0x8000) != 0 }
 }
 
+fn read_pin_ime_string(
+    hwnd: HWND,
+    index: windows::Win32::UI::Input::Ime::IME_COMPOSITION_STRING,
+) -> Option<String> {
+    unsafe {
+        let himc = ImmGetContext(hwnd);
+        if himc.is_invalid() {
+            return None;
+        }
+        let byte_len = ImmGetCompositionStringW(himc, index, None, 0);
+        let res = if byte_len > 0 {
+            let mut buf = vec![0u16; (byte_len as usize).div_ceil(2)];
+            let actual = ImmGetCompositionStringW(
+                himc,
+                index,
+                Some(buf.as_mut_ptr() as *mut c_void),
+                byte_len as u32,
+            );
+            if actual > 0 {
+                let u16_len = (actual as usize / 2).min(buf.len());
+                Some(String::from_utf16_lossy(&buf[..u16_len]))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let _ = ImmReleaseContext(hwnd, himc);
+        res
+    }
+}
+
 fn lparam_xy(lp: LPARAM) -> (f32, f32) {
     let x = (lp.0 & 0xFFFF) as i16 as f32;
     let y = ((lp.0 >> 16) & 0xFFFF) as i16 as f32;
@@ -1081,27 +1547,36 @@ unsafe fn trigger_save_pin_modal(
     gpu: &SharedGpu,
     cfg: &AppConfig,
 ) {
-    if PIN_IN_MODAL.with(|f| f.get()) {
-        return;
-    }
     // 在进入模态保存对话框前先导出图像并释放所有 &mut 借用，彻底避免嵌套消息循环别名 UB。
     let export_res = {
         let mgr = &*mgr_ptr;
         mgr.pins.get(&key).map(|p| export_pin_final_image(p, gpu))
     };
-    let Some(Ok(img)) = export_res else {
-        return;
+    let img = match export_res {
+        Some(Ok(img)) => img,
+        Some(Err(e)) => {
+            if let Some(p) = (&mut *mgr_ptr).pins.get_mut(&key) {
+                p.status_badge = Some(e);
+                render_pin_window(p, gpu);
+            }
+            return;
+        }
+        None => return,
     };
     let def_dir = if cfg.last_save_dir.is_empty() {
         None
     } else {
         Some(PathBuf::from(&cfg.last_save_dir))
     };
-    PIN_IN_MODAL.with(|f| f.set(true));
+
     let chosen = show_save_image_dialog(hwnd, def_dir.as_deref(), "LumiPin.png");
-    PIN_IN_MODAL.with(|f| f.set(false));
+
     if let Some(path) = chosen {
-        let _ = save_image_wic(&img, &path);
+        let result = save_image_wic(&img, &path);
+        if let Some(p) = (&mut *mgr_ptr).pins.get_mut(&key) {
+            p.status_badge = Some(result.map_or_else(|e| e, |_| "贴图已保存".into()));
+            render_pin_window(p, gpu);
+        }
     }
 }
 
@@ -1111,6 +1586,32 @@ unsafe extern "system" fn pin_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if msg == WM_CLOSE
+        && (PIN_IN_MODAL.with(Cell::get) || ACTIVE_MANAGER_PTR.with(|p| p.borrow().is_null()))
+    {
+        DEFERRED_CLOSE.with(|q| {
+            let mut q = q.borrow_mut();
+            let key = hwnd.0 as isize;
+            if !q.contains(&key) {
+                q.push(key);
+            }
+        });
+        return LRESULT(0);
+    }
+    if PIN_IN_MODAL.with(Cell::get) {
+        if msg == WM_ACTIVATE {
+            let _ = windows::Win32::Graphics::Gdi::InvalidateRect(hwnd, None, false);
+        }
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    struct CallbackGuard;
+    impl Drop for CallbackGuard {
+        fn drop(&mut self) {
+            PIN_IN_MODAL.with(|f| f.set(false));
+        }
+    }
+    PIN_IN_MODAL.with(|f| f.set(true));
+    let _guard = CallbackGuard;
     let mgr_ptr = ACTIVE_MANAGER_PTR.with(|p| *p.borrow());
     let gpu_ptr = ACTIVE_GPU_PTR.with(|p| *p.borrow());
     let cfg_ptr = ACTIVE_CONFIG_PTR.with(|p| *p.borrow());
@@ -1123,25 +1624,115 @@ unsafe extern "system" fn pin_wnd_proc(
 
     if msg == WM_PAINT {
         let _ = ValidateRect(hwnd, None);
-        let mgr = &*mgr_ptr;
-        if let Some(pin) = mgr.pins.get(&key) {
+        let mgr = &mut *mgr_ptr;
+        if let Some(pin) = mgr.pins.get_mut(&key) {
+            pin.focused = windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() == hwnd;
             render_pin_window(pin, gpu);
         }
         return LRESULT(0);
     }
 
-    // 模态菜单/保存对话框期间仅响应重绘，拒绝任何修改状态的重入，彻底避免别名 UB。
-    if PIN_IN_MODAL.with(|f| f.get()) {
-        return DefWindowProcW(hwnd, msg, wparam, lparam);
-    }
-
     match msg {
+        WM_CLOSE | WM_DESTROY => {
+            let mgr = &mut *mgr_ptr;
+            if msg == WM_DESTROY {
+                if let Some(pin) = mgr.pins.get_mut(&key) {
+                    pin.hwnd = HWND::default();
+                }
+            }
+            mgr.close_pin(key, gpu);
+            LRESULT(0)
+        }
+        REBUILD_SURFACE => {
+            let mgr = &mut *mgr_ptr;
+            if mgr
+                .pins
+                .get(&key)
+                .is_some_and(|p| !p.repair_attempted.replace(true))
+            {
+                mgr.repair_requested = true;
+            }
+            LRESULT(0)
+        }
+        WM_ACTIVATE | WM_DPICHANGED => {
+            if let Some(pin) = (&mut *mgr_ptr).pins.get_mut(&key) {
+                if msg == WM_DPICHANGED {
+                    let dpi = (wparam.0 & 0xffff) as f32;
+                    if let Err(e) =
+                        pin.surface
+                            .resize(pin.surface.width_px, pin.surface.height_px, dpi)
+                    {
+                        pin.status_badge = Some(e);
+                    }
+                } else {
+                    pin.focused = (wparam.0 & 0xffff) != 0;
+                }
+                render_pin_window(pin, gpu);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_CHAR | WM_IME_STARTCOMPOSITION | WM_IME_COMPOSITION | WM_IME_ENDCOMPOSITION => {
+            if let Some(pin) = (&mut *mgr_ptr).pins.get_mut(&key) {
+                if let Some(te) = pin.text_input.as_mut() {
+                    if msg == WM_CHAR {
+                        if !te.ime_composing {
+                            if let Some(ch) =
+                                char::from_u32(wparam.0 as u32).filter(|c| !c.is_control())
+                            {
+                                te.insert_str(ch.encode_utf8(&mut [0; 4]));
+                                render_pin_window(pin, gpu);
+                            }
+                        }
+                        return LRESULT(0);
+                    }
+                    if msg == WM_IME_COMPOSITION {
+                        let lp = lparam.0 as u32;
+                        if (lp & GCS_COMPSTR.0) != 0 {
+                            let comp = read_pin_ime_string(hwnd, GCS_COMPSTR).unwrap_or_default();
+                            te.update_ime(comp);
+                        }
+                        if (lp & GCS_RESULTSTR.0) != 0 {
+                            if let Some(committed) = read_pin_ime_string(hwnd, GCS_RESULTSTR) {
+                                te.commit_ime(&committed);
+                            }
+                        }
+                        render_pin_window(pin, gpu);
+                        return LRESULT(0);
+                    }
+                    if msg == WM_IME_STARTCOMPOSITION {
+                        te.start_ime();
+                    } else {
+                        te.end_ime();
+                        render_pin_window(pin, gpu);
+                    }
+                }
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
         WM_RBUTTONUP => {
+            if let Some(pin) = (&mut *mgr_ptr).pins.get_mut(&key) {
+                commit_pin_text(pin);
+            }
             let snap_opt = {
                 let mgr = &*mgr_ptr;
                 mgr.pins.get(&key).map(|pin| PinMenuSnapshot {
                     hwnd: pin.hwnd,
                     has_layouts: !pin.overlay_layouts.is_empty(),
+                    copy_label: if pin.doc.show_translated && !pin.doc.translated_blocks.is_empty()
+                    {
+                        "复制全部译文"
+                    } else if pin
+                        .doc
+                        .ocr_doc
+                        .as_ref()
+                        .is_some_and(|d| d.lines.iter().any(|l| !l.text.trim().is_empty()))
+                    {
+                        "复制全部原文"
+                    } else if cfg.ocr_engine == crate::config::OcrEngineKind::WinRt {
+                        "本机识别并复制文字"
+                    } else {
+                        "发送至自定义 OCR 并复制文字"
+                    },
                     show_translated: pin.doc.show_translated,
                     target_lang: pin.target_lang.clone(),
                     editing_annotations: pin.doc.editing_annotations,
@@ -1152,9 +1743,8 @@ unsafe extern "system" fn pin_wnd_proc(
             let Some(snap) = snap_opt else {
                 return LRESULT(0);
             };
-            PIN_IN_MODAL.with(|f| f.set(true));
+
             let cmd = show_pin_context_menu(&snap);
-            PIN_IN_MODAL.with(|f| f.set(false));
 
             if cmd == 202 {
                 trigger_save_pin_modal(hwnd, key, mgr_ptr, gpu, cfg);
@@ -1164,30 +1754,40 @@ unsafe extern "system" fn pin_wnd_proc(
             let mgr = &mut *mgr_ptr;
             match cmd {
                 201 => {
-                    if let Some(pin) = mgr.pins.get(&key) {
-                        if let Ok(img) = export_pin_final_image(pin, gpu) {
-                            let _ = copy_image_to_clipboard(&img);
-                        }
+                    if let Some(pin) = mgr.pins.get_mut(&key) {
+                        pin.status_badge = Some(
+                            export_pin_final_image(pin, gpu)
+                                .and_then(|img| copy_image_to_clipboard(hwnd, &img))
+                                .map_or_else(|e| e, |_| "已复制贴图".into()),
+                        );
+                        render_pin_window(pin, gpu);
                     }
                 }
                 203 => {
-                    if let Some(pin) = mgr.pins.get(&key) {
-                        let text = if pin.doc.show_translated
-                            && !pin.doc.translated_blocks.is_empty()
-                        {
-                            pin.doc
-                                .translated_blocks
-                                .iter()
-                                .map(|b| b.translated_text.as_str())
-                                .collect::<Vec<_>>()
-                                .join("\n")
-                        } else if let Some(ref ocr) = pin.doc.ocr_doc {
-                            ocr.full_text()
-                        } else {
-                            String::new()
-                        };
+                    if let Some(pin) = mgr.pins.get_mut(&key) {
+                        let text =
+                            if pin.doc.show_translated && !pin.doc.translated_blocks.is_empty() {
+                                pin.doc
+                                    .translated_blocks
+                                    .iter()
+                                    .map(|b| b.translated_text.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join("\n")
+                            } else if let Some(ref ocr) = pin.doc.ocr_doc {
+                                ocr.full_text()
+                            } else {
+                                String::new()
+                            };
                         if !text.is_empty() {
-                            let _ = copy_text_to_clipboard(&text);
+                            pin.status_badge = Some(
+                                copy_text_to_clipboard(hwnd, &text)
+                                    .map_or_else(|e| e, |_| "已复制文字".into()),
+                            );
+                        } else {
+                            mgr.trigger_pin_translate(key, cfg, String::new());
+                        }
+                        if let Some(p) = mgr.pins.get(&key) {
+                            render_pin_window(p, gpu);
                         }
                     }
                 }
@@ -1217,7 +1817,7 @@ unsafe extern "system" fn pin_wnd_proc(
                     if let Some(pin) = mgr.pins.get_mut(&key) {
                         pin.doc.editing_annotations = !pin.doc.editing_annotations;
                         pin.status_badge = if pin.doc.editing_annotations {
-                            Some("二次标注中 (1矩 2圆 3箭头 4笔 6码 8序号 Esc退出)".to_string())
+                            Some("二次标注 · 1–9 选工具 · 滚轮调大小 · Esc 退出".to_string())
                         } else {
                             None
                         };
@@ -1247,7 +1847,7 @@ unsafe extern "system" fn pin_wnd_proc(
                     if let Some(pin) = mgr.pins.get_mut(&key) {
                         pin.doc.transform.scale = 1.0;
                         sync_pin_window_geometry(pin, None);
-                        pin.status_badge = Some("100%".to_string());
+                        pin.status_badge = Some(format!("{:.1}%", pin.doc.transform.scale * 100.));
                         render_pin_window(pin, gpu);
                     }
                 }
@@ -1316,6 +1916,9 @@ unsafe extern "system" fn pin_wnd_proc(
             let (vx, vy) = lparam_xy(lparam);
             let mgr = &mut *mgr_ptr;
             if let Some(pin) = mgr.pins.get_mut(&key) {
+                commit_pin_text(pin);
+                pin.focused = true;
+                render_pin_window(pin, gpu);
                 let zone = pin.doc.hit_zone(vx, vy, is_key_down(VK_MENU.0));
                 let _ = SetCapture(hwnd);
                 match zone {
@@ -1340,7 +1943,14 @@ unsafe extern "system" fn pin_wnd_proc(
                             pin.doc.base_image.width,
                             pin.doc.base_image.height,
                         );
-                        if pin.active_tool == AnnotationTool::StepNumber {
+                        if pin.active_tool == AnnotationTool::Text {
+                            pin.draw_start_base = (bx, by);
+                            pin.doc.annotations.selected_id = None;
+                            pin.text_input = Some(MultilineTextInput::default());
+                            pin.status_badge = Some("Ctrl+Enter 确认 · Esc 取消".into());
+                            let _ = ReleaseCapture();
+                            render_pin_window(pin, gpu);
+                        } else if pin.active_tool == AnnotationTool::StepNumber {
                             let num = pin.doc.annotations.next_step_number();
                             pin.doc.annotations.push_item(
                                 pin.active_style,
@@ -1348,7 +1958,7 @@ unsafe extern "system" fn pin_wnd_proc(
                                     cx: bx,
                                     cy: by,
                                     number: num,
-                                    radius: 14.0,
+                                    radius: pin.active_style.step_radius,
                                     tail: None,
                                 },
                             );
@@ -1392,6 +2002,13 @@ unsafe extern "system" fn pin_wnd_proc(
                         0,
                         SWP_NOSIZE | SWP_NOACTIVATE,
                     );
+                    let dpi = GetDpiForWindow(hwnd) as f32;
+                    if pin.surface.dpi != dpi {
+                        let _ =
+                            pin.surface
+                                .resize(pin.surface.width_px, pin.surface.height_px, dpi);
+                        render_pin_window(pin, gpu);
+                    }
                 } else if pin.selecting_text {
                     pin.sel_curr_view = (vx, vy);
                     pin.doc.select_text_in_view_rect(
@@ -1432,7 +2049,6 @@ unsafe extern "system" fn pin_wnd_proc(
                     render_pin_window(pin, gpu);
                 }
                 if pin.drawing_annotation {
-                    pin.drawing_annotation = false;
                     let (bx, by) = pin.doc.transform.view_to_base_px(
                         vx,
                         vy,
@@ -1440,11 +2056,10 @@ unsafe extern "system" fn pin_wnd_proc(
                         pin.doc.base_image.height,
                     );
                     pin.draw_curr_base = (bx, by);
-                    let moved_enough = (bx - pin.draw_start_base.0)
-                        .hypot(by - pin.draw_start_base.1)
-                        >= 3.0
-                        || pin.draw_points.len() >= 3
-                        || pin.active_tool == AnnotationTool::Eraser;
+                    let moved_enough =
+                        (bx - pin.draw_start_base.0).hypot(by - pin.draw_start_base.1) >= 3.0
+                            || pin.draw_points.len() >= 3
+                            || pin.active_tool == AnnotationTool::Eraser;
                     if moved_enough {
                         if pin.active_tool == AnnotationTool::Eraser {
                             pin.doc.annotations.push_eraser_stroke(
@@ -1457,6 +2072,7 @@ unsafe extern "system" fn pin_wnd_proc(
                             rebuild_mosaiced_bitmap(pin);
                         }
                     }
+                    pin.drawing_annotation = false;
                     pin.draw_points.clear();
                     render_pin_window(pin, gpu);
                 }
@@ -1475,9 +2091,22 @@ unsafe extern "system" fn pin_wnd_proc(
                         (pin.doc.transform.opacity * 100.0).round() as i32
                     ));
                     render_pin_window(pin, gpu);
+                } else if pin.doc.editing_annotations && !pin.doc.transform.collapsed {
+                    if pin.doc.annotations.wheel_size(
+                        Some(pin.active_tool),
+                        &mut pin.active_style,
+                        delta.signum() as i32,
+                    ) {
+                        rebuild_mosaiced_bitmap(pin);
+                        pin.status_badge = pin
+                            .doc
+                            .annotations
+                            .wheel_size_hint(Some(pin.active_tool), pin.active_style);
+                        render_pin_window(pin, gpu);
+                    }
                 } else if !pin.doc.transform.collapsed {
                     let factor = if delta > 0.0 { 1.1 } else { 1.0 / 1.1 };
-                    pin.doc.transform.zoom_by_factor(factor);
+                    pin.doc.transform.scale *= factor;
                     let mut cur = POINT::default();
                     let _ = GetCursorPos(&mut cur);
                     sync_pin_window_geometry(pin, Some(cur));
@@ -1498,6 +2127,27 @@ unsafe extern "system" fn pin_wnd_proc(
         WM_KEYDOWN => {
             let vk = wparam.0 as u32;
             let ctrl = is_key_down(VK_CONTROL.0);
+            if let Some(pin) = (&mut *mgr_ptr).pins.get_mut(&key) {
+                if let Some(te) = pin.text_input.as_mut() {
+                    match te.handle_key(
+                        vk,
+                        ctrl,
+                        is_key_down(windows::Win32::UI::Input::KeyboardAndMouse::VK_SHIFT.0),
+                    ) {
+                        TextEditAction::Commit => commit_pin_text(pin),
+                        TextEditAction::Cancel => {
+                            pin.text_input = None;
+                            pin.status_badge = None;
+                        }
+                        TextEditAction::Ignored => {
+                            return DefWindowProcW(hwnd, msg, wparam, lparam)
+                        }
+                        TextEditAction::Changed => {}
+                    }
+                    render_pin_window(pin, gpu);
+                    return LRESULT(0);
+                }
+            }
             if ctrl && vk == b'S' as u32 {
                 trigger_save_pin_modal(hwnd, key, mgr_ptr, gpu, cfg);
                 return LRESULT(0);
@@ -1543,11 +2193,16 @@ unsafe extern "system" fn pin_wnd_proc(
             if ctrl && vk == b'C' as u32 {
                 if let Some(pin) = mgr.pins.get_mut(&key) {
                     if let Some(sel) = pin.doc.selected_text() {
-                        let _ = copy_text_to_clipboard(&sel);
-                        pin.status_badge = Some("已复制划选文字".to_string());
-                    } else if let Ok(img) = export_pin_final_image(pin, gpu) {
-                        let _ = copy_image_to_clipboard(&img);
-                        pin.status_badge = Some("已复制贴图".to_string());
+                        pin.status_badge = Some(
+                            copy_text_to_clipboard(hwnd, &sel)
+                                .map_or_else(|e| e, |_| "已复制划选文字".into()),
+                        );
+                    } else {
+                        pin.status_badge = Some(
+                            export_pin_final_image(pin, gpu)
+                                .and_then(|img| copy_image_to_clipboard(hwnd, &img))
+                                .map_or_else(|e| e, |_| "已复制贴图".into()),
+                        );
                     }
                     render_pin_window(pin, gpu);
                 }
@@ -1597,6 +2252,7 @@ unsafe extern "system" fn pin_wnd_proc(
                 if let Some(pin) = mgr.pins.get_mut(&key) {
                     if pin.doc.editing_annotations {
                         if let Some(t) = AnnotationTool::from_digit_key((vk - b'0' as u32) as u8) {
+                            pin.doc.annotations.selected_id = None;
                             pin.active_tool = t;
                             pin.status_badge = Some(format!("工具: {t:?}"));
                             render_pin_window(pin, gpu);
@@ -1607,7 +2263,168 @@ unsafe extern "system" fn pin_wnd_proc(
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
-        WM_DESTROY => LRESULT(0),
+
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn inverse_orientation_maps_back() {
+        let r = RectPx::new(20, 30, 60, 70);
+        for turns in 0..4 {
+            for flip_h in [true, false] {
+                for flip_v in [true, false] {
+                    let tf = PinTransform {
+                        rotation_quarter_turns: turns,
+                        flip_h,
+                        flip_v,
+                        ..Default::default()
+                    };
+                    let (w, h) = tf.oriented_size(200, 110);
+                    let m = build_pin_d2d_transform(200., 110., w as f32, h as f32, tf, 1.);
+                    let project = |x: f32, y: f32| {
+                        (
+                            (x * m.M11 + y * m.M21 + m.M31) as i32,
+                            (x * m.M12 + y * m.M22 + m.M32) as i32,
+                        )
+                    };
+                    let (a, b) = project(20., 30.);
+                    let (x, y) = project(60., 70.);
+                    assert_eq!(
+                        inverse_rect(
+                            tf,
+                            200,
+                            110,
+                            RectPx::new(a.min(x), b.min(y), a.max(x), b.max(y))
+                        ),
+                        r
+                    );
+                }
+            }
+        }
+    }
+    #[test]
+    #[ignore = "使用隐藏的 Win32 贴图窗口与本地 WIC"]
+    fn native_pin_archive_edit_close_restore() {
+        use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, HWND_MESSAGE};
+        let gpu = SharedGpu::new().unwrap();
+        let tmp = std::env::temp_dir().join(format!("lumipin-pin-{}", std::process::id()));
+        std::fs::create_dir(&tmp).unwrap();
+        let cfg = AppConfig {
+            last_save_dir: tmp.to_string_lossy().into_owned(),
+            pin_auto_local_ocr: false,
+            ..Default::default()
+        };
+        let host = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                windows::core::w!("STATIC"),
+                PCWSTR::null(),
+                Default::default(),
+                0,
+                0,
+                0,
+                0,
+                HWND_MESSAGE,
+                None,
+                None,
+                None,
+            )
+        }
+        .unwrap();
+        let mut mgr = PinWindowManager::new(host);
+        let mut doc = PinDocument::new(
+            PinId(0),
+            BgraImage::new_solid(320, 200, 255, 255, 255, 255),
+            PointPx::new(0, 0),
+        );
+        doc.annotations.push_item(
+            AnnotationStyle {
+                mosaic_mode: crate::annotate::MosaicMode::Solid,
+                r: 15,
+                g: 23,
+                b: 42,
+                ..Default::default()
+            },
+            AnnotationKind::MosaicRect {
+                x0: 0.,
+                y0: 0.,
+                x1: 40.,
+                y1: 40.,
+            },
+        );
+        assert_eq!(
+            recognition_snapshot(&doc).get_rgba(10, 10),
+            Some((15, 23, 42, 255))
+        );
+        mgr.spawn_pin(&gpu, &cfg, doc, Vec::new()).unwrap();
+        let gpu = SharedGpu::new().unwrap();
+        mgr.rebind_surfaces(&gpu).unwrap();
+        let key = mgr.active_hwnds()[0];
+        let h = mgr.pins[&key].hwnd;
+        IO.flush();
+        let mut paths = Vec::new();
+        mgr.drain_async_events(&gpu, |r| paths.push(r.unwrap()));
+        assert_eq!(paths.len(), 1);
+        let png = decode_image_wic(&std::fs::read(&paths[0]).unwrap()).unwrap();
+        assert_eq!(png.get_rgba(10, 10), Some((15, 23, 42, 255)));
+        assert_eq!(png.get_rgba(319, 199), Some((255, 255, 255, 255)));
+        mgr.pins.get_mut(&key).unwrap().doc.editing_annotations = true;
+        let send = |mgr: &mut PinWindowManager, msg, wp, lp| {
+            mgr.bind_thread_context(&gpu, &cfg);
+            unsafe {
+                SendMessageW(h, msg, WPARAM(wp), LPARAM(lp));
+            }
+            PinWindowManager::unbind_thread_context();
+        };
+        send(&mut mgr, WM_ACTIVATE, 1, 0);
+        assert!(mgr.pins[&key].focused);
+        send(&mut mgr, WM_ACTIVATE, 0, 0);
+        assert!(!mgr.pins[&key].focused);
+        send(&mut mgr, WM_LBUTTONDBLCLK, 0, 0);
+        assert_eq!(mgr.pins[&key].surface.width_px, 76);
+        send(&mut mgr, WM_LBUTTONDBLCLK, 0, 0);
+        assert_eq!(mgr.pins[&key].surface.width_px, 320);
+        send(&mut mgr, WM_KEYDOWN, b'3' as usize, 0);
+        send(&mut mgr, WM_LBUTTONDOWN, 0, (70 << 16) | 80);
+        send(&mut mgr, WM_LBUTTONUP, 0, (120 << 16) | 180);
+        send(&mut mgr, WM_DPICHANGED, 192, 0);
+        assert_eq!(mgr.pins[&key].surface.dpi, 192.);
+        let before = mgr.pins[&key].doc.annotations.items[1].style.stroke_width;
+        send(&mut mgr, WM_MOUSEWHEEL, 120 << 16, 0);
+        assert!(mgr.pins[&key].doc.annotations.items[1].style.stroke_width > before);
+        send(&mut mgr, WM_KEYDOWN, b'7' as usize, 0);
+        send(&mut mgr, WM_LBUTTONDOWN, 0, (130 << 16) | 90);
+        send(&mut mgr, WM_CHAR, '测' as usize, 0);
+        send(&mut mgr, WM_LBUTTONDOWN, 0, (155 << 16) | 180);
+        assert!(matches!(
+            mgr.pins[&key].doc.annotations.items[2].kind,
+            AnnotationKind::Text { .. }
+        ));
+        send(&mut mgr, WM_CLOSE, 0, 0);
+        assert_eq!(mgr.active_count(), 0);
+        assert!(mgr.restore_last_closed(&gpu, &cfg).unwrap());
+        IO.flush();
+        mgr.drain_async_events(&gpu, |r| paths.push(r.unwrap()));
+        assert_eq!(paths.len(), 1);
+        let restored = &mgr.pins.values().next().unwrap().doc.base_image;
+        assert_eq!(restored.get_rgba(10, 10), Some((15, 23, 42, 255)));
+        assert!(restored.pixels != png.pixels);
+        let key = mgr.active_hwnds()[0];
+        mgr.close_pin(key, &gpu);
+        IO.flush();
+        mgr.drain_async_events(&gpu, |r| paths.push(r.unwrap()));
+        assert!(!mgr.closed_history.entries[0].png_bytes.is_empty());
+        mgr.closed_history.entries[0].closed_at -= std::time::Duration::from_secs(601);
+        mgr.prune_history();
+        assert!(mgr.closed_history.is_empty());
+        mgr.close_all_pins();
+        unsafe {
+            DestroyWindow(host).unwrap();
+        }
+        std::fs::remove_file(&paths[0]).unwrap();
+        std::fs::remove_dir(tmp).unwrap();
     }
 }

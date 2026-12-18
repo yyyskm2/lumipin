@@ -120,12 +120,11 @@ impl<T: HttpTransport> TranslateDispatcher<T> {
             });
         }
 
-        let try_openai = config.translate_engine == TranslateEngineKind::OpenAiCompat
-            && !config.translate_api.api_key.trim().is_empty();
-
-        if try_openai {
-            let mut ai =
-                OpenAiCompatTranslateBackend::new(config.translate_api.clone(), Arc::clone(&self.transport));
+        if config.translate_engine == TranslateEngineKind::OpenAiCompat {
+            let mut ai = OpenAiCompatTranslateBackend::new(
+                config.translate_api.clone(),
+                Arc::clone(&self.transport),
+            );
             match ai.translate_batch(texts, source_lang, target_lang) {
                 Ok(translations) => {
                     return Ok(BatchTranslateOutput {
@@ -139,9 +138,8 @@ impl<T: HttpTransport> TranslateDispatcher<T> {
                     if !config.translate_fallback_to_free {
                         return Err(ai_err);
                     }
-                    let translations = self
-                        .free
-                        .translate_batch(texts, source_lang, target_lang)?;
+                    let translations =
+                        self.free.translate_batch(texts, source_lang, target_lang)?;
                     return Ok(BatchTranslateOutput {
                         request_id,
                         translations,
@@ -152,9 +150,7 @@ impl<T: HttpTransport> TranslateDispatcher<T> {
             }
         }
 
-        let translations = self
-            .free
-            .translate_batch(texts, source_lang, target_lang)?;
+        let translations = self.free.translate_batch(texts, source_lang, target_lang)?;
         Ok(BatchTranslateOutput {
             request_id,
             translations,
@@ -170,6 +166,20 @@ mod tests {
 
     struct MockFallbackTransport;
 
+    #[test]
+    fn disabled_fallback_never_sends_missing_key_to_free_provider() {
+        let cfg = AppConfig {
+            translate_engine: TranslateEngineKind::OpenAiCompat,
+            translate_fallback_to_free: false,
+            ..Default::default()
+        };
+        let mut dispatcher = TranslateDispatcher::new(Arc::new(MockFallbackTransport));
+        let err = dispatcher
+            .translate_blocks(1, &["示例".into()], "auto", "en", &cfg)
+            .unwrap_err();
+        assert!(err.contains("Key"));
+    }
+
     impl HttpTransport for MockFallbackTransport {
         fn request(
             &self,
@@ -183,7 +193,10 @@ mod tests {
                 return Ok((500, b"upstream error".to_vec()));
             }
             if url.contains("translate.googleapis.com") {
-                return Ok((200, r#"[[["回退译文","orig",null,null,0]]]"#.as_bytes().to_vec()));
+                return Ok((
+                    200,
+                    r#"[[["回退译文","orig",null,null,0]]]"#.as_bytes().to_vec(),
+                ));
             }
             Err("bing mock down".to_string())
         }
@@ -197,8 +210,10 @@ mod tests {
         assert!(!disp.is_latest(r1), "旧请求号必须被识别为过时");
         assert!(disp.is_latest(r2));
 
-        let mut cfg = AppConfig::default();
-        cfg.translate_engine = TranslateEngineKind::OpenAiCompat;
+        let mut cfg = AppConfig {
+            translate_engine: TranslateEngineKind::OpenAiCompat,
+            ..Default::default()
+        };
         cfg.translate_api.api_key = "sk-test".to_string();
         cfg.translate_fallback_to_free = true;
 

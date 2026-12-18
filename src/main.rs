@@ -13,7 +13,7 @@ use lumipin::pin::{
 use lumipin::win::clipboard::{read_clipboard_content, ClipboardContent};
 use lumipin::win::gpu::{trim_working_set_only, SharedGpu};
 use lumipin::win::hotkey::{
-    apply_hotkey_change_with, is_auto_start_enabled, register_global_hotkey, set_auto_start,
+    apply_hotkeys, is_auto_start_enabled, register_global_hotkey, set_auto_start,
     unregister_global_hotkey, HOTKEY_ID_CAPTURE, HOTKEY_ID_PIN, HOTKEY_ID_TOGGLE_PINS,
 };
 use lumipin::win::overlay::{run_capture_overlay, OverlayOutcome};
@@ -58,7 +58,9 @@ impl Drop for SingleInstanceGuard {
 }
 
 /// 由 `host_wnd_proc` 极简入队、在 `main()` 外层消息循环无活跃借用时安全执行的顶层动作，彻底消除嵌套模态 `&mut` 别名 UB。
+#[derive(PartialEq, Eq)]
 enum HostCommand {
+    PruneHistory,
     StartCapture,
     PinClipboard,
     ToggleAllPins,
@@ -68,6 +70,7 @@ enum HostCommand {
 }
 
 thread_local! {
+    static HOST_BUSY:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};
     static HOST_CMD_QUEUE: RefCell<VecDeque<HostCommand>> = const { RefCell::new(VecDeque::new()) };
     static LAST_TRAY_POPUP: RefCell<Option<Instant>> = const { RefCell::new(None) };
 }
@@ -76,7 +79,28 @@ thread_local! {
 /// 说明：explorer.exe 通过跨进程 `SendNotifyMessageW` 投递托盘消息，会在 `GetMessageW` 内部直接同步调用
 /// `host_wnd_proc` 而不让 `GetMessageW` 返回；必须主动 `PostMessageW` 唤醒外层消息循环！
 fn push_host_cmd(hwnd: HWND, cmd: HostCommand) {
-    HOST_CMD_QUEUE.with(|q| q.borrow_mut().push_back(cmd));
+    if HOST_BUSY.with(std::cell::Cell::get)
+        && matches!(
+            cmd,
+            HostCommand::StartCapture
+                | HostCommand::PinClipboard
+                | HostCommand::ToggleAllPins
+                | HostCommand::ShowTrayMenu
+        )
+    {
+        return;
+    }
+    if !HOST_CMD_QUEUE.with(|q| {
+        let mut q = q.borrow_mut();
+        if q.contains(&cmd) {
+            false
+        } else {
+            q.push_back(cmd);
+            true
+        }
+    }) {
+        return;
+    }
     unsafe {
         let _ = PostMessageW(hwnd, WM_APP_WAKE_LOOP, WPARAM(0), LPARAM(0));
     }
@@ -97,6 +121,7 @@ struct AppHost {
     capturing: bool,
     settings_open: bool,
     exiting: bool,
+    clipboard_rx: Option<std::sync::mpsc::Receiver<(ClipboardContent, PointPx)>>,
 }
 
 impl AppHost {
@@ -159,15 +184,41 @@ impl AppHost {
         self.recent_selections.push(rc);
     }
 
+    fn repair_graphics(&mut self) {
+        match SharedGpu::new() {
+            Ok(gpu) => {
+                if let Err(e) = self.pin_mgr.rebind_surfaces(&gpu) {
+                    self.tray.show_balloon("部分贴图未能重绘", &e);
+                }
+                self.gpu = Some(gpu);
+            }
+            Err(e) => self.tray.show_balloon("图形设备恢复失败", &e),
+        }
+    }
     fn process_pending_commands(&mut self) {
+        if self.pin_mgr.take_repair_request() {
+            self.repair_graphics();
+        }
         while let Some(cmd) = pop_host_cmd() {
             match cmd {
                 HostCommand::StartCapture => self.start_capture(),
                 HostCommand::PinClipboard => self.pin_from_clipboard(),
                 HostCommand::ToggleAllPins => self.pin_mgr.toggle_all_visible(),
+                HostCommand::PruneHistory => self.pin_mgr.prune_history(),
                 HostCommand::DrainPinEvents => {
+                    if let Some(Ok((content, pos))) =
+                        self.clipboard_rx.as_ref().map(|rx| rx.try_recv())
+                    {
+                        self.clipboard_rx = None;
+                        self.show_clipboard_pin(content, pos);
+                    }
                     if let Some(ref gpu) = self.gpu {
-                        self.pin_mgr.drain_async_events(gpu);
+                        self.pin_mgr.drain_async_events(gpu, |r| match r {
+                            Ok(path) => self
+                                .tray
+                                .show_balloon("贴图已自动保存", &path.to_string_lossy()),
+                            Err(e) => self.tray.show_balloon("贴图保存或恢复失败", &e),
+                        });
                     }
                 }
                 HostCommand::WakeExisting => {
@@ -183,19 +234,19 @@ impl AppHost {
                     // 220ms 防抖避免同一点击同时收到 WM_RBUTTONUP + WM_CONTEXTMENU 连弹两次菜单。
                     let allow = LAST_TRAY_POPUP.with(|c| {
                         let now = Instant::now();
-                        let ok = c
-                            .borrow()
-                            .is_none_or(|prev| now.duration_since(prev) >= Duration::from_millis(220));
+                        let ok = c.borrow().is_none_or(|prev| {
+                            now.duration_since(prev) >= Duration::from_millis(220)
+                        });
                         if ok {
                             *c.borrow_mut() = Some(now);
                         }
                         ok
                     });
                     if allow {
+                        self.pin_mgr.prune_history();
                         if let Some(act) = show_tray_menu(
                             self.hwnd,
-                            &self.config.hotkey_capture,
-                            &self.config.hotkey_pin,
+                            (&self.config.hotkey_capture, &self.config.hotkey_pin),
                             is_auto_start_enabled(),
                             self.pin_mgr.active_count(),
                             self.pin_mgr.all_visible,
@@ -217,7 +268,7 @@ impl AppHost {
         }
         self.capturing = true;
         let exclude = self.pin_mgr.active_hwnds();
-        let win_rects = collect_visible_window_rects(&exclude);
+
         let snap = match capture_virtual_desktop() {
             Ok(s) => s,
             Err(e) => {
@@ -231,6 +282,7 @@ impl AppHost {
             self.capturing = false;
             return;
         }
+        let win_rects = collect_visible_window_rects(&exclude);
         let cfg_snapshot = self.config.clone();
         let gpu_ref = self.gpu.as_ref().unwrap();
         let outcome = run_capture_overlay(
@@ -258,10 +310,8 @@ impl AppHost {
                     let _ = save_config(&self.paths, &self.config);
                 }
                 if let Some(path) = saved_path {
-                    self.tray.show_balloon(
-                        "截图已保存",
-                        &format!("已保存到 {}", path.display()),
-                    );
+                    self.tray
+                        .show_balloon("截图已保存", &format!("已保存到 {}", path.display()));
                 }
             }
             Ok(OverlayOutcome::OpenSettings) => {
@@ -295,8 +345,9 @@ impl AppHost {
                     })
                     .collect();
                 if let Some(ref gpu) = self.gpu {
-                    let _ = self.pin_mgr.spawn_pin(gpu, &self.config, doc, layouts);
-                    self.pin_mgr.bind_thread_context(gpu, &self.config);
+                    if let Err(e) = self.pin_mgr.spawn_pin(gpu, &self.config, doc, layouts) {
+                        self.tray.show_balloon("贴图创建失败", &e);
+                    }
                 }
             }
             Ok(OverlayOutcome::StartScrollCapture { region_px }) => {
@@ -315,16 +366,38 @@ impl AppHost {
                         self.tray.show_balloon("滚动长截图", "长图已保存");
                     }
                     ScrollSessionResult::PinLongImage { image, pos } => {
-                        let doc = PinDocument::new(PinId(0), image, pos);
-                        if let Some(ref gpu) = self.gpu {
-                            let _ = self.pin_mgr.spawn_pin(gpu, &self.config, doc, Vec::new());
-                            self.pin_mgr.bind_thread_context(gpu, &self.config);
+                        let fallback_img = image.clone();
+                        let doc = PinDocument::from_shared(PinId(0), image, pos);
+                        let pin_res = if let Some(ref gpu) = self.gpu {
+                            self.pin_mgr.spawn_pin(gpu, &self.config, doc, Vec::new())
+                        } else {
+                            Err("图形设备不可用".to_string())
+                        };
+                        if let Err(e) = pin_res {
+                            let dir = lumipin::config::resolve_default_save_dir(
+                                &self.config.last_save_dir,
+                            );
+                            match lumipin::win::clipboard::encode_png_wic(&fallback_img)
+                                .and_then(|bytes| lumipin::config::save_new_png(&dir, &bytes))
+                            {
+                                Ok(saved) => self.tray.show_balloon(
+                                    "贴图创建失败，已自动保存长图",
+                                    &format!("{e}\n长图已兜底保存至 {}", saved.display()),
+                                ),
+                                Err(se) => self.tray.show_balloon(
+                                    "贴图创建失败",
+                                    &format!("{e}（兜底保存失败：{se}）"),
+                                ),
+                            }
                         }
                     }
                 }
             }
             Err(e) => {
                 self.tray.show_balloon("截屏异常", &e);
+                if self.gpu.as_ref().is_some_and(SharedGpu::device_lost) {
+                    self.repair_graphics();
+                }
             }
         }
 
@@ -338,20 +411,36 @@ impl AppHost {
     }
 
     fn pin_from_clipboard(&mut self) {
-        let content = read_clipboard_content();
+        if self.clipboard_rx.is_some() {
+            return;
+        }
+        let mut pt = POINT::default();
+        unsafe {
+            let _ = GetCursorPos(&mut pt);
+        }
+        let pos = PointPx::new(pt.x, pt.y);
+        let host = self.hwnd.0 as isize;
+        let (tx, rx) = std::sync::mpsc::channel();
+        match lumipin::win::jobs::IO.submit(move || {
+            let _ = tx.send((read_clipboard_content(), pos));
+            unsafe {
+                let _ = PostMessageW(HWND(host as *mut _), WM_APP_PIN_EVENT, WPARAM(0), LPARAM(0));
+            }
+        }) {
+            Ok(()) => self.clipboard_rx = Some(rx),
+            Err(e) => self.tray.show_balloon("无法读取剪贴板", &e),
+        }
+    }
+    fn show_clipboard_pin(&mut self, content: ClipboardContent, cur_pt: PointPx) {
         if matches!(content, ClipboardContent::Empty) {
-            self.tray.show_balloon("剪贴板为空", "未检测到可贴图的图片、色值或文本");
+            self.tray
+                .show_balloon("剪贴板为空", "未检测到可贴图的图片、色值或文本");
             return;
         }
         if let Err(e) = self.ensure_gpu() {
             self.tray.show_balloon("图形设备初始化失败", &e);
             return;
         }
-        let mut cur = POINT::default();
-        unsafe {
-            let _ = GetCursorPos(&mut cur);
-        }
-        let cur_pt = PointPx::new(cur.x, cur.y);
 
         let img_res = {
             let gpu = self.gpu.as_ref().unwrap();
@@ -381,8 +470,9 @@ impl AppHost {
                 };
                 let doc = PinDocument::new(PinId(0), img, pos);
                 if let Some(ref gpu) = self.gpu {
-                    let _ = self.pin_mgr.spawn_pin(gpu, &self.config, doc, Vec::new());
-                    self.pin_mgr.bind_thread_context(gpu, &self.config);
+                    if let Err(e) = self.pin_mgr.spawn_pin(gpu, &self.config, doc, Vec::new()) {
+                        self.tray.show_balloon("贴图创建失败", &e);
+                    }
                 }
             }
             Err(e) => {
@@ -402,72 +492,47 @@ impl AppHost {
         self.settings_open = false;
 
         match result {
-            SettingsDialogOutcome::Cancelled => return,
+            SettingsDialogOutcome::Cancelled => (),
             SettingsDialogOutcome::ExitApp => {
                 self.exit_application();
-                return;
             }
-            SettingsDialogOutcome::Saved(mut new_cfg) => {
-            let old_cfg = self.config.clone();
-            let auto_changed = new_cfg.auto_start != old_cfg.auto_start;
+            SettingsDialogOutcome::Saved(settings) => {
+                let mut new_cfg = *settings;
+                let old_cfg = self.config.clone();
+                let auto_changed = new_cfg.auto_start != old_cfg.auto_start;
 
-            // 事务性应用热键变更：冲突时自动回滚旧热键并弹出托盘气泡提醒。
-            let mut conflicts = Vec::new();
-            let hwnd = self.hwnd;
-            if new_cfg.hotkey_capture != old_cfg.hotkey_capture {
-                match apply_hotkey_change_with(
-                    &old_cfg.hotkey_capture,
-                    &new_cfg.hotkey_capture,
-                    |spec| register_global_hotkey(hwnd, HOTKEY_ID_CAPTURE, spec),
-                ) {
-                    Ok(ok) => new_cfg.hotkey_capture = ok,
-                    Err((rolled, err)) => {
-                        new_cfg.hotkey_capture = rolled;
-                        conflicts.push(err);
-                    }
-                }
-            }
-            if new_cfg.hotkey_pin != old_cfg.hotkey_pin {
-                match apply_hotkey_change_with(
+                // 事务性应用热键变更：冲突时自动回滚旧热键并弹出托盘气泡提醒。
+                let old = [
+                    old_cfg.hotkey_capture.as_str(),
                     &old_cfg.hotkey_pin,
-                    &new_cfg.hotkey_pin,
-                    |spec| register_global_hotkey(hwnd, HOTKEY_ID_PIN, spec),
-                ) {
-                    Ok(ok) => new_cfg.hotkey_pin = ok,
-                    Err((rolled, err)) => {
-                        new_cfg.hotkey_pin = rolled;
-                        conflicts.push(err);
-                    }
-                }
-            }
-            if new_cfg.hotkey_toggle_pins != old_cfg.hotkey_toggle_pins {
-                match apply_hotkey_change_with(
                     &old_cfg.hotkey_toggle_pins,
+                ];
+                let new = [
+                    new_cfg.hotkey_capture.as_str(),
+                    &new_cfg.hotkey_pin,
                     &new_cfg.hotkey_toggle_pins,
-                    |spec| register_global_hotkey(hwnd, HOTKEY_ID_TOGGLE_PINS, spec),
-                ) {
-                    Ok(ok) => new_cfg.hotkey_toggle_pins = ok,
-                    Err((rolled, err)) => {
-                        new_cfg.hotkey_toggle_pins = rolled;
-                        conflicts.push(err);
+                ];
+                if let Err(e) = apply_hotkeys(old, new, |id, spec| match spec {
+                    Some(s) => register_global_hotkey(self.hwnd, id, s),
+                    None => {
+                        unregister_global_hotkey(self.hwnd, id);
+                        Ok(())
+                    }
+                }) {
+                    new_cfg.hotkey_capture = old_cfg.hotkey_capture;
+                    new_cfg.hotkey_pin = old_cfg.hotkey_pin;
+                    new_cfg.hotkey_toggle_pins = old_cfg.hotkey_toggle_pins;
+                    self.tray.show_balloon("未更改热键", &e);
+                }
+                self.config = new_cfg;
+                if let Err(e) = save_config(&self.paths, &self.config) {
+                    self.tray.show_balloon("配置保存失败", &e);
+                }
+                if auto_changed {
+                    if let Ok(exe) = std::env::current_exe() {
+                        let _ = set_auto_start(self.config.auto_start, &exe);
                     }
                 }
-            }
-            if !conflicts.is_empty() {
-                self.tray
-                    .show_balloon("热键冲突已回滚", &conflicts.join("\n"));
-            }
-
-            self.config = new_cfg;
-            if let Err(e) = save_config(&self.paths, &self.config) {
-                self.tray.show_balloon("配置保存失败", &e);
-            }
-            if auto_changed {
-                if let Ok(exe) = std::env::current_exe() {
-                    let _ = set_auto_start(self.config.auto_start, &exe);
-                }
-            }
-            self.bind_pin_context();
             }
         }
     }
@@ -480,8 +545,9 @@ impl AppHost {
             TrayAction::RestoreLastClosedPin => {
                 if self.ensure_gpu().is_ok() {
                     if let Some(ref gpu) = self.gpu {
-                        let _ = self.pin_mgr.restore_last_closed(gpu, &self.config);
-                        self.pin_mgr.bind_thread_context(gpu, &self.config);
+                        if let Err(e) = self.pin_mgr.restore_last_closed(gpu, &self.config) {
+                            self.tray.show_balloon("恢复失败", &e);
+                        }
                     }
                 }
             }
@@ -531,6 +597,12 @@ unsafe extern "system" fn host_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
+        windows::Win32::UI::WindowsAndMessaging::WM_TIMER
+            if wparam.0 == lumipin::pin::window::HISTORY_TIMER =>
+        {
+            push_host_cmd(hwnd, HostCommand::PruneHistory);
+            LRESULT(0)
+        }
         WM_HOTKEY => {
             match wparam.0 as i32 {
                 HOTKEY_ID_CAPTURE => push_host_cmd(hwnd, HostCommand::StartCapture),
@@ -629,27 +701,45 @@ fn main() {
         capturing: false,
         settings_open: false,
         exiting: false,
+        clipboard_rx: None,
     };
 
     host.register_all_hotkeys();
-    host.tray.show_balloon(
-        "LumiPin 已在后台运行",
-        &format!(
-            "按 {} 截屏，按 {} 贴图；点击右下角托盘图标可设置或退出",
-            host.config.hotkey_capture, host.config.hotkey_pin
-        ),
-    );
+    if lumipin::config::key_unavailable(&host.config.translate_api)
+        || lumipin::config::key_unavailable(&host.config.vision_ocr_api)
+    {
+        host.tray.show_balloon(
+            "无法解密 API 密钥",
+            "已保留原密文。请使用原 Windows 账户或在设置中重新输入密钥。",
+        );
+    } else {
+        host.tray.show_balloon(
+            "LumiPin 已在后台运行",
+            &format!(
+                "按 {} 截屏，按 {} 贴图；点击右下角托盘图标可设置或退出",
+                host.config.hotkey_capture, host.config.hotkey_pin
+            ),
+        );
+    }
     trim_working_set_only();
 
     unsafe {
         let mut msg = MSG::default();
-        while !host.exiting && GetMessageW(&mut msg, HWND::default(), 0, 0).0 > 0 {
+        while !host.exiting {
+            host.bind_pin_context();
+            if GetMessageW(&mut msg, HWND::default(), 0, 0).0 <= 0 {
+                break;
+            }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
             // 在 DispatchMessageW 返回后无任何 WndProc 活跃借用时统一消费顶层命令，彻底根除嵌套模态 UB。
+            PinWindowManager::unbind_thread_context();
+            HOST_BUSY.with(|b| b.set(true));
             host.process_pending_commands();
+            HOST_BUSY.with(|b| b.set(false));
         }
         PinWindowManager::unbind_thread_context();
+        lumipin::win::jobs::IO.flush();
         let _ = DestroyWindow(hwnd);
     }
 }

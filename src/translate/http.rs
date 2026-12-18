@@ -56,17 +56,28 @@ pub(crate) fn parse_url(url: &str) -> Result<(bool, String, u16, String), String
         None => (rest, "/"),
     };
 
-    let (host, port) = match authority.rfind(':') {
-        Some(idx) if !authority[idx + 1..].is_empty() => {
-            let p = authority[idx + 1..]
-                .parse::<u16>()
-                .map_err(|_| format!("无效端口: {authority}"))?;
-            (authority[..idx].to_string(), p)
-        }
-        _ => (authority.to_string(), if secure { 443 } else { 80 }),
+    if authority.is_empty()
+        || authority.contains(['@', '\\', '?', '#'])
+        || url.chars().any(char::is_control)
+    {
+        return Err("接口地址不合法".into());
+    }
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((h, p)) if !authority.ends_with(']') => (h, p.parse::<u16>().map_err(|_| "无效端口")?),
+        _ => (authority, if secure { 443 } else { 80 }),
     };
-
-    Ok((secure, host, port, path.to_string()))
+    let local = host.eq_ignore_ascii_case("localhost")
+        || host == "[::1]"
+        || host
+            .parse::<std::net::Ipv4Addr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    if !secure && !local {
+        return Err("非本机接口必须使用 HTTPS，请检查接口地址".into());
+    }
+    if host.is_empty() || port == 0 {
+        return Err("接口地址或端口无效".into());
+    }
+    Ok((secure, host.to_string(), port, path.to_string()))
 }
 
 pub(crate) fn url_encode(input: &str) -> String {
@@ -81,6 +92,23 @@ pub(crate) fn url_encode(input: &str) -> String {
     out
 }
 
+/// 每次发送前检查版本，阻止已取消的请求继续分批或切换免费源。
+pub struct CurrentTransport(pub crate::win::jobs::Ticket);
+impl HttpTransport for CurrentTransport {
+    fn request(
+        &self,
+        method: &str,
+        url: &str,
+        headers: &[(&str, &str)],
+        body: Option<&[u8]>,
+        timeout_ms: u32,
+    ) -> Result<(u16, Vec<u8>), String> {
+        if !self.0.valid() {
+            return Err("任务已取消".into());
+        }
+        WinHttpTransport.request(method, url, headers, body, timeout_ms)
+    }
+}
 impl HttpTransport for WinHttpTransport {
     fn request(
         &self,
@@ -109,9 +137,10 @@ impl HttpTransport for WinHttpTransport {
             }
 
             let t = timeout_ms.min(i32::MAX as u32) as i32;
-            let _ = WinHttpSetTimeouts(session.0, t, t, t, t);
+            WinHttpSetTimeouts(session.0, t, t, t, t).map_err(|e| e.to_string())?;
 
-            let connect = WinHttpHandle(WinHttpConnect(session.0, PCWSTR(host_w.as_ptr()), port, 0));
+            let connect =
+                WinHttpHandle(WinHttpConnect(session.0, PCWSTR(host_w.as_ptr()), port, 0));
             if connect.0.is_null() {
                 return Err(format!("无法连接到目标主机: {host}"));
             }
@@ -130,13 +159,31 @@ impl HttpTransport for WinHttpTransport {
                 return Err("WinHttpOpenRequest 创建失败".to_string());
             }
 
+            // 自定义请求可能带图片或密钥，不自动跟随重定向转发。
+            if !secure
+                || body.is_some()
+                || headers
+                    .iter()
+                    .any(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+            {
+                use windows::Win32::Networking::WinHttp::{
+                    WinHttpSetOption, WINHTTP_OPTION_REDIRECT_POLICY,
+                    WINHTTP_OPTION_REDIRECT_POLICY_NEVER,
+                };
+                WinHttpSetOption(
+                    Some(req.0),
+                    WINHTTP_OPTION_REDIRECT_POLICY,
+                    Some(&WINHTTP_OPTION_REDIRECT_POLICY_NEVER.to_ne_bytes()),
+                )
+                .map_err(|e| e.to_string())?;
+            }
             for (k, v) in headers {
                 let line = to_wide_null(&format!("{k}: {v}\r\n"));
-                let _ = WinHttpAddRequestHeaders(
-                    req.0,
-                    &line[..line.len() - 1],
-                    WINHTTP_ADDREQ_FLAG_ADD,
-                );
+                if v.contains(['\r', '\n', '\0']) {
+                    return Err("请求头含无效字符".into());
+                }
+                WinHttpAddRequestHeaders(req.0, &line[..line.len() - 1], WINHTTP_ADDREQ_FLAG_ADD)
+                    .map_err(|e| e.to_string())?;
             }
 
             let (body_ptr, body_len) = match body {
@@ -171,6 +218,9 @@ impl HttpTransport for WinHttpTransport {
                 if avail == 0 {
                     break;
                 }
+                if avail as usize > 8 * 1024 * 1024 - out.len() {
+                    return Err("接口响应超过 8 MiB".into());
+                }
                 let mut chunk = vec![0u8; avail as usize];
                 let mut read: u32 = 0;
                 WinHttpReadData(req.0, chunk.as_mut_ptr() as *mut c_void, avail, &mut read)
@@ -179,12 +229,28 @@ impl HttpTransport for WinHttpTransport {
                     break;
                 }
                 out.extend_from_slice(&chunk[..read as usize]);
-                if out.len() > 8 * 1024 * 1024 {
-                    break;
-                }
             }
 
             Ok((status_code as u16, out))
         }
+    }
+}
+#[test]
+fn local_http_only() {
+    for u in [
+        "http://127.0.0.1:8080/ocr",
+        "http://localhost/api",
+        "http://[::1]:8000/ocr",
+        "https://example.org/",
+    ] {
+        assert!(parse_url(u).is_ok());
+    }
+    for u in [
+        "http://example.org",
+        "http://localhost@example.org",
+        "http://localhost.other",
+        "http://[::1].invalid",
+    ] {
+        assert!(parse_url(u).is_err());
     }
 }

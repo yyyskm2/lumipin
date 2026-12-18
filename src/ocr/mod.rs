@@ -132,7 +132,11 @@ fn push_word_glyphs(
     if chars.is_empty() || rect.is_empty() {
         return;
     }
-    let total_w: f32 = chars.iter().map(|&c| glyph_visual_weight(c)).sum::<f32>().max(0.01);
+    let total_w: f32 = chars
+        .iter()
+        .map(|&c| glyph_visual_weight(c))
+        .sum::<f32>()
+        .max(0.01);
     let span_x = rect.width() as f32;
     let mut acc = 0.0_f32;
     for (i, &ch) in chars.iter().enumerate() {
@@ -224,10 +228,8 @@ pub fn extract_selected_text(
             }
         }
         out.push(g.ch);
-        if g.space_after && lo + offset < hi {
-            if glyphs[lo + offset + 1].line_idx == g.line_idx {
-                out.push(' ');
-            }
+        if g.space_after && lo + offset < hi && glyphs[lo + offset + 1].line_idx == g.line_idx {
+            out.push(' ');
         }
         prev_line = Some(g.line_idx);
     }
@@ -424,7 +426,11 @@ mod tests {
             mk_line(20, 140, 260, 162, "Second paragraph"),
         ];
         let blocks = cluster_lines_to_blocks(&lines);
-        assert_eq!(blocks.len(), 3, "应聚为左栏、右栏、下方段落共 3 块: {blocks:?}");
+        assert_eq!(
+            blocks.len(),
+            3,
+            "应聚为左栏、右栏、下方段落共 3 块: {blocks:?}"
+        );
         assert_eq!(blocks[0].text, "Hello world from LumiPin native OCR.");
         assert_eq!(blocks[0].rect_px, RectPx::new(20, 20, 260, 70));
         assert_eq!(blocks[1].text, "Settings panel");

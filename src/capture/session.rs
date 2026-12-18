@@ -120,7 +120,11 @@ impl CaptureSession {
         }
     }
 
-    fn refresh_hover_from_windows(&mut self, pt: PointPx) {
+    fn refresh_hover_from_windows(&mut self, pt: PointPx, as_result: bool) {
+        let before = self.hover_candidates.first().copied();
+        let picked = (self.hover_depth_idx > 0)
+            .then(|| self.current_hover_rect())
+            .flatten();
         let mut rects = Vec::new();
         if let Some(win) = hit_test_window_entry(&self.window_rects, pt) {
             for &cr in &win.child_rects {
@@ -141,7 +145,11 @@ impl CaptureSession {
             rects.push(mon.bounds_px);
         }
         self.hover_candidates = normalize_candidate_hierarchy(rects, self.desktop.bounds_px);
-        self.hover_depth_idx = 0;
+        let picked =
+            picked.filter(|_| as_result || self.hover_candidates.first().copied() == before);
+        self.hover_depth_idx = picked
+            .and_then(|r| self.hover_candidates.iter().position(|v| *v == r))
+            .unwrap_or(0);
     }
 
     /// 增量合并某真实窗口的 UIA 子控件树缓存；若当前正悬停于该窗口上则即时刷新吸附框。
@@ -152,13 +160,12 @@ impl CaptureSession {
                 entry.push(r);
             }
         }
-        if self.phase == CapturePhase::HoverDetect {
-            if self
+        if self.phase == CapturePhase::HoverDetect
+            && self
                 .current_hover_window()
                 .is_some_and(|(h, _)| h == hwnd_raw)
-            {
-                self.refresh_hover_from_windows(self.cursor_px);
-            }
+        {
+            self.refresh_hover_from_windows(self.cursor_px, true);
         }
     }
 
@@ -167,22 +174,23 @@ impl CaptureSession {
         self.cursor_px = pt;
         match self.phase {
             CapturePhase::HoverDetect => {
-                self.refresh_hover_from_windows(pt);
+                self.refresh_hover_from_windows(pt, false);
                 CaptureAction::Repaint
             }
             CapturePhase::DraggingNew => {
-                let r = RectPx::from_points(self.drag_origin_px, pt)
-                    .intersect(self.desktop.bounds_px);
+                let r =
+                    RectPx::from_points(self.drag_origin_px, pt).intersect(self.desktop.bounds_px);
                 self.selection_px = if r.is_empty() { None } else { Some(r) };
                 CaptureAction::Repaint
             }
             CapturePhase::MovingSelection => {
                 let dx = pt.x - self.drag_origin_px.x;
                 let dy = pt.y - self.drag_origin_px.y;
-                self.selection_px = Some(
-                    self.drag_initial_rect
-                        .translate_clamped(dx, dy, self.desktop.bounds_px),
-                );
+                self.selection_px = Some(self.drag_initial_rect.translate_clamped(
+                    dx,
+                    dy,
+                    self.desktop.bounds_px,
+                ));
                 CaptureAction::Repaint
             }
             CapturePhase::ResizingSelection(handle) => {
@@ -221,7 +229,7 @@ impl CaptureSession {
                 }
                 CaptureAction::Repaint
             }
-            CapturePhase::Selected => CaptureAction::Repaint,
+            CapturePhase::Selected => CaptureAction::None,
         }
     }
 
@@ -294,8 +302,8 @@ impl CaptureSession {
         self.cursor_px = pt;
         match self.phase {
             CapturePhase::DraggingNew => {
-                let dragged = RectPx::from_points(self.drag_origin_px, pt)
-                    .intersect(self.desktop.bounds_px);
+                let dragged =
+                    RectPx::from_points(self.drag_origin_px, pt).intersect(self.desktop.bounds_px);
                 if dragged.width() >= 4 && dragged.height() >= 4 {
                     self.selection_px = Some(dragged);
                     self.phase = CapturePhase::Selected;
@@ -321,7 +329,7 @@ impl CaptureSession {
         if self.selection_px.is_some() && !self.has_annotations {
             self.selection_px = None;
             self.phase = CapturePhase::HoverDetect;
-            self.refresh_hover_from_windows(self.cursor_px);
+            self.refresh_hover_from_windows(self.cursor_px, true);
             CaptureAction::Repaint
         } else if self.selection_px.is_none() {
             CaptureAction::CancelSession
@@ -335,6 +343,13 @@ impl CaptureSession {
         let Some(mut sel) = self.selection_px else {
             return CaptureAction::None;
         };
+        if sel.width() < 2
+            || sel.height() < 2
+            || sel.left + 2 > self.desktop.bounds_px.right
+            || sel.top + 2 > self.desktop.bounds_px.bottom
+        {
+            return CaptureAction::None;
+        }
         if resize_edge {
             sel.right = (sel.right + dx).clamp(sel.left + 2, self.desktop.bounds_px.right);
             sel.bottom = (sel.bottom + dy).clamp(sel.top + 2, self.desktop.bounds_px.bottom);
@@ -368,7 +383,7 @@ impl CaptureSession {
         };
         self.history_cursor = Some(next);
         let rc = self.recent_selections[next].intersect(self.desktop.bounds_px);
-        if !rc.is_empty() {
+        if rc.width() >= 2 && rc.height() >= 2 {
             self.selection_px = Some(rc);
             self.phase = CapturePhase::Selected;
             return CaptureAction::Repaint;
@@ -432,7 +447,10 @@ mod tests {
     fn test_click_locks_hover_rect_and_right_click_resets_then_cancels() {
         let mut s = make_session();
         s.on_mouse_move(PointPx::new(200, 200));
-        assert_eq!(s.current_hover_rect(), Some(RectPx::new(100, 100, 600, 500)));
+        assert_eq!(
+            s.current_hover_rect(),
+            Some(RectPx::new(100, 100, 600, 500))
+        );
 
         s.on_left_down(PointPx::new(200, 200), 8);
         s.on_left_up(PointPx::new(200, 200));
@@ -475,9 +493,15 @@ mod tests {
         let mut s = make_session();
         s.on_mouse_move(PointPx::new(200, 200));
         s.apply_uia_candidates(vec![RectPx::new(180, 180, 240, 220)]);
-        assert_eq!(s.current_hover_rect(), Some(RectPx::new(180, 180, 240, 220)));
+        assert_eq!(
+            s.current_hover_rect(),
+            Some(RectPx::new(180, 180, 240, 220))
+        );
         s.cycle_hover_depth(1);
-        assert_eq!(s.current_hover_rect(), Some(RectPx::new(100, 100, 600, 500)));
+        assert_eq!(
+            s.current_hover_rect(),
+            Some(RectPx::new(100, 100, 600, 500))
+        );
 
         s.select_current_monitor();
         assert_eq!(s.selection_px, Some(RectPx::new(0, 0, 1920, 1080)));
@@ -495,9 +519,15 @@ mod tests {
             ],
         );
         s.on_mouse_move(PointPx::new(150, 140));
-        assert_eq!(s.current_hover_rect(), Some(RectPx::new(120, 120, 200, 160)));
+        assert_eq!(
+            s.current_hover_rect(),
+            Some(RectPx::new(120, 120, 200, 160))
+        );
         s.cycle_hover_depth(1);
-        assert_eq!(s.current_hover_rect(), Some(RectPx::new(110, 110, 580, 180)));
+        assert_eq!(
+            s.current_hover_rect(),
+            Some(RectPx::new(110, 110, 580, 180))
+        );
 
         // 瞬间滑动到按钮 B 内部任意多点：零 IPC、绝不闪烁消失
         for pt in [
@@ -506,7 +536,10 @@ mod tests {
             PointPx::new(355, 155),
         ] {
             s.on_mouse_move(pt);
-            assert_eq!(s.current_hover_rect(), Some(RectPx::new(260, 120, 360, 160)));
+            assert_eq!(
+                s.current_hover_rect(),
+                Some(RectPx::new(260, 120, 360, 160))
+            );
             assert!(
                 !s.should_request_uia_drill(1, pt),
                 "已稳定命中精细控件时不应反复发后台钻取"

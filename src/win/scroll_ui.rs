@@ -2,7 +2,7 @@
 
 use crate::capture::capture_region_px;
 use crate::capture::scroll::{
-    merge_chunked_ocr_text, send_wheel_scroll_at, split_long_image_chunks, ScrollStitchConfig,
+    long_image_chunks, merge_chunked_ocr_text, send_wheel_scroll_at, ScrollStitchConfig,
     ScrollStitcher, StitchFrameOutcome,
 };
 use crate::config::{AppConfig, OcrEngineKind};
@@ -10,17 +10,17 @@ use crate::coords::{clamp_floating_rect, PointPx, RectPx};
 use crate::ocr::custom_vision::CustomVisionOcrBackend;
 use crate::ocr::winrt_ocr::WinRtOcrBackend;
 use crate::ocr::OcrBackend;
-use crate::translate::http::WinHttpTransport;
+use crate::translate::http::CurrentTransport;
 use crate::win::clipboard::{
     copy_image_to_clipboard, copy_text_to_clipboard, save_image_wic, show_save_image_dialog,
     BgraImage,
 };
+use crate::win::jobs::{Generation, OCR};
 use crate::win::{enumerate_virtual_desktop, to_wide_null, WM_APP_OCR_READY};
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::sync::{mpsc, Arc};
-use std::thread;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
@@ -54,7 +54,7 @@ pub enum ScrollSessionResult {
     Cancelled,
     CompletedCopied,
     CompletedSaved(PathBuf),
-    PinLongImage { image: BgraImage, pos: PointPx },
+    PinLongImage { image: Arc<BgraImage>, pos: PointPx },
 }
 
 enum ScrollPendingModal {
@@ -69,10 +69,12 @@ struct ScrollSessionState {
     recording: bool,
     no_change_streak: u32,
     ocr_busy: bool,
-    final_image: Option<BgraImage>,
+    final_image: Option<Arc<BgraImage>>,
+    jobs: Generation,
     result: ScrollSessionResult,
     pending_modal: Option<ScrollPendingModal>,
-    ocr_rx: Option<mpsc::Receiver<(usize, String)>>,
+    ocr_rx: Option<mpsc::Receiver<Vec<Option<String>>>>,
+    retry: Vec<Option<String>>,
     done: bool,
     cfg: AppConfig,
     ctrls: Vec<(i32, HWND)>,
@@ -83,10 +85,7 @@ thread_local! {
 }
 
 /// 启动滚动长截图控制浮窗（自动 + 手动双模兼容，支持负坐标副屏夹紧、高 DPI 缩放与异步分块 OCR）。
-pub fn run_scroll_capture_session(
-    region_px: RectPx,
-    cfg: &AppConfig,
-) -> ScrollSessionResult {
+pub fn run_scroll_capture_session(region_px: RectPx, cfg: &AppConfig) -> ScrollSessionResult {
     let mut stitcher = ScrollStitcher::new(ScrollStitchConfig {
         max_height_px: cfg.max_scroll_height_px.clamp(2_000, 30_000),
         ignore_right_scrollbar_px: 20,
@@ -112,9 +111,10 @@ pub fn run_scroll_capture_session(
     // 优先放在选区右侧；若贴近右缘则安全夹紧在当前显示器（含负坐标副屏）工作区内。
     let preferred_x = region_px.right + s(12);
     let panel_rc = if preferred_x + panel_w <= mon_bounds.right {
-        let top = region_px
-            .top
-            .clamp(mon_bounds.top + 8, (mon_bounds.bottom - panel_h - 8).max(mon_bounds.top));
+        let top = region_px.top.clamp(
+            mon_bounds.top + 8,
+            (mon_bounds.bottom - panel_h - 8).max(mon_bounds.top),
+        );
         RectPx::new(preferred_x, top, preferred_x + panel_w, top + panel_h)
     } else {
         clamp_floating_rect(region_px, panel_w, panel_h, s(10), mon_bounds)
@@ -160,30 +160,46 @@ pub fn run_scroll_capture_session(
 
         let font_name = to_wide_null("Microsoft YaHei UI");
         let hfont: HFONT = CreateFontW(
-            -s(14), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0,
+            -s(14),
+            0,
+            0,
+            0,
+            400,
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            5,
+            0,
             PCWSTR(font_name.as_ptr()),
         );
 
         let mut ctrls = Vec::new();
-        let mut add = |cls: &str, txt: &str, style: WINDOW_STYLE, x: i32, y: i32, w: i32, h: i32, id: i32| {
-            let cw = to_wide_null(cls);
-            let tw = to_wide_null(txt);
-            let ctrl = CreateWindowExW(
-                WINDOW_EX_STYLE(0),
-                PCWSTR(cw.as_ptr()),
-                PCWSTR(tw.as_ptr()),
-                WS_CHILD | WS_VISIBLE | style,
-                s(x), s(y), s(w), s(h),
-                hwnd,
-                HMENU(id as isize as *mut _),
-                hinst,
-                None,
-            )
-            .unwrap_or_default();
-            let _ = SendMessageW(ctrl, WM_SETFONT, WPARAM(hfont.0 as usize), LPARAM(1));
-            ctrls.push((id, ctrl));
-            ctrl
-        };
+        let mut add =
+            |cls: &str, txt: &str, style: WINDOW_STYLE, x: i32, y: i32, w: i32, h: i32, id: i32| {
+                let cw = to_wide_null(cls);
+                let tw = to_wide_null(txt);
+                let ctrl = CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    PCWSTR(cw.as_ptr()),
+                    PCWSTR(tw.as_ptr()),
+                    WS_CHILD | WS_VISIBLE | style,
+                    s(x),
+                    s(y),
+                    s(w),
+                    s(h),
+                    hwnd,
+                    HMENU(id as isize as *mut _),
+                    hinst,
+                    None,
+                )
+                .unwrap_or_default();
+                let _ = SendMessageW(ctrl, WM_SETFONT, WPARAM(hfont.0 as usize), LPARAM(1));
+                ctrls.push((id, ctrl));
+                ctrl
+            };
 
         add(
             "STATIC",
@@ -194,44 +210,82 @@ pub fn run_scroll_capture_session(
                 stitcher.total_height()
             ),
             WINDOW_STYLE(0),
-            14, 12, 244, 62,
+            14,
+            12,
+            244,
+            62,
             ID_LBL_STATUS,
         );
         add(
-            "BUTTON", "开启自动滚动",
+            "BUTTON",
+            "开启自动滚动",
             WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
-            14, 82, 118, 30, ID_BTN_AUTO,
+            14,
+            82,
+            118,
+            30,
+            ID_BTN_AUTO,
         );
         add(
-            "BUTTON", "停止并预览",
+            "BUTTON",
+            "停止并预览",
             WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
-            140, 82, 118, 30, ID_BTN_FINISH,
+            140,
+            82,
+            118,
+            30,
+            ID_BTN_FINISH,
         );
 
         let b_copy = add(
-            "BUTTON", "复制长图",
+            "BUTTON",
+            "复制长图",
             WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
-            14, 124, 118, 30, ID_BTN_COPY_IMG,
+            14,
+            124,
+            118,
+            30,
+            ID_BTN_COPY_IMG,
         );
         let b_save = add(
-            "BUTTON", "保存长图...",
+            "BUTTON",
+            "保存长图...",
             WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
-            140, 124, 118, 30, ID_BTN_SAVE_IMG,
+            140,
+            124,
+            118,
+            30,
+            ID_BTN_SAVE_IMG,
         );
         let b_pin = add(
-            "BUTTON", "转缩放贴图",
+            "BUTTON",
+            "转缩放贴图",
             WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
-            14, 162, 118, 30, ID_BTN_PIN_IMG,
+            14,
+            162,
+            118,
+            30,
+            ID_BTN_PIN_IMG,
         );
         let b_ocr = add(
-            "BUTTON", "分块提取全文",
+            "BUTTON",
+            ocr_button(cfg),
             WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
-            140, 162, 118, 30, ID_BTN_OCR_LONG,
+            140,
+            162,
+            118,
+            30,
+            ID_BTN_OCR_LONG,
         );
         add(
-            "BUTTON", "取消 (Esc)",
+            "BUTTON",
+            "取消 (Esc)",
             WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
-            14, 200, 244, 28, ID_BTN_CANCEL,
+            14,
+            200,
+            244,
+            28,
+            ID_BTN_CANCEL,
         );
 
         for b in [b_copy, b_save, b_pin, b_ocr] {
@@ -247,9 +301,11 @@ pub fn run_scroll_capture_session(
                 no_change_streak: 0,
                 ocr_busy: false,
                 final_image: None,
+                jobs: Generation::default(),
                 result: ScrollSessionResult::Cancelled,
                 pending_modal: None,
                 ocr_rx: None,
+                retry: Vec::new(),
                 done: false,
                 cfg: cfg.clone(),
                 ctrls,
@@ -283,18 +339,30 @@ pub fn run_scroll_capture_session(
                             (st.final_image.clone(), d)
                         });
                         if let Some(img) = img_opt {
-                            if let Some(path) = show_save_image_dialog(
-                                hwnd,
-                                def_dir.as_deref(),
-                                "LumiPin_Long.png",
-                            ) {
-                                if save_image_wic(&img, &path).is_ok() {
-                                    SCROLL_STATE.with(|c| {
-                                        if let Some(st) = c.borrow_mut().as_mut() {
-                                            st.result = ScrollSessionResult::CompletedSaved(path);
-                                            st.done = true;
-                                        }
-                                    });
+                            if let Some(path) =
+                                show_save_image_dialog(hwnd, def_dir.as_deref(), "LumiPin_Long.png")
+                            {
+                                match save_image_wic(&img, &path) {
+                                    Ok(()) => {
+                                        SCROLL_STATE.with(|c| {
+                                            if let Some(st) = c.borrow_mut().as_mut() {
+                                                st.result =
+                                                    ScrollSessionResult::CompletedSaved(path);
+                                                st.done = true;
+                                            }
+                                        });
+                                    }
+                                    Err(e) => {
+                                        SCROLL_STATE.with(|c| {
+                                            if let Some(st) = c.borrow_mut().as_mut() {
+                                                update_status_label(st, &format!("保存失败：{e}"));
+                                                st.pending_modal = Some(ScrollPendingModal::InfoBox {
+                                                    title: "长图保存失败".into(),
+                                                    body: format!("{e}\n已保留当前长图，请更换目录或重试。"),
+                                                });
+                                            }
+                                        });
+                                    }
                                 }
                             }
                         }
@@ -318,6 +386,9 @@ pub fn run_scroll_capture_session(
             }
             let r = GetMessageW(&mut msg, HWND::default(), 0, 0);
             if r.0 <= 0 {
+                if r.0 == 0 {
+                    windows::Win32::UI::WindowsAndMessaging::PostQuitMessage(msg.wParam.0 as i32);
+                }
                 break;
             }
             // 全局拦截本控制窗内任意子控件的 Esc / Space，解决焦点在按钮上无法按键盘停止滚屏的问题。
@@ -377,19 +448,29 @@ unsafe fn update_status_label(st: &ScrollSessionState, text: &str) {
 }
 
 unsafe fn finish_recording(hwnd: HWND, st: &mut ScrollSessionState) {
+    if !st.recording {
+        return;
+    }
     st.recording = false;
     st.auto_scroll = false;
     let _ = KillTimer(hwnd, TIMER_CAPTURE_TICK);
-    st.final_image = st.stitcher.finalize();
+    st.final_image = st.stitcher.take_final().map(Arc::new);
     let total_h = st.final_image.as_ref().map_or(0, |i| i.height);
     let total_w = st.final_image.as_ref().map_or(0, |i| i.width);
     update_status_label(
         st,
-        &format!("拼接完成！总尺寸：{total_w} × {total_h} px\n请选择复制、保存、转贴图或分块提取文字"),
+        &format!(
+            "拼接完成！总尺寸：{total_w} × {total_h} px\n请选择复制、保存、转贴图或分块提取文字"
+        ),
     );
     let _ = EnableWindow(find_scroll_ctrl(&st.ctrls, ID_BTN_AUTO), false);
     let _ = EnableWindow(find_scroll_ctrl(&st.ctrls, ID_BTN_FINISH), false);
-    for id in [ID_BTN_COPY_IMG, ID_BTN_SAVE_IMG, ID_BTN_PIN_IMG, ID_BTN_OCR_LONG] {
+    for id in [
+        ID_BTN_COPY_IMG,
+        ID_BTN_SAVE_IMG,
+        ID_BTN_PIN_IMG,
+        ID_BTN_OCR_LONG,
+    ] {
         let _ = EnableWindow(find_scroll_ctrl(&st.ctrls, id), st.final_image.is_some());
     }
 }
@@ -418,6 +499,40 @@ unsafe fn send_non_hijacking_auto_scroll(ctrl_hwnd: HWND, region_px: RectPx) {
     let _ = SetCursorPos(orig_cur.x, orig_cur.y);
 }
 
+fn ocr_button(cfg: &AppConfig) -> &'static str {
+    if cfg.ocr_engine == OcrEngineKind::WinRt {
+        "本机分块提取"
+    } else {
+        "自定义 OCR 提取"
+    }
+}
+fn complete_ocr(
+    n: usize,
+    failed: usize,
+    text: &str,
+    copy: impl FnOnce(&str) -> Result<(), String>,
+) -> Result<String, String> {
+    if failed != 0 {
+        return Err(format!(
+            "共 {n} 块，{failed} 块识别失败。剪贴板保持不变，请重试。"
+        ));
+    }
+    if text.trim().is_empty() {
+        return Err("未检测到文字".into());
+    }
+    copy(text)?;
+    Ok(format!(
+        "已合并 {n} 块并复制全文，共 {} 字",
+        text.chars().count()
+    ))
+}
+#[test]
+fn incomplete_ocr_never_reports_success() {
+    assert!(complete_ocr(3, 1, "partial", |_| panic!()).is_err());
+    assert!(complete_ocr(2, 0, " ", |_| panic!()).is_err());
+    assert!(complete_ocr(1, 0, "ok", |_| Err("busy".into())).is_err());
+    assert!(complete_ocr(1, 0, "ok", |_| Ok(())).is_ok());
+}
 unsafe extern "system" fn scroll_ctrl_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -427,7 +542,7 @@ unsafe extern "system" fn scroll_ctrl_wnd_proc(
     match msg {
         WM_TIMER if wparam.0 == TIMER_CAPTURE_TICK => {
             SCROLL_STATE.with(|cell| {
-                let mut guard = cell.borrow_mut();
+                let Ok(mut guard)=cell.try_borrow_mut() else{return};
                 let Some(st) = guard.as_mut() else {
                     return;
                 };
@@ -493,24 +608,43 @@ unsafe extern "system" fn scroll_ctrl_wnd_proc(
         }
         WM_APP_OCR_READY => {
             SCROLL_STATE.with(|cell| {
-                let mut guard = cell.borrow_mut();
+                let Ok(mut guard) = cell.try_borrow_mut() else {
+                    return;
+                };
                 let Some(st) = guard.as_mut() else {
                     return;
                 };
+                if st.done {
+                    return;
+                }
                 st.ocr_busy = false;
                 let btn = find_scroll_ctrl(&st.ctrls, ID_BTN_OCR_LONG);
-                let w = to_wide_null("分块提取全文");
+                let w = to_wide_null(ocr_button(&st.cfg));
                 let _ = SetWindowTextW(btn, PCWSTR(w.as_ptr()));
                 let _ = EnableWindow(btn, true);
                 if let Some(rx) = st.ocr_rx.take() {
-                    if let Ok((chunk_cnt, merged)) = rx.try_recv() {
-                        let _ = copy_text_to_clipboard(&merged);
+                    if let Ok(parts) = rx.try_recv() {
+                        let n = parts.len();
+                        let failed = parts.iter().filter(|p| p.is_none()).count();
+                        let merged = if failed == 0 {
+                            st.retry.clear();
+                            merge_chunked_ocr_text(&parts.into_iter().flatten().collect::<Vec<_>>())
+                        } else {
+                            st.retry = parts;
+                            let _ =
+                                SetWindowTextW(btn, PCWSTR(to_wide_null("重试失败分块").as_ptr()));
+                            String::new()
+                        };
+                        let result =
+                            complete_ocr(n, failed, &merged, |s| copy_text_to_clipboard(hwnd, s));
                         st.pending_modal = Some(ScrollPendingModal::InfoBox {
-                            title: "长图分块 OCR 完成".to_string(),
-                            body: format!(
-                                "已分 {chunk_cnt} 块识别并去重合并（共 {} 字符），全文已复制到剪贴板！",
-                                merged.chars().count()
-                            ),
+                            title: if result.is_ok() {
+                                "长图识别完成"
+                            } else {
+                                "未复制长图文字"
+                            }
+                            .into(),
+                            body: result.unwrap_or_else(|e| e),
                         });
                     }
                 }
@@ -520,7 +654,9 @@ unsafe extern "system" fn scroll_ctrl_wnd_proc(
         WM_COMMAND => {
             let cmd = (wparam.0 & 0xFFFF) as i32;
             SCROLL_STATE.with(|cell| {
-                let mut guard = cell.borrow_mut();
+                let Ok(mut guard) = cell.try_borrow_mut() else {
+                    return;
+                };
                 let Some(st) = guard.as_mut() else {
                     return;
                 };
@@ -545,7 +681,10 @@ unsafe extern "system" fn scroll_ctrl_wnd_proc(
                     }
                     ID_BTN_COPY_IMG => {
                         if let Some(ref img) = st.final_image {
-                            let _ = copy_image_to_clipboard(img);
+                            if let Err(e) = copy_image_to_clipboard(hwnd, img) {
+                                update_status_label(st, &e);
+                                return;
+                            }
                             st.result = ScrollSessionResult::CompletedCopied;
                             st.done = true;
                         }
@@ -579,34 +718,56 @@ unsafe extern "system" fn scroll_ctrl_wnd_proc(
                             st.ocr_rx = Some(rx);
                             let notify = hwnd.0 as isize;
                             // 后台线程执行分块 OCR（避开 UI 线程 STA 阻塞与网络卡顿）。
-                            thread::spawn(move || {
-                                let chunks = split_long_image_chunks(&img, 2400, 140);
+                            let ticket = st.jobs.next();
+                            let prior = st.retry.clone();
+                            if let Err(e) = OCR.latest(&ticket.clone(), move || {
+                                let chunks = long_image_chunks(&img, 2400, 140);
                                 let mut pieces = Vec::new();
-                                for part in &chunks {
+                                for (index, part) in chunks.enumerate() {
+                                    if !ticket.valid() {
+                                        return;
+                                    }
+                                    if let Some(Some(s)) = prior.get(index) {
+                                        pieces.push(Some(s.clone()));
+                                        continue;
+                                    }
+                                    let Ok(part) = part else {
+                                        pieces.push(None);
+                                        continue;
+                                    };
                                     let res = match cfg.ocr_engine {
                                         OcrEngineKind::WinRt => {
-                                            WinRtOcrBackend.recognize(part, &cfg.source_lang)
+                                            WinRtOcrBackend.recognize(&part, &cfg.source_lang)
                                         }
                                         kind => CustomVisionOcrBackend::new(
                                             kind,
                                             cfg.vision_ocr_api.clone(),
-                                            Arc::new(WinHttpTransport),
+                                            Arc::new(CurrentTransport(ticket.clone())),
                                         )
-                                        .recognize(part, &cfg.source_lang),
+                                        .recognize(&part, &cfg.source_lang),
                                     };
-                                    if let Ok(doc) = res {
-                                        pieces.push(doc.full_text());
-                                    }
+                                    pieces.push(res.ok().map(|doc| doc.full_text()));
                                 }
-                                let merged = merge_chunked_ocr_text(&pieces);
-                                let _ = tx.send((chunks.len(), merged));
+                                if !ticket.valid() {
+                                    return;
+                                }
+                                let _ = tx.send(pieces);
                                 let _ = PostMessageW(
                                     HWND(notify as *mut c_void),
                                     WM_APP_OCR_READY,
                                     WPARAM(0),
                                     LPARAM(0),
                                 );
-                            });
+                            }) {
+                                st.ocr_busy = false;
+                                st.ocr_rx = None;
+                                let _ = EnableWindow(btn, true);
+                                let _ = SetWindowTextW(
+                                    btn,
+                                    PCWSTR(to_wide_null(ocr_button(&st.cfg)).as_ptr()),
+                                );
+                                update_status_label(st, &e);
+                            }
                         }
                     }
                     ID_BTN_CANCEL => {
@@ -620,7 +781,11 @@ unsafe extern "system" fn scroll_ctrl_wnd_proc(
         }
         WM_CLOSE => {
             SCROLL_STATE.with(|cell| {
-                if let Some(ref mut st) = *cell.borrow_mut() {
+                let Ok(mut guard) = cell.try_borrow_mut() else {
+                    let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+                    return;
+                };
+                if let Some(st) = guard.as_mut() {
                     st.result = ScrollSessionResult::Cancelled;
                     st.done = true;
                 }

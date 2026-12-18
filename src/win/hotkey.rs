@@ -46,8 +46,8 @@ pub fn parse_hotkey(spec: &str) -> Result<(u32, u32), String> {
     }
 
     let key = vk.ok_or_else(|| format!("热键缺少主键: {spec}"))?;
-    let is_single_allowed = key == VK_SNAPSHOT.0 as u32
-        || (VK_F1.0 as u32..=VK_F12.0 as u32).contains(&key);
+    let is_single_allowed =
+        key == VK_SNAPSHOT.0 as u32 || (VK_F1.0 as u32..=VK_F12.0 as u32).contains(&key);
     if mods == 0 && !is_single_allowed {
         return Err("全局热键至少需要包含一个修饰键（或使用 F1–F12 / PrintScreen）".to_string());
     }
@@ -155,6 +155,72 @@ where
     }
 }
 
+/// 先校验整组并释放所有变更项，允许两项或三项互换。
+pub fn apply_hotkeys(
+    old: [&str; 3],
+    new: [&str; 3],
+    mut apply: impl FnMut(i32, Option<&str>) -> Result<(), String>,
+) -> Result<(), String> {
+    let ids = [HOTKEY_ID_CAPTURE, HOTKEY_ID_PIN, HOTKEY_ID_TOGGLE_PINS];
+    let parsed = [
+        parse_hotkey(new[0])?,
+        parse_hotkey(new[1])?,
+        parse_hotkey(new[2])?,
+    ];
+    let mut changed = Vec::new();
+    for i in 0..3 {
+        if parsed[..i].contains(&parsed[i]) {
+            return Err(format!("热键重复 {}", new[i]));
+        }
+        if old[i] != new[i] {
+            changed.push(i);
+        }
+    }
+    for &i in &changed {
+        apply(ids[i], None)?;
+    }
+    for &i in &changed {
+        if let Err(mut err) = apply(ids[i], Some(new[i])) {
+            for &j in &changed {
+                let _ = apply(ids[j], None);
+            }
+            for &j in &changed {
+                if let Err(e) = apply(ids[j], Some(old[j])) {
+                    err.push_str(&format!("，恢复失败 {e}"))
+                }
+            }
+            return Err(err);
+        }
+    }
+    Ok(())
+}
+#[test]
+fn swap_hotkeys_and_rollback() {
+    let old = ["Ctrl+1", "Ctrl+2", "Ctrl+3"];
+    let mut slots = std::collections::HashMap::from([
+        (HOTKEY_ID_CAPTURE, old[0].to_owned()),
+        (HOTKEY_ID_PIN, old[1].to_owned()),
+        (HOTKEY_ID_TOGGLE_PINS, old[2].to_owned()),
+    ]);
+    let swapped = [old[1], old[0], old[2]];
+    let mut apply = |id, spec: Option<&str>| {
+        if let Some(s) = spec {
+            if s == "Ctrl+9" || slots.values().any(|v| v == s) {
+                return Err("占用".into());
+            }
+            slots.insert(id, s.to_owned());
+        } else {
+            slots.remove(&id);
+        }
+        Ok(())
+    };
+    apply_hotkeys(old, swapped, &mut apply).unwrap();
+    assert!(apply_hotkeys(swapped, ["Ctrl+5", "Ctrl+9", old[2]], &mut apply).is_err());
+    assert!(apply_hotkeys(swapped, ["Ctrl+5", "ctrl+5", old[2]], &mut apply).is_err());
+    assert_eq!(slots[&HOTKEY_ID_CAPTURE], swapped[0]);
+    assert_eq!(slots[&HOTKEY_ID_PIN], swapped[1]);
+}
+
 /// 注销全局热键。
 pub fn unregister_global_hotkey(hwnd: HWND, id: i32) {
     unsafe {
@@ -215,15 +281,8 @@ pub fn is_auto_start_enabled() -> bool {
         {
             return false;
         }
-        let exists = RegQueryValueExW(
-            hkey,
-            PCWSTR(name_w.as_ptr()),
-            None,
-            None,
-            None,
-            None,
-        )
-        .is_ok();
+        let exists =
+            RegQueryValueExW(hkey, PCWSTR(name_w.as_ptr()), None, None, None, None).is_ok();
         let _ = RegCloseKey(hkey);
         exists
     }

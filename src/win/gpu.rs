@@ -13,8 +13,8 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_UNIT_MODE_DIPS,
 };
 use windows::Win32::Graphics::Direct3D::{
-    D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_10_0,
-    D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
+    D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_10_0, D3D_FEATURE_LEVEL_10_1,
+    D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
 };
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION,
@@ -26,8 +26,8 @@ use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, DWRITE_FACTORY_TYPE_SHARED,
 };
 use windows::Win32::Graphics::Dwm::{
-    DwmSetWindowAttribute, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE,
-    DWMWA_WINDOW_CORNER_PREFERENCE, DWMSBT_TRANSIENTWINDOW, DWMWCP_ROUND, DWMWCP_ROUNDSMALL,
+    DwmSetWindowAttribute, DWMSBT_TRANSIENTWINDOW, DWMWA_SYSTEMBACKDROP_TYPE,
+    DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DWMWCP_ROUNDSMALL,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
@@ -55,8 +55,8 @@ pub struct SharedGpu {
 pub struct WindowRenderSurface {
     pub dc: ID2D1DeviceContext,
     pub swap_chain: IDXGISwapChain1,
-    pub target_bitmap: ID2D1Bitmap1,
-    pub dcomp_target: IDCompositionTarget,
+    pub target_bitmap: Option<ID2D1Bitmap1>,
+    pub dcomp_target: Option<IDCompositionTarget>,
     pub dcomp_visual: IDCompositionVisual,
     pub width_px: u32,
     pub height_px: u32,
@@ -195,8 +195,8 @@ impl SharedGpu {
             Ok(WindowRenderSurface {
                 dc,
                 swap_chain,
-                target_bitmap,
-                dcomp_target,
+                target_bitmap: Some(target_bitmap),
+                dcomp_target: Some(dcomp_target),
                 dcomp_visual,
                 width_px: w,
                 height_px: h,
@@ -212,11 +212,19 @@ impl SharedGpu {
         height: u32,
         bgra: &[u8],
     ) -> Result<ID2D1Bitmap1, String> {
-        let expected = (width as usize)
-            .checked_mul(height as usize)
-            .and_then(|n| n.checked_mul(4))
-            .ok_or_else(|| "位图尺寸溢出".to_string())?;
-        if bgra.len() < expected || width == 0 || height == 0 {
+        Self::upload_rows(dc, width, height, width, bgra)
+    }
+    /// 复用虚拟桌面的行距，避免每块显示器再裁剪一份像素。
+    pub(crate) fn upload_rows(
+        dc: &ID2D1DeviceContext,
+        width: u32,
+        height: u32,
+        stride: u32,
+        bgra: &[u8],
+    ) -> Result<ID2D1Bitmap1, String> {
+        let pitch = stride.checked_mul(4).ok_or("位图行距溢出")?;
+        let expected = height.saturating_sub(1) as u64 * pitch as u64 + width as u64 * 4;
+        if (bgra.len() as u64) < expected || width == 0 || height == 0 || stride < width {
             return Err("BGRA 位图缓冲区尺寸不合法".to_string());
         }
         let props = D2D1_BITMAP_PROPERTIES1 {
@@ -233,13 +241,16 @@ impl SharedGpu {
             dc.CreateBitmap(
                 D2D_SIZE_U { width, height },
                 Some(bgra.as_ptr() as *const c_void),
-                width * 4,
+                pitch,
                 &props,
             )
             .map_err(|e| format!("CreateBitmap 失败: {e}"))
         }
     }
 
+    pub fn device_lost(&self) -> bool {
+        unsafe { self.d3d_device.GetDeviceRemovedReason().is_err() }
+    }
     /// 修剪 DXGI 显存缓存与进程工作集，促使其回落至温态低占用基线。
     pub fn trim_memory(&self) {
         unsafe {
@@ -257,37 +268,52 @@ impl WindowRenderSurface {
         let w = width_px.max(1);
         let h = height_px.max(1);
         let safe_dpi = dpi.max(96.0);
-        if self.width_px == w && self.height_px == h && (self.dpi - safe_dpi).abs() < 0.1 {
-            return Ok(());
-        }
+        let same = self.width_px == w && self.height_px == h;
         unsafe {
+            if same && self.target_bitmap.is_some() {
+                if self.dpi != safe_dpi {
+                    self.dc.SetDpi(safe_dpi, safe_dpi);
+                    self.dpi = safe_dpi;
+                }
+                return Ok(());
+            }
             self.dc.SetTarget(None);
-            // 释放旧目标位图引用，确保 ResizeBuffers 成功。
-            let placeholder = create_dummy_placeholder_target(&self.dc)?;
-            self.target_bitmap = placeholder;
-            self.swap_chain
-                .ResizeBuffers(
+            self.target_bitmap = None;
+            if !same {
+                if let Err(e) = self.swap_chain.ResizeBuffers(
                     2,
                     w,
                     h,
                     DXGI_FORMAT_B8G8R8A8_UNORM,
                     DXGI_SWAP_CHAIN_FLAG(0),
-                )
-                .map_err(|e| format!("ResizeBuffers 失败: {e}"))?;
+                ) {
+                    self.target_bitmap = Some(bind_swap_chain_target(
+                        &self.dc,
+                        &self.swap_chain,
+                        self.dpi,
+                    )?);
+                    return Err(format!("窗口尺寸调整失败 {e}"));
+                }
+                self.width_px = w;
+                self.height_px = h;
+            }
             self.dc.SetDpi(safe_dpi, safe_dpi);
-            self.target_bitmap = bind_swap_chain_target(&self.dc, &self.swap_chain, safe_dpi)?;
-            self.width_px = w;
-            self.height_px = h;
             self.dpi = safe_dpi;
+            self.target_bitmap = Some(bind_swap_chain_target(
+                &self.dc,
+                &self.swap_chain,
+                safe_dpi,
+            )?);
         }
         Ok(())
     }
-
-    /// 提交当前帧并同步 DComposition。
-    pub fn present(&self, gpu: &SharedGpu) {
+    /// 视觉树已在创建时提交，更新交换链内容无需再次提交整棵树。
+    pub fn present(&self, _gpu: &SharedGpu) -> Result<(), String> {
         unsafe {
-            let _ = self.swap_chain.Present(1, windows::Win32::Graphics::Dxgi::DXGI_PRESENT(0));
-            let _ = gpu.dcomp_device.Commit();
+            self.swap_chain
+                .Present(1, windows::Win32::Graphics::Dxgi::DXGI_PRESENT(0))
+                .ok()
+                .map_err(|e| format!("图形呈现失败 {e}"))
         }
     }
 }
@@ -315,30 +341,6 @@ unsafe fn bind_swap_chain_target(
         .map_err(|e| format!("CreateBitmapFromDxgiSurface 失败: {e}"))?;
     dc.SetTarget(&bmp);
     Ok(bmp)
-}
-
-unsafe fn create_dummy_placeholder_target(dc: &ID2D1DeviceContext) -> Result<ID2D1Bitmap1, String> {
-    let props = D2D1_BITMAP_PROPERTIES1 {
-        pixelFormat: D2D1_PIXEL_FORMAT {
-            format: DXGI_FORMAT_B8G8R8A8_UNORM,
-            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-        },
-        dpiX: 96.0,
-        dpiY: 96.0,
-        bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
-        ..Default::default()
-    };
-    let pixel = [0u8; 4];
-    dc.CreateBitmap(
-        D2D_SIZE_U {
-            width: 1,
-            height: 1,
-        },
-        Some(pixel.as_ptr() as *const c_void),
-        4,
-        &props,
-    )
-    .map_err(|e| format!("占位位图创建失败: {e}"))
 }
 
 /// 对无边框工具窗口启用 Win11 原生浅色模式 + DWM Acrylic 亚克力磨砂 + 原生圆角（与 Lumina 风格统一）。

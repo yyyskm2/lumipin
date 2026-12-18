@@ -78,6 +78,10 @@ impl ScrollStitcher {
         }
         let Some(ref prev) = self.last_frame else {
             self.width = frame.width;
+            self.config.max_height_px = self
+                .config
+                .max_height_px
+                .min(512 * 1024 * 1024 / frame.width.max(1) / 4);
             self.body_height = frame.height.min(self.config.max_height_px);
             let row_bytes = (frame.width as usize) * 4;
             self.body_pixels = frame.pixels[..row_bytes * (self.body_height as usize)].to_vec();
@@ -100,10 +104,10 @@ impl ScrollStitcher {
         // 1. 逐行差分，判断无变化或提取固定顶栏/底栏。
         let mut row_changed = vec![false; h];
         let mut changed_count = 0usize;
-        for y in 0..h {
+        for (y, changed) in row_changed.iter_mut().enumerate() {
             let sad = compare_row_sad(prev, y, &frame, y, active_w, 2);
             if sad > 3.5 {
-                row_changed[y] = true;
+                *changed = true;
                 changed_count += 1;
             }
         }
@@ -142,13 +146,15 @@ impl ScrollStitcher {
         }
 
         // 2. 在有效动态带内搜索位移（若上一帧底栏刚收缩，prev 的旧静止底带仍与新帧顶部匹配）。
-        let prev_search_bottom = if self.frame_count > 1 && footer_h < self.fixed_footer_h as usize {
+        let prev_search_bottom = if self.frame_count > 1 && footer_h < self.fixed_footer_h as usize
+        {
             h.saturating_sub(self.fixed_footer_h as usize)
         } else {
             dyn_bottom
         };
         let match_bottom = prev_search_bottom.min(dyn_bottom);
-        let Some(delta_y) = find_vertical_scroll_delta(prev, &frame, dyn_top, match_bottom, active_w)
+        let Some(delta_y) =
+            find_vertical_scroll_delta(prev, &frame, dyn_top, match_bottom, active_w)
         else {
             return StitchFrameOutcome::ScrolledTooFast;
         };
@@ -159,7 +165,8 @@ impl ScrollStitcher {
             self.fixed_footer_h = footer_h as u32;
             if footer_h > 0 && (self.body_height as usize) > footer_h {
                 self.body_height -= footer_h as u32;
-                self.body_pixels.truncate(row_bytes * (self.body_height as usize));
+                self.body_pixels
+                    .truncate(row_bytes * (self.body_height as usize));
             }
         } else {
             // 若后续帧探测到的固定底栏缩小（例如首帧底部偶发静态留白），将原先多裁的 [h-old..h-new) 行补回 body，
@@ -197,6 +204,16 @@ impl ScrollStitcher {
             let src_start_y = dyn_bottom - delta_y;
             let src_byte_start = src_start_y * row_bytes;
             let src_byte_end = (src_start_y + append_rows) * row_bytes;
+            let growth = (src_byte_end - src_byte_start)
+                .max(self.body_pixels.len() / 4)
+                .min(remaining * row_bytes);
+            if self.body_pixels.len() + src_byte_end - src_byte_start > self.body_pixels.capacity()
+                && self.body_pixels.try_reserve_exact(growth).is_err()
+            {
+                return StitchFrameOutcome::ReachedHeightLimit {
+                    total_height: self.total_height(),
+                };
+            }
             self.body_pixels
                 .extend_from_slice(&frame.pixels[src_byte_start..src_byte_end]);
             self.body_height += append_rows as u32;
@@ -219,11 +236,28 @@ impl ScrollStitcher {
     }
 
     /// 结束滚屏并输出完整无损长图（精准保留首帧顶栏与末帧底栏）。
+    pub fn take_final(&mut self) -> Option<BgraImage> {
+        if self.width == 0 || self.total_height() == 0 {
+            return None;
+        }
+        let height = self.total_height();
+        self.last_frame = None;
+        let mut pixels = std::mem::take(&mut self.body_pixels);
+        pixels.append(&mut self.latest_footer_pixels);
+        let width = self.width;
+        *self = Self::new(self.config);
+        Some(BgraImage {
+            width,
+            height,
+            pixels,
+        })
+    }
     pub fn finalize(&self) -> Option<BgraImage> {
         if self.width == 0 || self.total_height() == 0 {
             return None;
         }
-        let mut pixels = Vec::with_capacity(self.body_pixels.len() + self.latest_footer_pixels.len());
+        let mut pixels =
+            Vec::with_capacity(self.body_pixels.len() + self.latest_footer_pixels.len());
         pixels.extend_from_slice(&self.body_pixels);
         pixels.extend_from_slice(&self.latest_footer_pixels);
         Some(BgraImage {
@@ -317,23 +351,17 @@ fn find_vertical_scroll_delta(
         let mut cnt = 0usize;
         let mut r = 0usize;
         while r < overlap_h {
-            full_sad += compare_row_sad(
-                prev,
-                dyn_top + delta + r,
-                curr,
-                dyn_top + r,
-                active_w,
-                2,
-            );
+            full_sad += compare_row_sad(prev, dyn_top + delta + r, curr, dyn_top + r, active_w, 2);
             cnt += 1;
             r += row_step;
         }
         let mean_sad = full_sad / cnt.max(1) as f32;
         let ncc = compute_overlap_ncc(prev, curr, dyn_top, delta, overlap_h, active_w);
-        if mean_sad <= 14.0 && ncc >= 0.78 {
-            if best_verified.is_none_or(|(_, prev_sad)| mean_sad < prev_sad) {
-                best_verified = Some((delta, mean_sad));
-            }
+        if mean_sad <= 14.0
+            && ncc >= 0.78
+            && best_verified.is_none_or(|(_, prev_sad)| mean_sad < prev_sad)
+        {
+            best_verified = Some((delta, mean_sad));
         }
     }
 
@@ -364,10 +392,12 @@ fn compute_overlap_ncc(
         while x < active_w {
             let ia = (ya * wa + x) * 4;
             let ib = (yb * wb + x) * 4;
-            sa += (prev.pixels[ia] as f64 + prev.pixels[ia + 1] as f64 + prev.pixels[ia + 2] as f64)
-                / 3.0;
-            sb += (curr.pixels[ib] as f64 + curr.pixels[ib + 1] as f64 + curr.pixels[ib + 2] as f64)
-                / 3.0;
+            sa +=
+                (prev.pixels[ia] as f64 + prev.pixels[ia + 1] as f64 + prev.pixels[ia + 2] as f64)
+                    / 3.0;
+            sb +=
+                (curr.pixels[ib] as f64 + curr.pixels[ib + 1] as f64 + curr.pixels[ib + 2] as f64)
+                    / 3.0;
             n += 1;
             x += x_step;
         }
@@ -390,16 +420,14 @@ fn compute_overlap_ncc(
         while x < active_w {
             let ia = (ya * wa + x) * 4;
             let ib = (yb * wb + x) * 4;
-            let va = (prev.pixels[ia] as f64
-                + prev.pixels[ia + 1] as f64
-                + prev.pixels[ia + 2] as f64)
-                / 3.0
-                - ma;
-            let vb = (curr.pixels[ib] as f64
-                + curr.pixels[ib + 1] as f64
-                + curr.pixels[ib + 2] as f64)
-                / 3.0
-                - mb;
+            let va =
+                (prev.pixels[ia] as f64 + prev.pixels[ia + 1] as f64 + prev.pixels[ia + 2] as f64)
+                    / 3.0
+                    - ma;
+            let vb =
+                (curr.pixels[ib] as f64 + curr.pixels[ib + 1] as f64 + curr.pixels[ib + 2] as f64)
+                    / 3.0
+                    - mb;
             num += va * vb;
             da2 += va * va;
             db2 += vb * vb;
@@ -423,23 +451,36 @@ pub fn split_long_image_chunks(
     chunk_max_h: u32,
     overlap_px: u32,
 ) -> Vec<BgraImage> {
-    if image.height <= chunk_max_h {
-        return vec![image.clone()];
-    }
-    let step = chunk_max_h.saturating_sub(overlap_px).max(64);
-    let mut chunks = Vec::new();
-    let mut y = 0u32;
-    while y < image.height {
-        let end = (y + chunk_max_h).min(image.height);
-        if let Ok(part) = image.crop(RectPx::new(0, y as i32, image.width as i32, end as i32)) {
-            chunks.push(part);
+    long_image_chunks(image, chunk_max_h, overlap_px)
+        .filter_map(Result::ok)
+        .map(|i| i.into_owned())
+        .collect()
+}
+
+/// 逐块裁剪，当前块识别完成后立即释放，单块直接借用底图。
+pub fn long_image_chunks(
+    image: &BgraImage,
+    max_h: u32,
+    overlap: u32,
+) -> impl Iterator<Item = Result<std::borrow::Cow<'_, BgraImage>, String>> {
+    let mut y = 0;
+    let max_h = max_h.max(1);
+    let step = max_h.saturating_sub(overlap).max(1);
+    std::iter::from_fn(move || {
+        if y >= image.height {
+            return None;
         }
-        if end >= image.height {
-            break;
-        }
-        y += step;
-    }
-    chunks
+        let start = y;
+        let end = y.saturating_add(max_h).min(image.height);
+        y = if end == image.height { end } else { y + step };
+        Some(if end - start == image.height {
+            Ok(std::borrow::Cow::Borrowed(image))
+        } else {
+            image
+                .crop(RectPx::new(0, start as i32, image.width as i32, end as i32))
+                .map(std::borrow::Cow::Owned)
+        })
+    })
 }
 
 /// 将分块 OCR 提取的文本按重叠边界行去重并拼接为干净全文。
@@ -540,8 +581,7 @@ mod tests {
         for row in 0..dyn_h {
             let src = ((scroll_y + row) as usize) * row_bytes;
             let dst = ((header_h + row) as usize) * row_bytes;
-            frame.pixels[dst..dst + row_bytes]
-                .copy_from_slice(&page.pixels[src..src + row_bytes]);
+            frame.pixels[dst..dst + row_bytes].copy_from_slice(&page.pixels[src..src + row_bytes]);
         }
         for y in (view_h - footer_h)..view_h {
             for x in 0..w {

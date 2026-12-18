@@ -177,7 +177,7 @@ impl MultilineTextInput {
     }
 
     pub fn start_ime(&mut self) {
-        self.delete_selection();
+        // 仅在确认候选后替换选区，取消组词保留原文。
         self.ime_composing = true;
         self.ime_comp_str.clear();
     }

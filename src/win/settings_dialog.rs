@@ -4,15 +4,15 @@ use crate::config::{
     resolve_default_save_dir, AppConfig, CustomApiConfig, OcrEngineKind, TranslateEngineKind,
 };
 use crate::coords::PointPx;
-use crate::translate::http::WinHttpTransport;
+use crate::translate::http::CurrentTransport;
 use crate::translate::openai_compat::test_openai_connection;
 use crate::translate::{SOURCE_LANGUAGES, TARGET_LANGUAGES};
 use crate::win::hotkey::parse_hotkey;
+use crate::win::jobs::{Generation, TRANSLATE};
 use crate::win::{enumerate_virtual_desktop, to_wide_null, WM_APP_TRANSLATE_READY};
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::sync::{mpsc, Arc};
-use std::thread;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
@@ -61,7 +61,7 @@ const ID_BTN_EXIT_APP: i32 = 1092;
 /// 设置窗口交互结果。
 #[derive(Debug, Clone)]
 pub enum SettingsDialogOutcome {
-    Saved(AppConfig),
+    Saved(Box<AppConfig>),
     Cancelled,
     ExitApp,
 }
@@ -77,6 +77,7 @@ struct DialogState {
     outcome: SettingsDialogOutcome,
     done: bool,
     testing_api: bool,
+    jobs: Generation,
     test_rx: Option<mpsc::Receiver<Result<String, String>>>,
     pending_box: Option<PendingBox>,
     controls: Vec<(i32, HWND)>,
@@ -107,7 +108,11 @@ pub fn show_settings_dialog(
     }
     let desktop = enumerate_virtual_desktop();
     let mon = desktop.monitor_at(PointPx::new(cur.x, cur.y)).copied();
-    let dpi_scale = mon.map_or(1.0, |m| m.scale_factor());
+    let dpi_scale = mon.map_or(1.0, |m| {
+        m.scale_factor()
+            .min(m.work_area_px.width() as f32 / 624.)
+            .min(m.work_area_px.height() as f32 / 684.)
+    });
     let s = |v: i32| ((v as f32) * dpi_scale).round() as i32;
     let win_w = s(624);
     let win_h = s(684);
@@ -180,6 +185,7 @@ pub fn show_settings_dialog(
                 outcome: SettingsDialogOutcome::Cancelled,
                 done: false,
                 testing_api: false,
+                jobs: Generation::default(),
                 test_rx: None,
                 pending_box: None,
                 controls,
@@ -190,9 +196,8 @@ pub fn show_settings_dialog(
         let mut msg = MSG::default();
         loop {
             // 在外层循环无 RefCell 借用时安全弹窗，杜绝模态重入 panic。
-            let pbox = DIALOG_STATE.with(|c| {
-                c.borrow_mut().as_mut().and_then(|st| st.pending_box.take())
-            });
+            let pbox =
+                DIALOG_STATE.with(|c| c.borrow_mut().as_mut().and_then(|st| st.pending_box.take()));
             if let Some(b) = pbox {
                 show_msg_box(hwnd, &b.title, &b.body, b.is_err);
             }
@@ -203,6 +208,9 @@ pub fn show_settings_dialog(
             }
             let r = GetMessageW(&mut msg, HWND::default(), 0, 0);
             if r.0 <= 0 {
+                if r.0 == 0 {
+                    windows::Win32::UI::WindowsAndMessaging::PostQuitMessage(msg.wParam.0 as i32);
+                }
                 break;
             }
             if !IsDialogMessageW(hwnd, &msg).as_bool() {
@@ -274,44 +282,116 @@ unsafe fn build_settings_controls(
     let mut y = 16;
     let label = |y: i32, x: i32, w: i32, t: &str, ctrls: &mut Vec<(i32, HWND)>| {
         add_ctrl(
-            hwnd, hinst, hfont, dpi_scale, "STATIC", t, WINDOW_STYLE(0),
-            x, y + 3, w, 22, 0, ctrls,
+            hwnd,
+            hinst,
+            hfont,
+            dpi_scale,
+            "STATIC",
+            t,
+            WINDOW_STYLE(0),
+            x,
+            y + 3,
+            w,
+            22,
+            0,
+            ctrls,
         );
     };
 
-    label(y, 20, 560, "【常规与全局热键（默认对齐 PixPin）】", controls);
+    label(
+        y,
+        20,
+        560,
+        "【常规与全局热键（默认对齐 PixPin）】",
+        controls,
+    );
     y += 28;
     label(y, 20, 88, "截屏热键：", controls);
     add_ctrl(
-        hwnd, hinst, hfont, dpi_scale, "EDIT", &cfg.hotkey_capture,
+        hwnd,
+        hinst,
+        hfont,
+        dpi_scale,
+        "EDIT",
+        &cfg.hotkey_capture,
         WS_BORDER | WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
-        108, y, 100, 24, ID_EDIT_HK_CAP, controls,
+        108,
+        y,
+        100,
+        24,
+        ID_EDIT_HK_CAP,
+        controls,
     );
     label(y, 224, 88, "贴图热键：", controls);
     add_ctrl(
-        hwnd, hinst, hfont, dpi_scale, "EDIT", &cfg.hotkey_pin,
+        hwnd,
+        hinst,
+        hfont,
+        dpi_scale,
+        "EDIT",
+        &cfg.hotkey_pin,
         WS_BORDER | WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
-        312, y, 100, 24, ID_EDIT_HK_PIN, controls,
+        312,
+        y,
+        100,
+        24,
+        ID_EDIT_HK_PIN,
+        controls,
     );
     label(y, 424, 70, "显隐贴图：", controls);
     add_ctrl(
-        hwnd, hinst, hfont, dpi_scale, "EDIT", &cfg.hotkey_toggle_pins,
+        hwnd,
+        hinst,
+        hfont,
+        dpi_scale,
+        "EDIT",
+        &cfg.hotkey_toggle_pins,
         WS_BORDER | WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
-        494, y, 96, 24, ID_EDIT_HK_TOGGLE, controls,
+        494,
+        y,
+        96,
+        24,
+        ID_EDIT_HK_TOGGLE,
+        controls,
     );
 
     y += 32;
     let chk_auto = add_ctrl(
-        hwnd, hinst, hfont, dpi_scale, "BUTTON", "登录 Windows 时开机自启（普通用户权限）",
+        hwnd,
+        hinst,
+        hfont,
+        dpi_scale,
+        "BUTTON",
+        "登录 Windows 时开机自启（普通用户权限）",
         WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
-        20, y, 290, 24, ID_CHK_AUTOSTART, controls,
+        20,
+        y,
+        290,
+        24,
+        ID_CHK_AUTOSTART,
+        controls,
     );
-    let _ = SendMessageW(chk_auto, BM_SETCHECK, WPARAM(usize::from(cfg.auto_start)), LPARAM(0));
+    let _ = SendMessageW(
+        chk_auto,
+        BM_SETCHECK,
+        WPARAM(usize::from(cfg.auto_start)),
+        LPARAM(0),
+    );
 
     let chk_pre_ocr = add_ctrl(
-        hwnd, hinst, hfont, dpi_scale, "BUTTON", "贴图后台自动本地离线预 OCR（支撑直接划词）",
+        hwnd,
+        hinst,
+        hfont,
+        dpi_scale,
+        "BUTTON",
+        "贴图后台自动本地离线预 OCR（支撑直接划词）",
         WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
-        315, y, 280, 24, ID_CHK_PIN_LOCAL_OCR, controls,
+        315,
+        y,
+        280,
+        24,
+        ID_CHK_PIN_LOCAL_OCR,
+        controls,
     );
     let _ = SendMessageW(
         chk_pre_ocr,
@@ -326,9 +406,19 @@ unsafe fn build_settings_controls(
         .to_string_lossy()
         .to_string();
     add_ctrl(
-        hwnd, hinst, hfont, dpi_scale, "EDIT", &default_dir_str,
+        hwnd,
+        hinst,
+        hfont,
+        dpi_scale,
+        "EDIT",
+        &default_dir_str,
         WS_BORDER | WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
-        108, y, 480, 24, ID_EDIT_SAVE_DIR, controls,
+        108,
+        y,
+        480,
+        24,
+        ID_EDIT_SAVE_DIR,
+        controls,
     );
 
     y += 38;
@@ -336,14 +426,29 @@ unsafe fn build_settings_controls(
     y += 28;
     label(y, 20, 88, "源语言：", controls);
     let cmb_src = add_ctrl(
-        hwnd, hinst, hfont, dpi_scale, "COMBOBOX", "",
+        hwnd,
+        hinst,
+        hfont,
+        dpi_scale,
+        "COMBOBOX",
+        "",
         WS_TABSTOP | WS_VSCROLL | WINDOW_STYLE(CBS_DROPDOWNLIST as u32),
-        108, y, 160, 220, ID_CMB_SRC_LANG, controls,
+        108,
+        y,
+        160,
+        220,
+        ID_CMB_SRC_LANG,
+        controls,
     );
     let mut src_idx = 0usize;
     for (i, (code, name)) in SOURCE_LANGUAGES.iter().enumerate() {
         let w = to_wide_null(name);
-        let _ = SendMessageW(cmb_src, CB_ADDSTRING, WPARAM(0), LPARAM(w.as_ptr() as isize));
+        let _ = SendMessageW(
+            cmb_src,
+            CB_ADDSTRING,
+            WPARAM(0),
+            LPARAM(w.as_ptr() as isize),
+        );
         if cfg.source_lang.eq_ignore_ascii_case(code) {
             src_idx = i;
         }
@@ -352,14 +457,29 @@ unsafe fn build_settings_controls(
 
     label(y, 300, 88, "目标语言：", controls);
     let cmb_dst = add_ctrl(
-        hwnd, hinst, hfont, dpi_scale, "COMBOBOX", "",
+        hwnd,
+        hinst,
+        hfont,
+        dpi_scale,
+        "COMBOBOX",
+        "",
         WS_TABSTOP | WS_VSCROLL | WINDOW_STYLE(CBS_DROPDOWNLIST as u32),
-        390, y, 180, 220, ID_CMB_DST_LANG, controls,
+        390,
+        y,
+        180,
+        220,
+        ID_CMB_DST_LANG,
+        controls,
     );
     let mut dst_idx = 0usize;
     for (i, (code, name)) in TARGET_LANGUAGES.iter().enumerate() {
         let w = to_wide_null(name);
-        let _ = SendMessageW(cmb_dst, CB_ADDSTRING, WPARAM(0), LPARAM(w.as_ptr() as isize));
+        let _ = SendMessageW(
+            cmb_dst,
+            CB_ADDSTRING,
+            WPARAM(0),
+            LPARAM(w.as_ptr() as isize),
+        );
         if cfg.target_lang.eq_ignore_ascii_case(code) {
             dst_idx = i;
         }
@@ -367,13 +487,29 @@ unsafe fn build_settings_controls(
     let _ = SendMessageW(cmb_dst, CB_SETCURSEL, WPARAM(dst_idx), LPARAM(0));
 
     y += 40;
-    label(y, 20, 560, "【OCR 文字识别引擎（默认零配置 Win11 离线 OCR，可切自定义视觉接口）】", controls);
+    label(
+        y,
+        20,
+        560,
+        "【OCR 文字识别引擎（默认零配置 Win11 离线 OCR，可切自定义视觉接口）】",
+        controls,
+    );
     y += 28;
     label(y, 20, 88, "主动引擎：", controls);
     let cmb_ocr = add_ctrl(
-        hwnd, hinst, hfont, dpi_scale, "COMBOBOX", "",
+        hwnd,
+        hinst,
+        hfont,
+        dpi_scale,
+        "COMBOBOX",
+        "",
         WS_TABSTOP | WS_VSCROLL | WINDOW_STYLE(CBS_DROPDOWNLIST as u32),
-        108, y, 360, 140, ID_CMB_OCR_ENGINE, controls,
+        108,
+        y,
+        360,
+        140,
+        ID_CMB_OCR_ENGINE,
+        controls,
     );
     for lbl in [
         "Windows 11 系统离线 OCR（免费免配置，推荐）",
@@ -381,7 +517,12 @@ unsafe fn build_settings_controls(
         "自定义轻量 JSON HTTP OCR 服务（RapidOCR/Umi-OCR）",
     ] {
         let w = to_wide_null(lbl);
-        let _ = SendMessageW(cmb_ocr, CB_ADDSTRING, WPARAM(0), LPARAM(w.as_ptr() as isize));
+        let _ = SendMessageW(
+            cmb_ocr,
+            CB_ADDSTRING,
+            WPARAM(0),
+            LPARAM(w.as_ptr() as isize),
+        );
     }
     let ocr_idx = match cfg.ocr_engine {
         OcrEngineKind::WinRt => 0,
@@ -393,32 +534,78 @@ unsafe fn build_settings_controls(
     y += 32;
     label(y, 20, 88, "OCR 地址：", controls);
     add_ctrl(
-        hwnd, hinst, hfont, dpi_scale, "EDIT", &cfg.vision_ocr_api.base_url,
+        hwnd,
+        hinst,
+        hfont,
+        dpi_scale,
+        "EDIT",
+        &cfg.vision_ocr_api.base_url,
         WS_BORDER | WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
-        108, y, 480, 24, ID_EDIT_OCR_URL, controls,
+        108,
+        y,
+        480,
+        24,
+        ID_EDIT_OCR_URL,
+        controls,
     );
     y += 30;
     label(y, 20, 88, "OCR 模型：", controls);
     add_ctrl(
-        hwnd, hinst, hfont, dpi_scale, "EDIT", &cfg.vision_ocr_api.model,
+        hwnd,
+        hinst,
+        hfont,
+        dpi_scale,
+        "EDIT",
+        &cfg.vision_ocr_api.model,
         WS_BORDER | WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
-        108, y, 180, 24, ID_EDIT_OCR_MODEL, controls,
+        108,
+        y,
+        180,
+        24,
+        ID_EDIT_OCR_MODEL,
+        controls,
     );
     label(y, 300, 74, "API Key：", controls);
     add_ctrl(
-        hwnd, hinst, hfont, dpi_scale, "EDIT", &cfg.vision_ocr_api.api_key,
+        hwnd,
+        hinst,
+        hfont,
+        dpi_scale,
+        "EDIT",
+        &cfg.vision_ocr_api.api_key,
         WS_BORDER | WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32 | ES_PASSWORD as u32),
-        374, y, 214, 24, ID_EDIT_OCR_KEY, controls,
+        374,
+        y,
+        214,
+        24,
+        ID_EDIT_OCR_KEY,
+        controls,
     );
 
     y += 40;
-    label(y, 20, 560, "【原位截图翻译引擎（支持零配置免费多源 & 高精度大模型合批）】", controls);
+    label(
+        y,
+        20,
+        560,
+        "【原位截图翻译引擎（支持零配置免费多源 & 高精度大模型合批）】",
+        controls,
+    );
     y += 28;
     label(y, 20, 88, "翻译引擎：", controls);
     let cmb_tr = add_ctrl(
-        hwnd, hinst, hfont, dpi_scale, "COMBOBOX", "",
+        hwnd,
+        hinst,
+        hfont,
+        dpi_scale,
+        "COMBOBOX",
+        "",
         WS_TABSTOP | WS_VSCROLL | WINDOW_STYLE(CBS_DROPDOWNLIST as u32),
-        108, y, 270, 120, ID_CMB_TRANS_ENGINE, controls,
+        108,
+        y,
+        270,
+        120,
+        ID_CMB_TRANS_ENGINE,
+        controls,
     );
     for lbl in [
         "免配置免费多源（Bing/Google/有道）",
@@ -434,9 +621,19 @@ unsafe fn build_settings_controls(
     let _ = SendMessageW(cmb_tr, CB_SETCURSEL, WPARAM(tr_idx), LPARAM(0));
 
     let chk_fb = add_ctrl(
-        hwnd, hinst, hfont, dpi_scale, "BUTTON", "失败自动回退免费源",
+        hwnd,
+        hinst,
+        hfont,
+        dpi_scale,
+        "BUTTON",
+        "失败自动回退免费源",
         WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
-        392, y, 196, 24, ID_CHK_FALLBACK_FREE, controls,
+        392,
+        y,
+        196,
+        24,
+        ID_CHK_FALLBACK_FREE,
+        controls,
     );
     let _ = SendMessageW(
         chk_fb,
@@ -448,46 +645,116 @@ unsafe fn build_settings_controls(
     y += 32;
     label(y, 20, 88, "Base URL：", controls);
     add_ctrl(
-        hwnd, hinst, hfont, dpi_scale, "EDIT", &cfg.translate_api.base_url,
+        hwnd,
+        hinst,
+        hfont,
+        dpi_scale,
+        "EDIT",
+        &cfg.translate_api.base_url,
         WS_BORDER | WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
-        108, y, 480, 24, ID_EDIT_TRANS_URL, controls,
+        108,
+        y,
+        480,
+        24,
+        ID_EDIT_TRANS_URL,
+        controls,
     );
     y += 30;
     label(y, 20, 88, "Model：", controls);
     add_ctrl(
-        hwnd, hinst, hfont, dpi_scale, "EDIT", &cfg.translate_api.model,
+        hwnd,
+        hinst,
+        hfont,
+        dpi_scale,
+        "EDIT",
+        &cfg.translate_api.model,
         WS_BORDER | WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
-        108, y, 180, 24, ID_EDIT_TRANS_MODEL, controls,
+        108,
+        y,
+        180,
+        24,
+        ID_EDIT_TRANS_MODEL,
+        controls,
     );
     label(y, 300, 74, "API Key：", controls);
     add_ctrl(
-        hwnd, hinst, hfont, dpi_scale, "EDIT", &cfg.translate_api.api_key,
+        hwnd,
+        hinst,
+        hfont,
+        dpi_scale,
+        "EDIT",
+        &cfg.translate_api.api_key,
         WS_BORDER | WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32 | ES_PASSWORD as u32),
-        374, y, 214, 24, ID_EDIT_TRANS_KEY, controls,
+        374,
+        y,
+        214,
+        24,
+        ID_EDIT_TRANS_KEY,
+        controls,
     );
 
     y += 34;
     add_ctrl(
-        hwnd, hinst, hfont, dpi_scale, "BUTTON", "测试翻译 API 连通性",
+        hwnd,
+        hinst,
+        hfont,
+        dpi_scale,
+        "BUTTON",
+        "测试翻译 API 连通性",
         WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
-        108, y, 174, 28, ID_BTN_TEST_TRANS, controls,
+        108,
+        y,
+        174,
+        28,
+        ID_BTN_TEST_TRANS,
+        controls,
     );
 
     y += 50;
     add_ctrl(
-        hwnd, hinst, hfont, dpi_scale, "BUTTON", "退出 LumiPin 后台",
+        hwnd,
+        hinst,
+        hfont,
+        dpi_scale,
+        "BUTTON",
+        "退出 LumiPin 后台",
         WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
-        20, y, 148, 32, ID_BTN_EXIT_APP, controls,
+        20,
+        y,
+        148,
+        32,
+        ID_BTN_EXIT_APP,
+        controls,
     );
     add_ctrl(
-        hwnd, hinst, hfont, dpi_scale, "BUTTON", "保存并生效",
+        hwnd,
+        hinst,
+        hfont,
+        dpi_scale,
+        "BUTTON",
+        "保存并生效",
         WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
-        380, y, 100, 32, ID_BTN_SAVE, controls,
+        380,
+        y,
+        100,
+        32,
+        ID_BTN_SAVE,
+        controls,
     );
     add_ctrl(
-        hwnd, hinst, hfont, dpi_scale, "BUTTON", "取消",
+        hwnd,
+        hinst,
+        hfont,
+        dpi_scale,
+        "BUTTON",
+        "取消",
         WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
-        492, y, 96, 32, ID_BTN_CANCEL, controls,
+        492,
+        y,
+        96,
+        32,
+        ID_BTN_CANCEL,
+        controls,
     );
 }
 
@@ -518,7 +785,11 @@ unsafe fn get_checkbox(ctrls: &[(i32, HWND)], id: i32) -> bool {
 unsafe fn get_combobox_idx(ctrls: &[(i32, HWND)], id: i32) -> usize {
     let h = find_ctrl(ctrls, id);
     let idx = SendMessageW(h, CB_GETCURSEL, WPARAM(0), LPARAM(0)).0;
-    if idx < 0 { 0 } else { idx as usize }
+    if idx < 0 {
+        0
+    } else {
+        idx as usize
+    }
 }
 
 unsafe fn show_msg_box(owner: HWND, title: &str, body: &str, is_err: bool) {
@@ -528,7 +799,12 @@ unsafe fn show_msg_box(owner: HWND, title: &str, body: &str, is_err: bool) {
         owner,
         PCWSTR(b.as_ptr()),
         PCWSTR(t.as_ptr()),
-        MB_OK | if is_err { MB_ICONERROR } else { MB_ICONINFORMATION },
+        MB_OK
+            | if is_err {
+                MB_ICONERROR
+            } else {
+                MB_ICONINFORMATION
+            },
     );
 }
 
@@ -612,8 +888,10 @@ unsafe extern "system" fn settings_wnd_proc(
                         st.test_rx = Some(rx);
                         let notify = hwnd.0 as isize;
                         // 后台线程执行连通性测试，彻底不阻塞 UI 主线程。
-                        thread::spawn(move || {
-                            let res = test_openai_connection(&api, Arc::new(WinHttpTransport));
+                        let ticket = st.jobs.next();
+                        if let Err(e) = TRANSLATE.latest(&ticket.clone(), move || {
+                            let res =
+                                test_openai_connection(&api, Arc::new(CurrentTransport(ticket)));
                             let _ = tx.send(res);
                             let _ = PostMessageW(
                                 HWND(notify as *mut c_void),
@@ -621,7 +899,20 @@ unsafe extern "system" fn settings_wnd_proc(
                                 WPARAM(0),
                                 LPARAM(0),
                             );
-                        });
+                        }) {
+                            st.testing_api = false;
+                            st.test_rx = None;
+                            let _ = EnableWindow(btn, true);
+                            let _ = SetWindowTextW(
+                                btn,
+                                PCWSTR(to_wide_null("测试翻译 API 连通性").as_ptr()),
+                            );
+                            st.pending_box = Some(PendingBox {
+                                title: "测试未开始".into(),
+                                body: e,
+                                is_err: true,
+                            });
+                        }
                     });
                     return LRESULT(0);
                 }
@@ -691,12 +982,10 @@ unsafe extern "system" fn settings_wnd_proc(
                             };
                         cfg.translate_fallback_to_free =
                             get_checkbox(&st.controls, ID_CHK_FALLBACK_FREE);
-                        cfg.translate_api.base_url =
-                            get_ctrl_text(&st.controls, ID_EDIT_TRANS_URL);
-                        cfg.translate_api.model =
-                            get_ctrl_text(&st.controls, ID_EDIT_TRANS_MODEL);
+                        cfg.translate_api.base_url = get_ctrl_text(&st.controls, ID_EDIT_TRANS_URL);
+                        cfg.translate_api.model = get_ctrl_text(&st.controls, ID_EDIT_TRANS_MODEL);
                         cfg.translate_api.api_key = get_ctrl_text(&st.controls, ID_EDIT_TRANS_KEY);
-                        st.outcome = SettingsDialogOutcome::Saved(cfg);
+                        st.outcome = SettingsDialogOutcome::Saved(Box::new(cfg));
                         st.done = true;
                     });
                     return LRESULT(0);

@@ -8,6 +8,7 @@ use crate::ocr::{OcrBackend, OcrDocument};
 use crate::win::clipboard::BgraImage;
 use crate::win::gpu::{rgba, SharedGpu};
 use crate::win::to_wide_null;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use windows::core::PCWSTR;
 use windows::Win32::Graphics::Direct2D::Common::{
@@ -98,7 +99,7 @@ impl PinTransform {
 
     /// 将贴图窗口客户区局部像素点反变换回原始底图坐标（支持任意缩放/旋转/翻转）。
     pub fn view_to_base_px(self, vx: f32, vy: f32, orig_w: u32, orig_h: u32) -> (f32, f32) {
-        let s = self.scale.max(MIN_PIN_SCALE);
+        let s = self.scale.max(f32::EPSILON);
         let (ow, oh) = self.oriented_size(orig_w, orig_h);
         let owf = ow.max(1) as f32;
         let ohf = oh.max(1) as f32;
@@ -143,8 +144,8 @@ pub enum PinHitZone {
 #[derive(Debug, Clone)]
 pub struct PinDocument {
     pub id: PinId,
-    pub base_image: BgraImage,
-    pub display_image: BgraImage,
+    pub base_image: Arc<BgraImage>,
+    pub display_image: Arc<BgraImage>,
     pub annotations: AnnotationDoc,
     pub transform: PinTransform,
     pub screen_pos_px: PointPx,
@@ -158,19 +159,25 @@ pub struct PinDocument {
 
 impl PinDocument {
     pub fn new(id: PinId, base_image: BgraImage, screen_pos_px: PointPx) -> Self {
-        let display_image = if base_image.width > MAX_GPU_TEXTURE_DIM
-            || base_image.height > MAX_GPU_TEXTURE_DIM
-        {
-            base_image.downscale_to_max_dim(MAX_GPU_TEXTURE_DIM)
-        } else {
-            base_image.clone()
-        };
+        Self::from_shared(id, Arc::new(base_image), screen_pos_px)
+    }
+    pub fn from_shared(id: PinId, base_image: Arc<BgraImage>, screen_pos_px: PointPx) -> Self {
+        let display_image =
+            if base_image.width > MAX_GPU_TEXTURE_DIM || base_image.height > MAX_GPU_TEXTURE_DIM {
+                Arc::new(base_image.downscale_to_max_dim(MAX_GPU_TEXTURE_DIM))
+            } else {
+                base_image.clone()
+            };
+        let initial = Self::scale_limit(&base_image).min(1.);
         Self {
             id,
             base_image,
             display_image,
             annotations: AnnotationDoc::new(),
-            transform: PinTransform::default(),
+            transform: PinTransform {
+                scale: initial,
+                ..Default::default()
+            },
             screen_pos_px,
             ocr_doc: None,
             translated_blocks: Vec::new(),
@@ -181,6 +188,35 @@ impl PinDocument {
         }
     }
 
+    /// 将交换链限制在 8192 像素、约 1600 万像素以内，原图导出不受影响。
+    fn scale_limit(img: &BgraImage) -> f32 {
+        let edge = img.width.max(img.height).max(1) as f32;
+        let area = img.width.max(1) as f32 * img.height.max(1) as f32;
+        MAX_PIN_SCALE
+            .min(8192. / edge)
+            .min((16_777_216. / area).sqrt())
+    }
+    pub fn constrain_scale(&mut self) {
+        let limit = Self::scale_limit(&self.base_image);
+        let min = MIN_PIN_SCALE
+            .min(320. / self.base_image.width.max(self.base_image.height).max(1) as f32);
+        self.transform.scale = self.transform.scale.clamp(min, limit);
+    }
+    pub fn fit_work_area(&mut self, wa: RectPx) {
+        let (w, h) = self
+            .transform
+            .oriented_size(self.base_image.width, self.base_image.height);
+        self.transform.scale = self
+            .transform
+            .scale
+            .min(wa.width() as f32 / w.max(1) as f32)
+            .min(wa.height() as f32 / h.max(1) as f32);
+        self.constrain_scale();
+        let (w, h) = self.window_pixel_size();
+        let p = self.screen_pos_px;
+        let r = RectPx::new(p.x, p.y, p.x + w as i32, p.y + h as i32).clamp_within(wa);
+        self.screen_pos_px = PointPx::new(r.left, r.top);
+    }
     /// 计算当前贴图窗口应呈现的像素宽高（统一以 `base_image` 物理坐标系为基准，折叠态返回 76×76 缩略方块）。
     pub fn window_pixel_size(&self) -> (u32, u32) {
         if self.transform.collapsed {
@@ -189,8 +225,12 @@ impl PinDocument {
         let (ow, oh) = self
             .transform
             .oriented_size(self.base_image.width, self.base_image.height);
-        let w = ((ow as f32) * self.transform.scale).round().max(32.0) as u32;
-        let h = ((oh as f32) * self.transform.scale).round().max(32.0) as u32;
+        let s = self
+            .transform
+            .scale
+            .min(Self::scale_limit(&self.base_image));
+        let w = ((ow as f32) * s).round().max(32.0) as u32;
+        let h = ((oh as f32) * s).round().max(32.0) as u32;
         (w, h)
     }
 
@@ -205,15 +245,16 @@ impl PinDocument {
         if alt_down {
             return PinHitZone::DragWindow;
         }
-        let (bx, by) = self.transform.view_to_base_px(
-            vx,
-            vy,
-            self.base_image.width,
-            self.base_image.height,
-        );
+        let (bx, by) =
+            self.transform
+                .view_to_base_px(vx, vy, self.base_image.width, self.base_image.height);
         let pt = PointPx::new(bx.round() as i32, by.round() as i32);
         if self.show_translated && !self.translated_blocks.is_empty() {
-            if self.translated_blocks.iter().any(|b| b.rect_px.contains(pt)) {
+            if self
+                .translated_blocks
+                .iter()
+                .any(|b| b.rect_px.contains(pt))
+            {
                 return PinHitZone::SelectText;
             }
         } else if let Some(ref ocr) = self.ocr_doc {
@@ -229,18 +270,12 @@ impl PinDocument {
         self.selected_ocr_lines.clear();
         self.selected_translated_blocks.clear();
 
-        let (bx0, by0) = self.transform.view_to_base_px(
-            vx0,
-            vy0,
-            self.base_image.width,
-            self.base_image.height,
-        );
-        let (bx1, by1) = self.transform.view_to_base_px(
-            vx1,
-            vy1,
-            self.base_image.width,
-            self.base_image.height,
-        );
+        let (bx0, by0) =
+            self.transform
+                .view_to_base_px(vx0, vy0, self.base_image.width, self.base_image.height);
+        let (bx1, by1) =
+            self.transform
+                .view_to_base_px(vx1, vy1, self.base_image.width, self.base_image.height);
         let sel = RectPx::new(
             bx0.min(bx1).floor() as i32,
             by0.min(by1).floor() as i32,
@@ -277,7 +312,11 @@ impl PinDocument {
                 .map(|b| b.translated_text.as_str())
                 .collect::<Vec<_>>()
                 .join("\n");
-            return if joined.is_empty() { None } else { Some(joined) };
+            return if joined.is_empty() {
+                None
+            } else {
+                Some(joined)
+            };
         }
         if !self.selected_ocr_lines.is_empty() {
             if let Some(ref ocr) = self.ocr_doc {
@@ -288,7 +327,11 @@ impl PinDocument {
                     .map(|l| l.text.as_str())
                     .collect::<Vec<_>>()
                     .join("\n");
-                return if joined.is_empty() { None } else { Some(joined) };
+                return if joined.is_empty() {
+                    None
+                } else {
+                    Some(joined)
+                };
             }
         }
         None
@@ -310,7 +353,10 @@ impl PinDocument {
         if !backend.is_local_offline() {
             return Ok(false);
         }
-        let doc = backend.recognize(&self.base_image, "auto")?;
+        let doc = backend.recognize(
+            &self.annotations.recognition_image(&self.base_image),
+            "auto",
+        )?;
         self.ocr_doc = Some(doc);
         Ok(true)
     }
@@ -320,6 +366,7 @@ impl PinDocument {
 #[derive(Debug, Clone)]
 pub struct PinHistoryEntry {
     pub png_bytes: Vec<u8>,
+    pending: Option<(PinId, Option<Arc<BgraImage>>)>,
     pub screen_pos_px: PointPx,
     pub closed_at: Instant,
 }
@@ -338,11 +385,56 @@ impl ClosedPinHistory {
         }
         self.entries.push(PinHistoryEntry {
             png_bytes,
+            pending: None,
             screen_pos_px,
             closed_at: Instant::now(),
         });
+        self.limit_bytes();
     }
-
+    fn limit_bytes(&mut self) {
+        while self
+            .entries
+            .iter()
+            .map(|e| {
+                e.png_bytes.len()
+                    + e.pending
+                        .as_ref()
+                        .and_then(|(_, img)| img.as_ref())
+                        .map_or(0, |img| img.pixels.len())
+            })
+            .sum::<usize>()
+            > 96 * 1024 * 1024
+        {
+            self.entries.remove(0);
+        }
+    }
+    fn remember(&mut self, id: PinId, img: Arc<BgraImage>, pos: PointPx) {
+        self.push(Vec::new(), pos);
+        if let Some(last) = self.entries.last_mut() {
+            last.pending = Some((id, (img.pixels.len() <= 96 * 1024 * 1024).then_some(img)));
+        }
+        self.limit_bytes();
+    }
+    fn compression_failed(&mut self, id: PinId) {
+        self.entries
+            .retain(|e| !matches!(e.pending,Some((key,None)) if key==id));
+    }
+    fn compressed(&mut self, id: PinId, bytes: Vec<u8>) {
+        if let Some(entry) = self
+            .entries
+            .iter_mut()
+            .find(|e| e.pending.as_ref().is_some_and(|(key, _)| *key == id))
+        {
+            if bytes.len() > 96 * 1024 * 1024 {
+                self.entries
+                    .retain(|e| !matches!(e.pending,Some((key,_)) if key==id));
+                return;
+            }
+            entry.pending = None;
+            entry.png_bytes = bytes;
+            self.limit_bytes();
+        }
+    }
     pub fn pop_latest(&mut self) -> Option<PinHistoryEntry> {
         self.prune_expired(Duration::from_secs(CLOSED_HISTORY_TTL_SECS));
         self.entries.pop()
@@ -350,7 +442,8 @@ impl ClosedPinHistory {
 
     pub fn prune_expired(&mut self, ttl: Duration) {
         let now = Instant::now();
-        self.entries.retain(|e| now.duration_since(e.closed_at) <= ttl);
+        self.entries
+            .retain(|e| now.duration_since(e.closed_at) <= ttl);
     }
 
     pub fn len(&self) -> usize {
@@ -475,8 +568,8 @@ pub fn render_text_card_image(gpu: &SharedGpu, text: &str) -> Result<BgraImage, 
         * 14
         + 40)
         .clamp(220, 640);
-    let est_h = ((line_count as u32 + (clipped.chars().count() as u32 / 36)) * 24 + 36)
-        .clamp(72, 560);
+    let est_h =
+        ((line_count as u32 + (clipped.chars().count() as u32 / 36)) * 24 + 36).clamp(72, 560);
 
     render_card_via_d2d(gpu, est_w, est_h, |dc, dwrite| unsafe {
         let bg = rgba(250, 252, 255, 1.0);
@@ -556,7 +649,15 @@ where
             ..Default::default()
         };
         let target: ID2D1Bitmap1 = dc
-            .CreateBitmap(D2D_SIZE_U { width: w, height: h }, None, 0, &props)
+            .CreateBitmap(
+                D2D_SIZE_U {
+                    width: w,
+                    height: h,
+                },
+                None,
+                0,
+                &props,
+            )
             .map_err(|e| format!("创建卡片目标位图失败: {e}"))?;
         dc.SetTarget(&target);
         dc.BeginDraw();
@@ -577,7 +678,15 @@ where
             ..Default::default()
         };
         let stage: ID2D1Bitmap1 = dc
-            .CreateBitmap(D2D_SIZE_U { width: w, height: h }, None, 0, &stage_props)
+            .CreateBitmap(
+                D2D_SIZE_U {
+                    width: w,
+                    height: h,
+                },
+                None,
+                0,
+                &stage_props,
+            )
             .map_err(|e| format!("创建卡片回读位图失败: {e}"))?;
         stage
             .CopyFromBitmap(None, &target, None)
@@ -666,14 +775,14 @@ mod tests {
         let cloud = FakeCloudOcr {
             calls: Arc::clone(&cloud_calls),
         };
-        assert_eq!(doc.run_background_pre_ocr(&cloud).unwrap(), false);
+        assert!(!doc.run_background_pre_ocr(&cloud).unwrap());
         assert_eq!(
             cloud_calls.load(Ordering::SeqCst),
             0,
             "严禁贴图后台自动预 OCR 静默上传云端 API"
         );
 
-        assert_eq!(doc.run_background_pre_ocr(&FakeLocalOcr).unwrap(), true);
+        assert!(doc.run_background_pre_ocr(&FakeLocalOcr).unwrap());
         assert!(doc.ocr_doc.is_some());
     }
 
@@ -730,6 +839,26 @@ mod tests {
     }
 
     #[test]
+    fn long_pin_fits_and_shares_pixels() {
+        let mut doc = PinDocument::new(
+            PinId(2),
+            BgraImage::new_solid(8, 30000, 0, 1, 2, 255),
+            PointPx::new(100, 200),
+        );
+        doc.fit_work_area(RectPx::new(-1920, 0, 0, 1080));
+        assert_eq!(doc.window_pixel_size().1, 1080);
+        assert!(doc.screen_pos_px.x < 0);
+        doc.transform.scale = 5.;
+        doc.constrain_scale();
+        assert!(doc.window_pixel_size().1 <= 8192);
+        let small = PinDocument::new(
+            PinId(3),
+            BgraImage::new_solid(32, 32, 0, 1, 2, 255),
+            PointPx::new(0, 0),
+        );
+        assert!(Arc::ptr_eq(&small.base_image, &small.display_image));
+    }
+    #[test]
     fn test_downscaled_pin_uses_unified_base_coordinate_space() {
         // 模拟超长图降采样：base_image=400x200, display_image=200x100，窗口与划词都应与 base_image 一致
         let mut doc = PinDocument::new(
@@ -737,7 +866,7 @@ mod tests {
             BgraImage::new_solid(400, 200, 255, 255, 255, 255),
             PointPx::new(0, 0),
         );
-        doc.display_image = BgraImage::new_solid(200, 100, 255, 255, 255, 255);
+        doc.display_image = BgraImage::new_solid(200, 100, 255, 255, 255, 255).into();
         assert_eq!(doc.window_pixel_size(), (400, 200));
     }
 }

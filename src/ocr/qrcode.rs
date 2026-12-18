@@ -48,7 +48,12 @@ pub fn detect_qr_codes(image: &BgraImage) -> Vec<QrDetection> {
         }
         let is_url = trimmed.starts_with("http://") || trimmed.starts_with("https://");
         results.push(QrDetection {
-            rect_px: RectPx::new(l.max(0), t.max(0), r.min(image.width as i32), b.min(image.height as i32)),
+            rect_px: RectPx::new(
+                l.max(0),
+                t.max(0),
+                r.min(image.width as i32),
+                b.min(image.height as i32),
+            ),
             content: trimmed,
             is_url,
         });

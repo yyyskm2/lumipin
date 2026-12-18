@@ -6,8 +6,8 @@ use crate::win::gpu::{rgba, SharedGpu};
 use crate::win::to_wide_null;
 use windows::core::PCWSTR;
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED,
-    D2D1_FIGURE_END_CLOSED, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U,
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED,
+    D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
     ID2D1Bitmap1, ID2D1DeviceContext, ID2D1Factory, ID2D1Factory1, ID2D1StrokeStyle,
@@ -19,10 +19,9 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_STROKE_STYLE_PROPERTIES, D2D1_UNIT_MODE_PIXELS,
 };
 use windows::Win32::Graphics::DirectWrite::{
-    IDWriteFactory, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-    DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_NATURAL,
-    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER,
-    DWRITE_TEXT_ALIGNMENT_LEADING,
+    IDWriteFactory, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_BOLD,
+    DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 
@@ -66,26 +65,42 @@ pub fn draw_annotations_d2d_layered(
 
     if has_eraser {
         if let Some((cw, ch)) = canvas_size_px {
-            if cw > 0 && ch > 0 && cw <= 8192 && ch <= 8192 {
-                if let Some(layer_bmp) =
-                    render_annotations_to_transparent_layer(gpu, cw, ch, doc, preview_item)
-                {
-                    unsafe {
-                        let dst = D2D_RECT_F {
-                            left: 0.0,
-                            top: 0.0,
-                            right: cw as f32,
-                            bottom: ch as f32,
+            if cw > 0 && ch > 0 {
+                let tile = unsafe { dc.GetMaximumBitmapSize() }.clamp(1, 4096);
+                for y in (0..ch).step_by(tile as usize) {
+                    for x in (0..cw).step_by(tile as usize) {
+                        let w = tile.min(cw - x);
+                        let h = tile.min(ch - y);
+                        let Some(layer_bmp) = render_annotations_to_transparent_layer(
+                            gpu,
+                            (x, y),
+                            w,
+                            h,
+                            doc,
+                            preview_item,
+                        ) else {
+                            // 不可退回忽略橡皮笔迹的直绘路径。
+                            return;
                         };
-                        dc.DrawBitmap(
-                            &layer_bmp,
-                            Some(&dst),
-                            1.0,
-                            D2D1_INTERPOLATION_MODE_LINEAR,
-                            None,
-                            None,
-                        );
+                        let dst = D2D_RECT_F {
+                            left: x as f32,
+                            top: y as f32,
+                            right: (x + w) as f32,
+                            bottom: (y + h) as f32,
+                        };
+                        unsafe {
+                            dc.DrawBitmap(
+                                &layer_bmp,
+                                Some(&dst),
+                                1.,
+                                D2D1_INTERPOLATION_MODE_LINEAR,
+                                None,
+                                None,
+                            );
+                        }
                     }
+                }
+                {
                     if let Some(prev) = preview_item {
                         draw_preview_overlay_guides(dc, prev, dash_stroke.as_ref());
                     }
@@ -105,10 +120,22 @@ pub fn draw_annotations_d2d_layered(
     // 零开销快路径：无橡皮擦笔触时直接绘制在主上下文
     let round_stroke = create_round_stroke_style(&gpu.d2d_factory, false);
     for item in &doc.items {
-        draw_single_item(dc, &gpu.d2d_factory, &gpu.dwrite_factory, item, round_stroke.as_ref());
+        draw_single_item(
+            dc,
+            &gpu.d2d_factory,
+            &gpu.dwrite_factory,
+            item,
+            round_stroke.as_ref(),
+        );
     }
     if let Some(prev) = preview_item {
-        draw_single_item(dc, &gpu.d2d_factory, &gpu.dwrite_factory, prev, round_stroke.as_ref());
+        draw_single_item(
+            dc,
+            &gpu.d2d_factory,
+            &gpu.dwrite_factory,
+            prev,
+            round_stroke.as_ref(),
+        );
         draw_preview_overlay_guides(dc, prev, dash_stroke.as_ref());
     }
     if draw_selection_handles {
@@ -122,6 +149,7 @@ pub fn draw_annotations_d2d_layered(
 
 fn render_annotations_to_transparent_layer(
     gpu: &SharedGpu,
+    origin: (u32, u32),
     w: u32,
     h: u32,
     doc: &AnnotationDoc,
@@ -145,17 +173,38 @@ fn render_annotations_to_transparent_layer(
             ..Default::default()
         };
         let bmp = layer_dc
-            .CreateBitmap(D2D_SIZE_U { width: w, height: h }, None, 0, &props)
+            .CreateBitmap(
+                D2D_SIZE_U {
+                    width: w,
+                    height: h,
+                },
+                None,
+                0,
+                &props,
+            )
             .ok()?;
         let round_stroke = create_round_stroke_style(&gpu.d2d_factory, false);
         layer_dc.SetTarget(&bmp);
         layer_dc.BeginDraw();
+        layer_dc.SetTransform(&offset_matrix(origin.0, origin.1));
         layer_dc.Clear(Some(&rgba(0, 0, 0, 0.0)));
         for item in &doc.items {
-            draw_item_or_erase(&layer_dc, &gpu.d2d_factory, &gpu.dwrite_factory, item, round_stroke.as_ref());
+            draw_item_or_erase(
+                &layer_dc,
+                &gpu.d2d_factory,
+                &gpu.dwrite_factory,
+                item,
+                round_stroke.as_ref(),
+            );
         }
         if let Some(prev) = preview_item {
-            draw_item_or_erase(&layer_dc, &gpu.d2d_factory, &gpu.dwrite_factory, prev, round_stroke.as_ref());
+            draw_item_or_erase(
+                &layer_dc,
+                &gpu.d2d_factory,
+                &gpu.dwrite_factory,
+                prev,
+                round_stroke.as_ref(),
+            );
         }
         let ok = layer_dc.EndDraw(None, None).is_ok();
         layer_dc.SetTarget(None);
@@ -356,7 +405,14 @@ fn draw_single_item(
                 dc.DrawEllipse(&ell, &brush, st.stroke_width, round_stroke);
             }
             AnnotationKind::Arrow { x0, y0, x1, y1 } => {
-                draw_tapered_arrow(dc, d2d_factory, *x0, *y0, *x1, *y1, st.stroke_width, &brush);
+                draw_tapered_arrow(
+                    dc,
+                    d2d_factory,
+                    (*x0, *y0),
+                    (*x1, *y1),
+                    st.stroke_width,
+                    &brush,
+                );
             }
             AnnotationKind::Polyline { points } | AnnotationKind::Pen { points } => {
                 for seg in points.windows(2) {
@@ -558,10 +614,8 @@ pub fn compute_tapered_arrow_points(
 unsafe fn draw_tapered_arrow(
     dc: &ID2D1DeviceContext,
     factory: &ID2D1Factory1,
-    x0: f32,
-    y0: f32,
-    x1: f32,
-    y1: f32,
+    (x0, y0): (f32, f32),
+    (x1, y1): (f32, f32),
     stroke_w: f32,
     brush: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
 ) {
@@ -632,22 +686,101 @@ fn draw_selection_overlay(
     }
 }
 
-/// 使用共享 Direct2D 离屏目标将「底图（含马赛克/模糊）+ 可选回调叠加层（如原位译文）+ 全部矢量标注」无损烘焙为 BGRA32。
-pub fn bake_document_to_bgra<F>(
+fn offset_matrix(x: u32, y: u32) -> windows::Foundation::Numerics::Matrix3x2 {
+    windows::Foundation::Numerics::Matrix3x2 {
+        M31: -(x as f32),
+        M32: -(y as f32),
+        ..windows::Foundation::Numerics::Matrix3x2::identity()
+    }
+}
+
+/// 无额外译文层时的快速合成入口：无标注免拷贝、仅打码免 GPU 往返、含矢量时仅执行单趟 GPU 合成。
+pub fn bake_annotations_only(
     gpu: &SharedGpu,
     base: &BgraImage,
     annotations: &AnnotationDoc,
-    draw_extra_before_annotations: F,
-) -> Result<BgraImage, String>
-where
-    F: FnOnce(&ID2D1DeviceContext),
-{
-    let mosaiced = annotations.apply_mosaics_to_image(base);
-    let w = mosaiced.width;
-    let h = mosaiced.height;
-    if w == 0 || h == 0 {
-        return Err("导出图像尺寸为空".to_string());
+) -> Result<BgraImage, String> {
+    if base.width == 0 || base.height == 0 {
+        return Err("导出图像尺寸为空".into());
     }
+    if annotations.is_empty() {
+        return Ok(base.clone());
+    }
+    let masked = if annotations.has_masks() {
+        std::borrow::Cow::Owned(annotations.apply_mosaics_to_image(base))
+    } else {
+        std::borrow::Cow::Borrowed(base)
+    };
+    if !annotations.has_vector_items() {
+        return Ok(masked.into_owned());
+    }
+    render_tiled_pass(gpu, &masked, Some(annotations), &|_| {})
+}
+
+/// 分带导出，额外图层（如原位译文）可重复绘制，所有坐标保持在文档空间。
+/// 图层顺序与屏幕预览严格一致：底图 + 额外译文层 -> 安全打码掩码覆写（杜绝译文覆盖打码）-> 顶层矢量标注（含局部橡皮擦）。
+pub fn bake_document_to_bgra<F: Fn(&ID2D1DeviceContext)>(
+    gpu: &SharedGpu,
+    base: &BgraImage,
+    annotations: &AnnotationDoc,
+    extra: F,
+) -> Result<BgraImage, String> {
+    if base.width == 0 || base.height == 0 {
+        return Err("导出图像尺寸为空".into());
+    }
+    if !annotations.has_masks() {
+        return render_tiled_pass(gpu, base, Some(annotations), &extra);
+    }
+    let mut with_extra = render_tiled_pass(gpu, base, None, &extra)?;
+    annotations.apply_masks_over(base, &mut with_extra);
+    if !annotations.has_vector_items() {
+        return Ok(with_extra);
+    }
+    render_tiled_pass(gpu, &with_extra, Some(annotations), &|_| {})
+}
+
+fn render_tiled_pass(
+    gpu: &SharedGpu,
+    base: &BgraImage,
+    annotations: Option<&AnnotationDoc>,
+    extra: &impl Fn(&ID2D1DeviceContext),
+) -> Result<BgraImage, String> {
+    let (w, h) = (base.width, base.height);
+    if w <= 4096 && h <= 4096 {
+        return bake_tile(gpu, base, annotations, extra, 0, 0);
+    }
+    let mut result = base.clone();
+    for y in (0..h).step_by(4096) {
+        for x in (0..w).step_by(4096) {
+            let rect = crate::coords::RectPx::new(
+                x as i32,
+                y as i32,
+                (x + 4096).min(w) as i32,
+                (y + 4096).min(h) as i32,
+            );
+            let piece = bake_tile(gpu, &base.crop(rect)?, annotations, extra, x, y)?;
+            for (i, row) in piece
+                .pixels
+                .chunks_exact(piece.width as usize * 4)
+                .enumerate()
+            {
+                let offset = ((i + y as usize) * w as usize + x as usize) * 4;
+                result.pixels[offset..offset + row.len()].copy_from_slice(row);
+            }
+        }
+    }
+    Ok(result)
+}
+
+fn bake_tile(
+    gpu: &SharedGpu,
+    base: &BgraImage,
+    annotations: Option<&AnnotationDoc>,
+    extra: &impl Fn(&ID2D1DeviceContext),
+    x: u32,
+    y: u32,
+) -> Result<BgraImage, String> {
+    let (w, h) = (base.width, base.height);
     unsafe {
         let dc = gpu
             .d2d_device
@@ -667,12 +800,21 @@ where
             ..Default::default()
         };
         let target_bmp: ID2D1Bitmap1 = dc
-            .CreateBitmap(D2D_SIZE_U { width: w, height: h }, None, 0, &target_props)
+            .CreateBitmap(
+                D2D_SIZE_U {
+                    width: w,
+                    height: h,
+                },
+                None,
+                0,
+                &target_props,
+            )
             .map_err(|e| format!("创建离屏渲染目标失败: {e}"))?;
 
-        let src_bmp = SharedGpu::create_bitmap_bgra(&dc, w, h, &mosaiced.pixels)?;
+        let src_bmp = SharedGpu::create_bitmap_bgra(&dc, w, h, &base.pixels)?;
         dc.SetTarget(&target_bmp);
         dc.BeginDraw();
+        dc.Clear(Some(&rgba(0, 0, 0, 0.)));
         let dest = D2D_RECT_F {
             left: 0.0,
             top: 0.0,
@@ -687,8 +829,32 @@ where
             None,
             None,
         );
-        draw_extra_before_annotations(&dc);
-        draw_annotations_d2d_layered(&dc, gpu, annotations, None, Some((w, h)), false);
+        dc.SetTransform(&offset_matrix(x, y));
+        extra(&dc);
+        if let Some(annotations) = annotations {
+            if annotations.has_eraser_strokes() {
+                let layer =
+                    render_annotations_to_transparent_layer(gpu, (x, y), w, h, annotations, None)
+                        .ok_or("无法合成橡皮擦图层")?;
+                dc.SetTransform(&windows::Foundation::Numerics::Matrix3x2::identity());
+                dc.DrawBitmap(
+                    &layer,
+                    Some(&dest),
+                    1.,
+                    D2D1_INTERPOLATION_MODE_LINEAR,
+                    None,
+                    None,
+                );
+            } else if annotations.has_vector_items() {
+                draw_annotations_d2d(
+                    &dc,
+                    &gpu.d2d_factory,
+                    &gpu.dwrite_factory,
+                    annotations,
+                    false,
+                );
+            }
+        }
         dc.EndDraw(None, None)
             .map_err(|e| format!("离屏 EndDraw 失败: {e}"))?;
         dc.SetTarget(None);
@@ -704,7 +870,15 @@ where
             ..Default::default()
         };
         let staging: ID2D1Bitmap1 = dc
-            .CreateBitmap(D2D_SIZE_U { width: w, height: h }, None, 0, &staging_props)
+            .CreateBitmap(
+                D2D_SIZE_U {
+                    width: w,
+                    height: h,
+                },
+                None,
+                0,
+                &staging_props,
+            )
             .map_err(|e| format!("创建 CPU 回读位图失败: {e}"))?;
         staging
             .CopyFromBitmap(None, &target_bmp, None)

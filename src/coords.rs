@@ -252,7 +252,8 @@ pub fn clamp_floating_rect(
     } else if above_top >= monitor_bounds_px.top {
         above_top
     } else {
-        (selection_px.bottom - gap_px - h).clamp(monitor_bounds_px.top, monitor_bounds_px.bottom - h)
+        (selection_px.bottom - gap_px - h)
+            .clamp(monitor_bounds_px.top, monitor_bounds_px.bottom - h)
     };
 
     RectPx::new(left, top, left + w, top + h)
