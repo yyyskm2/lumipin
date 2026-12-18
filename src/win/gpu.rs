@@ -37,6 +37,7 @@ use windows::Win32::Graphics::Dxgi::{
     DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
     DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
+use windows::Win32::System::Com::CoFreeUnusedLibrariesEx;
 use windows::Win32::System::ProcessStatus::K32EmptyWorkingSet;
 use windows::Win32::System::Threading::GetCurrentProcess;
 
@@ -260,6 +261,38 @@ impl SharedGpu {
             let _ = K32EmptyWorkingSet(GetCurrentProcess());
         }
     }
+
+    /// 彻底冲刷 D3D11 命令队列、修剪 DXGI 显存缓存并按层级释放全部 GPU COM 对象，
+    /// 随后卸载未使用的 COM DLL 并回收工作集，使长时间闲置态独立显存归零。
+    pub fn release_and_reclaim(self) {
+        let Self {
+            d3d_device,
+            dxgi_device,
+            dxgi_factory,
+            d2d_factory,
+            d2d_device,
+            dwrite_factory,
+            dcomp_device,
+        } = self;
+        unsafe {
+            if let Ok(ctx) = d3d_device.GetImmediateContext() {
+                ctx.ClearState();
+                ctx.Flush();
+                drop(ctx);
+            }
+            if let Ok(dxgi3) = dxgi_device.cast::<IDXGIDevice3>() {
+                dxgi3.Trim();
+            }
+        }
+        drop(dcomp_device);
+        drop(d2d_device);
+        drop(d2d_factory);
+        drop(dwrite_factory);
+        drop(dxgi_factory);
+        drop(dxgi_device);
+        drop(d3d_device);
+        reclaim_idle_memory();
+    }
 }
 
 impl WindowRenderSurface {
@@ -388,5 +421,30 @@ pub const fn rgba(r: u8, g: u8, b: u8, a: f32) -> D2D1_COLOR_F {
 pub fn trim_working_set_only() {
     unsafe {
         let _ = K32EmptyWorkingSet(GetCurrentProcess());
+    }
+}
+
+/// 深度回收闲置内存：立即卸载未被引用的进程内 COM 组件并修剪进程工作集。
+pub fn reclaim_idle_memory() {
+    unsafe {
+        CoFreeUnusedLibrariesEx(0, 0);
+        let _ = K32EmptyWorkingSet(GetCurrentProcess());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "真实创建、释放并重建 D3D11/D2D/DComp 共享设备"]
+    fn shared_gpu_release_and_reinit_roundtrip() {
+        let gpu1 = SharedGpu::new().expect("首次创建 SharedGpu 应成功");
+        assert!(!gpu1.device_lost());
+        gpu1.release_and_reclaim();
+
+        let gpu2 = SharedGpu::new().expect("闲置释放后重建 SharedGpu 应成功");
+        assert!(!gpu2.device_lost());
+        gpu2.release_and_reclaim();
     }
 }

@@ -523,10 +523,10 @@ impl PinWindowManager {
         Ok(pin_id)
     }
 
-    /// 消费后台预 OCR 或贴图原位翻译异步结果并刷新对应贴图（带 `request_id` 乱序保护与 `ocr_doc` 回填）。
+    /// 消费后台预 OCR、自动保存、历史压缩或贴图原位翻译异步结果（允许在 GPU 已休眠释放时继续处理非渲染事件）。
     pub fn drain_async_events(
         &mut self,
-        gpu: &SharedGpu,
+        gpu: Option<&SharedGpu>,
         mut report: impl FnMut(Result<PathBuf, String>),
     ) {
         while let Ok(ev) = self.async_rx.try_recv() {
@@ -542,7 +542,11 @@ impl PinWindowManager {
                     }
                     self.prune_history();
                     if self.pins.is_empty() {
-                        gpu.trim_memory();
+                        if let Some(gpu) = gpu {
+                            gpu.trim_memory();
+                        } else {
+                            crate::win::gpu::trim_working_set_only();
+                        }
                     }
                 }
                 PinAsyncEvent::LocalOcrReady {
@@ -568,7 +572,9 @@ impl PinWindowManager {
                                     "未检测到可选文字".into()
                                 });
                             }
-                            render_pin_window(pin, gpu);
+                            if let Some(gpu) = gpu {
+                                render_pin_window(pin, gpu);
+                            }
                         }
                     }
                 }
@@ -607,7 +613,9 @@ impl PinWindowManager {
                             .collect();
                         pin.doc.show_translated = true;
                         pin.status_badge = Some("译图 · 拖拽自由划选译文 (Tab 对比)".to_string());
-                        render_pin_window(pin, gpu);
+                        if let Some(gpu) = gpu {
+                            render_pin_window(pin, gpu);
+                        }
                     }
                 }
                 PinAsyncEvent::TranslateFailed {
@@ -620,7 +628,9 @@ impl PinWindowManager {
                             continue;
                         }
                         pin.status_badge = Some(format!("识别或翻译失败 {error}"));
-                        render_pin_window(pin, gpu);
+                        if let Some(gpu) = gpu {
+                            render_pin_window(pin, gpu);
+                        }
                     }
                 }
             }
@@ -2596,7 +2606,7 @@ mod tests {
         let h = mgr.pins[&key].hwnd;
         IO.flush();
         let mut paths = Vec::new();
-        mgr.drain_async_events(&gpu, |r| paths.push(r.unwrap()));
+        mgr.drain_async_events(Some(&gpu), |r| paths.push(r.unwrap()));
         assert_eq!(paths.len(), 1);
         let png = decode_image_wic(&std::fs::read(&paths[0]).unwrap()).unwrap();
         assert_eq!(png.get_rgba(10, 10), Some((15, 23, 42, 255)));
@@ -2637,7 +2647,7 @@ mod tests {
         assert_eq!(mgr.active_count(), 0);
         assert!(mgr.restore_last_closed(&gpu, &cfg).unwrap());
         IO.flush();
-        mgr.drain_async_events(&gpu, |r| paths.push(r.unwrap()));
+        mgr.drain_async_events(Some(&gpu), |r| paths.push(r.unwrap()));
         assert_eq!(paths.len(), 1);
         let restored = &mgr.pins.values().next().unwrap().doc.base_image;
         assert_eq!(restored.get_rgba(10, 10), Some((15, 23, 42, 255)));
@@ -2645,7 +2655,7 @@ mod tests {
         let key = mgr.active_hwnds()[0];
         mgr.close_pin(key, &gpu);
         IO.flush();
-        mgr.drain_async_events(&gpu, |r| paths.push(r.unwrap()));
+        mgr.drain_async_events(Some(&gpu), |r| paths.push(r.unwrap()));
         assert!(!mgr.closed_history.entries[0].png_bytes.is_empty());
         mgr.closed_history.entries[0].closed_at -= std::time::Duration::from_secs(601);
         mgr.prune_history();
@@ -2710,7 +2720,7 @@ mod tests {
         mgr.spawn_pin(&gpu, &cfg, doc, Vec::new()).unwrap();
         IO.flush();
         let mut saved = Vec::new();
-        mgr.drain_async_events(&gpu, |r| saved.push(r.unwrap()));
+        mgr.drain_async_events(Some(&gpu), |r| saved.push(r.unwrap()));
         let key = mgr.active_hwnds()[0];
         let h = mgr.pins[&key].hwnd;
         let send = |mgr: &mut PinWindowManager, msg, wp, lp| {

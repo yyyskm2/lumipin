@@ -11,7 +11,7 @@ use lumipin::pin::{
     render_color_card_image, render_text_card_image, PinDocument, PinId, PinTranslatedBlock,
 };
 use lumipin::win::clipboard::{read_clipboard_content, ClipboardContent};
-use lumipin::win::gpu::{trim_working_set_only, SharedGpu};
+use lumipin::win::gpu::{reclaim_idle_memory, trim_working_set_only, SharedGpu};
 use lumipin::win::hotkey::{
     apply_hotkeys, is_auto_start_enabled, register_global_hotkey, set_auto_start,
     unregister_global_hotkey, HOTKEY_ID_CAPTURE, HOTKEY_ID_PIN, HOTKEY_ID_TOGGLE_PINS,
@@ -36,14 +36,30 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos,
-    GetMessageW, PostMessageW, PostQuitMessage, RegisterClassW, SetLayeredWindowAttributes,
-    TranslateMessage, LWA_ALPHA, MSG, WM_CONTEXTMENU, WM_DESTROY, WM_HOTKEY, WM_LBUTTONUP,
-    WM_RBUTTONUP, WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_POPUP,
+    GetMessageW, KillTimer, PostMessageW, PostQuitMessage, RegisterClassW,
+    SetLayeredWindowAttributes, SetTimer, TranslateMessage, LWA_ALPHA, MSG, WM_CONTEXTMENU,
+    WM_DESTROY, WM_HOTKEY, WM_LBUTTONUP, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
+    WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
 const HOST_CLASS_NAME: &str = "LumiPin_HostMessageWindowClass";
 const HOST_WINDOW_TITLE: &str = "LumiPin_HostWindow";
 const MUTEX_NAME: &str = "Local\\LumiPin_SingleInstance";
+const GPU_IDLE_TIMER: usize = 922;
+/// 无存活贴图且无截屏/弹窗活动超过 3 分钟后自动释放 SharedGpu，使闲置独立显存归零。
+const GPU_IDLE_RELEASE_MS: u32 = 180_000;
+
+/// 纯状态判定：是否满足安全释放闲置 SharedGpu 的全部前置条件。
+fn should_release_idle_gpu(
+    has_gpu: bool,
+    active_pins: usize,
+    capturing: bool,
+    settings_open: bool,
+    clipboard_pending: bool,
+    exiting: bool,
+) -> bool {
+    has_gpu && active_pins == 0 && !capturing && !settings_open && !clipboard_pending && !exiting
+}
 
 struct SingleInstanceGuard(HANDLE);
 
@@ -61,6 +77,7 @@ impl Drop for SingleInstanceGuard {
 #[derive(PartialEq, Eq)]
 enum HostCommand {
     PruneHistory,
+    ReleaseIdleGpu,
     StartCapture,
     PinClipboard,
     ToggleAllPins,
@@ -121,16 +138,66 @@ struct AppHost {
     capturing: bool,
     settings_open: bool,
     exiting: bool,
+    gpu_idle_timer_armed: bool,
     clipboard_rx: Option<std::sync::mpsc::Receiver<(ClipboardContent, PointPx)>>,
 }
 
 impl AppHost {
+    fn can_release_idle_gpu(&self) -> bool {
+        should_release_idle_gpu(
+            self.gpu.is_some(),
+            self.pin_mgr.active_count(),
+            self.capturing,
+            self.settings_open,
+            self.clipboard_rx.is_some(),
+            self.exiting,
+        )
+    }
+
+    fn disarm_gpu_idle_timer(&mut self) {
+        if self.gpu_idle_timer_armed {
+            unsafe {
+                let _ = KillTimer(self.hwnd, GPU_IDLE_TIMER);
+            }
+            self.gpu_idle_timer_armed = false;
+        }
+    }
+
+    fn sync_gpu_idle_timer(&mut self) {
+        if self.can_release_idle_gpu() {
+            if !self.gpu_idle_timer_armed {
+                unsafe {
+                    let _ = SetTimer(self.hwnd, GPU_IDLE_TIMER, GPU_IDLE_RELEASE_MS, None);
+                }
+                self.gpu_idle_timer_armed = true;
+            }
+        } else {
+            self.disarm_gpu_idle_timer();
+        }
+    }
+
+    fn release_idle_gpu(&mut self) {
+        self.disarm_gpu_idle_timer();
+        if !self.can_release_idle_gpu() {
+            return;
+        }
+        PinWindowManager::unbind_thread_context();
+        if let Some(gpu) = self.gpu.take() {
+            gpu.release_and_reclaim();
+        }
+    }
+
     fn exit_application(&mut self) {
         if self.exiting {
             return;
         }
         self.exiting = true;
+        self.disarm_gpu_idle_timer();
         self.pin_mgr.close_all_pins();
+        PinWindowManager::unbind_thread_context();
+        if let Some(gpu) = self.gpu.take() {
+            gpu.release_and_reclaim();
+        }
         unregister_global_hotkey(self.hwnd, HOTKEY_ID_CAPTURE);
         unregister_global_hotkey(self.hwnd, HOTKEY_ID_PIN);
         unregister_global_hotkey(self.hwnd, HOTKEY_ID_TOGGLE_PINS);
@@ -204,22 +271,35 @@ impl AppHost {
                 HostCommand::StartCapture => self.start_capture(),
                 HostCommand::PinClipboard => self.pin_from_clipboard(),
                 HostCommand::ToggleAllPins => self.pin_mgr.toggle_all_visible(),
-                HostCommand::PruneHistory => self.pin_mgr.prune_history(),
-                HostCommand::DrainPinEvents => {
-                    if let Some(Ok((content, pos))) =
-                        self.clipboard_rx.as_ref().map(|rx| rx.try_recv())
-                    {
-                        self.clipboard_rx = None;
-                        self.show_clipboard_pin(content, pos);
+                HostCommand::PruneHistory => {
+                    self.pin_mgr.prune_history();
+                    if self.pin_mgr.active_count() == 0 {
+                        if let Some(ref gpu) = self.gpu {
+                            gpu.trim_memory();
+                        } else {
+                            reclaim_idle_memory();
+                        }
                     }
-                    if let Some(ref gpu) = self.gpu {
-                        self.pin_mgr.drain_async_events(gpu, |r| match r {
+                }
+                HostCommand::ReleaseIdleGpu => self.release_idle_gpu(),
+                HostCommand::DrainPinEvents => {
+                    match self.clipboard_rx.as_ref().map(|rx| rx.try_recv()) {
+                        Some(Ok((content, pos))) => {
+                            self.clipboard_rx = None;
+                            self.show_clipboard_pin(content, pos);
+                        }
+                        Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => {
+                            self.clipboard_rx = None;
+                        }
+                        _ => {}
+                    }
+                    self.pin_mgr
+                        .drain_async_events(self.gpu.as_ref(), |r| match r {
                             Ok(path) => self
                                 .tray
                                 .show_balloon("贴图已自动保存", &path.to_string_lossy()),
                             Err(e) => self.tray.show_balloon("贴图保存或恢复失败", &e),
                         });
-                    }
                 }
                 HostCommand::WakeExisting => {
                     self.tray.show_balloon(
@@ -267,6 +347,7 @@ impl AppHost {
             return;
         }
         self.capturing = true;
+        self.disarm_gpu_idle_timer();
         let exclude = self.pin_mgr.active_hwnds();
 
         let snap = match capture_virtual_desktop() {
@@ -402,6 +483,8 @@ impl AppHost {
         }
 
         if self.pin_mgr.active_count() == 0 {
+            // 每次截屏结束后重置闲置休眠倒计时，保持连续操作期间热态 <20ms 呼出。
+            self.disarm_gpu_idle_timer();
             if let Some(ref gpu) = self.gpu {
                 gpu.trim_memory();
             } else {
@@ -597,10 +680,12 @@ unsafe extern "system" fn host_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
-        windows::Win32::UI::WindowsAndMessaging::WM_TIMER
-            if wparam.0 == lumipin::pin::window::HISTORY_TIMER =>
-        {
+        WM_TIMER if wparam.0 == lumipin::pin::window::HISTORY_TIMER => {
             push_host_cmd(hwnd, HostCommand::PruneHistory);
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == GPU_IDLE_TIMER => {
+            push_host_cmd(hwnd, HostCommand::ReleaseIdleGpu);
             LRESULT(0)
         }
         WM_HOTKEY => {
@@ -701,6 +786,7 @@ fn main() {
         capturing: false,
         settings_open: false,
         exiting: false,
+        gpu_idle_timer_armed: false,
         clipboard_rx: None,
     };
 
@@ -737,9 +823,35 @@ fn main() {
             HOST_BUSY.with(|b| b.set(true));
             host.process_pending_commands();
             HOST_BUSY.with(|b| b.set(false));
+            host.sync_gpu_idle_timer();
         }
         PinWindowManager::unbind_thread_context();
+        host.disarm_gpu_idle_timer();
+        if let Some(gpu) = host.gpu.take() {
+            gpu.release_and_reclaim();
+        }
         lumipin::win::jobs::IO.flush();
         let _ = DestroyWindow(hwnd);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_release_idle_gpu;
+
+    #[test]
+    fn idle_gpu_release_guard_checks_all_busy_states() {
+        // 仅在持有 GPU、无存活贴图且无任何活动会话/待回包剪贴板任务时允许休眠释放。
+        assert!(should_release_idle_gpu(true, 0, false, false, false, false));
+        assert!(!should_release_idle_gpu(
+            false, 0, false, false, false, false
+        ));
+        assert!(!should_release_idle_gpu(
+            true, 1, false, false, false, false
+        ));
+        assert!(!should_release_idle_gpu(true, 0, true, false, false, false));
+        assert!(!should_release_idle_gpu(true, 0, false, true, false, false));
+        assert!(!should_release_idle_gpu(true, 0, false, false, true, false));
+        assert!(!should_release_idle_gpu(true, 0, false, false, false, true));
     }
 }

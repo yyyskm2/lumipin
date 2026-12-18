@@ -6,7 +6,7 @@ LumiPin 是一款使用纯 **Rust** + **Windows 11 原生底层 API**（Win32 / 
 
 ## 资源与回归验证
 
-LumiPin 使用单进程和按需创建的共享图形设备。关闭截图或贴图会释放对应窗口资源并调用 DXGI `Trim()` 和 `K32EmptyWorkingSet`。编码、识别、翻译使用有界队列，线程空闲 15 秒后退出。具体改动、测量方法与测试范围见 [48 项修复清单](docs/repair-checklist.md)。
+LumiPin 使用单进程和按需创建的共享图形设备。关闭截图或贴图会立即释放对应窗口资源并调用 DXGI `Trim()` 与 `K32EmptyWorkingSet`；当无存活贴图且无操作闲置 3 分钟后，自动冲刷并释放整套共享 GPU 设备并执行 `CoFreeUnusedLibrariesEx` 深度回收（使闲置独立显存归零，下次呼出自动重建）。编码、识别、翻译使用有界队列，工作线程空闲 15 秒后自动退出。具体改动、测量方法与测试范围见 [48 项修复清单](docs/repair-checklist.md)。
 
 ## 核心功能
 

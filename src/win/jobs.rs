@@ -1,9 +1,13 @@
-//! 有界后台队列。按需启动，空闲阻塞等待，关闭或改选后跳过尚未开始的任务。
+//! 有界后台队列。按需启动，空闲超时自动退出，关闭或改选后跳过尚未开始的任务。
 use std::collections::VecDeque;
 use std::sync::{
     atomic::{AtomicU64, Ordering},
     Arc, Condvar, Mutex,
 };
+use std::time::{Duration, Instant};
+
+const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
+
 type Job = Box<dyn FnOnce() + Send + 'static>;
 struct State {
     running: bool,
@@ -11,15 +15,19 @@ struct State {
     queue: VecDeque<(Option<Ticket>, Job)>,
 }
 pub struct Queue {
+    name: &'static str,
+    idle_timeout: Duration,
     state: Mutex<State>,
     changed: Condvar,
 }
-pub static OCR: Queue = Queue::new();
-pub static TRANSLATE: Queue = Queue::new();
-pub static IO: Queue = Queue::new();
+pub static OCR: Queue = Queue::with_timeout("LumiPin-OCR", DEFAULT_IDLE_TIMEOUT);
+pub static TRANSLATE: Queue = Queue::with_timeout("LumiPin-Trans", DEFAULT_IDLE_TIMEOUT);
+pub static IO: Queue = Queue::with_timeout("LumiPin-IO", DEFAULT_IDLE_TIMEOUT);
 impl Queue {
-    const fn new() -> Self {
+    pub const fn with_timeout(name: &'static str, idle_timeout: Duration) -> Self {
         Self {
+            name,
+            idle_timeout,
             state: Mutex::new(State {
                 running: false,
                 active: false,
@@ -27,6 +35,10 @@ impl Queue {
             }),
             changed: Condvar::new(),
         }
+    }
+    /// 查询后台工作线程当前是否处于存活运行状态。
+    pub fn is_running(&self) -> bool {
+        self.state.lock().map(|s| s.running).unwrap_or(false)
     }
     pub fn flush(&self) {
         if let Ok(s) = self.state.lock() {
@@ -55,7 +67,7 @@ impl Queue {
         }
         if !s.running {
             std::thread::Builder::new()
-                .name("LumiPin".into())
+                .name(self.name.into())
                 .spawn(move || self.run())
                 .map_err(|e| e.to_string())?;
             s.running = true;
@@ -77,15 +89,21 @@ impl Queue {
                 s.active = false;
                 self.changed.notify_all();
             } else {
-                let (guard, timeout) = self
-                    .changed
-                    .wait_timeout(s, std::time::Duration::from_secs(15))
-                    .unwrap();
-                s = guard;
-                // 在同一把锁下判断空闲并交还启动权，避免任务进入已退出的队列。
-                if timeout.timed_out() && s.queue.is_empty() {
-                    s.running = false;
-                    return;
+                // 使用绝对截止时间等待，避免条件变量虚假唤醒无限重置空闲倒计时。
+                let deadline = Instant::now() + self.idle_timeout;
+                loop {
+                    if !s.queue.is_empty() {
+                        break;
+                    }
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        // 在同一把锁下判断空闲并交还启动权，避免新任务进入已退出的队列。
+                        s.running = false;
+                        self.changed.notify_all();
+                        return;
+                    }
+                    let (guard, _) = self.changed.wait_timeout(s, remaining).unwrap();
+                    s = guard;
                 }
             }
         }
@@ -93,7 +111,7 @@ impl Queue {
 }
 #[test]
 fn busy_queue_keeps_last_language() {
-    static TEST: Queue = Queue::new();
+    static TEST: Queue = Queue::with_timeout("LumiPin-Test", DEFAULT_IDLE_TIMEOUT);
     let (tx, rx) = std::sync::mpsc::channel();
     TEST.submit(move || {
         let _ = rx.recv();
@@ -147,4 +165,38 @@ fn superseded_jobs_are_cancelled() {
     assert!(!a.valid() && b.valid());
     drop(version);
     assert!(!b.valid());
+}
+
+#[test]
+fn idle_worker_exits_and_restarts_cleanly() {
+    static IDLE_TEST: Queue = Queue::with_timeout("LumiPin-IdleTest", Duration::from_millis(60));
+    assert!(!IDLE_TEST.is_running());
+
+    let done = Arc::new(AtomicU64::new(0));
+    let done_first = done.clone();
+    IDLE_TEST
+        .submit(move || {
+            done_first.fetch_add(1, Ordering::AcqRel);
+        })
+        .unwrap();
+    IDLE_TEST.flush();
+    assert_eq!(done.load(Ordering::Acquire), 1);
+
+    let wait_start = Instant::now();
+    while IDLE_TEST.is_running() && wait_start.elapsed() < Duration::from_secs(2) {
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(
+        !IDLE_TEST.is_running(),
+        "工作线程在超过空闲超时后必须自动退出"
+    );
+
+    let done_second = done.clone();
+    IDLE_TEST
+        .submit(move || {
+            done_second.fetch_add(1, Ordering::AcqRel);
+        })
+        .unwrap();
+    IDLE_TEST.flush();
+    assert_eq!(done.load(Ordering::Acquire), 2);
 }
