@@ -4,4 +4,6 @@ pub mod annotate;
 pub mod capture;
 pub mod config;
 pub mod coords;
+pub mod ocr;
+pub mod pin;
 pub mod win;

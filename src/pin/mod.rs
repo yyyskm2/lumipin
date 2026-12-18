@@ -1,0 +1,729 @@
+//! 贴图（Pin）核心文档模型、几何变换、划词防冲突判定、隐私安全本地预 OCR、剪贴板卡片与恢复历史管理。
+
+use crate::annotate::AnnotationDoc;
+use crate::coords::{PointPx, RectPx};
+use crate::ocr::{OcrBackend, OcrDocument};
+use crate::win::clipboard::BgraImage;
+use crate::win::gpu::{rgba, SharedGpu};
+use crate::win::to_wide_null;
+use std::time::{Duration, Instant};
+use windows::core::PCWSTR;
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_U,
+};
+use windows::Win32::Graphics::Direct2D::{
+    ID2D1Bitmap1, D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_CPU_READ,
+    D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
+    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_MAP_OPTIONS_READ, D2D1_ROUNDED_RECT, D2D1_UNIT_MODE_PIXELS,
+};
+use windows::Win32::Graphics::DirectWrite::{
+    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_NORMAL,
+    DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_NATURAL, DWRITE_WORD_WRAPPING_WRAP,
+};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+
+pub const MIN_PIN_SCALE: f32 = 0.10;
+pub const MAX_PIN_SCALE: f32 = 5.00;
+pub const MIN_PIN_OPACITY: f32 = 0.15;
+pub const MAX_PIN_OPACITY: f32 = 1.00;
+pub const MAX_CLOSED_HISTORY: usize = 3;
+pub const CLOSED_HISTORY_TTL_SECS: u64 = 600;
+pub const MAX_GPU_TEXTURE_DIM: u32 = 16_384;
+
+/// 贴图全局唯一 ID。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PinId(pub u64);
+
+/// 贴图视口与无损几何变换状态。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PinTransform {
+    pub scale: f32,
+    pub opacity: f32,
+    pub rotation_quarter_turns: u8,
+    pub flip_h: bool,
+    pub flip_v: bool,
+    pub collapsed: bool,
+    pub click_through: bool,
+    pub shadow_enabled: bool,
+    pub topmost: bool,
+}
+
+impl Default for PinTransform {
+    fn default() -> Self {
+        Self {
+            scale: 1.0,
+            opacity: 1.0,
+            rotation_quarter_turns: 0,
+            flip_h: false,
+            flip_v: false,
+            collapsed: false,
+            click_through: false,
+            shadow_enabled: true,
+            topmost: true,
+        }
+    }
+}
+
+impl PinTransform {
+    pub fn zoom_by_factor(&mut self, factor: f32) {
+        self.scale = (self.scale * factor).clamp(MIN_PIN_SCALE, MAX_PIN_SCALE);
+    }
+
+    pub fn adjust_opacity(&mut self, delta: f32) {
+        self.opacity = (self.opacity + delta).clamp(MIN_PIN_OPACITY, MAX_PIN_OPACITY);
+    }
+
+    pub fn rotate_cw_90(&mut self) {
+        self.rotation_quarter_turns = (self.rotation_quarter_turns + 1) % 4;
+    }
+
+    pub fn toggle_flip_h(&mut self) {
+        self.flip_h = !self.flip_h;
+    }
+
+    pub fn toggle_flip_v(&mut self) {
+        self.flip_v = !self.flip_v;
+    }
+
+    /// 旋转后视图宽和高（未乘以 `scale`）。
+    pub fn oriented_size(self, orig_w: u32, orig_h: u32) -> (u32, u32) {
+        if self.rotation_quarter_turns % 2 == 1 {
+            (orig_h, orig_w)
+        } else {
+            (orig_w, orig_h)
+        }
+    }
+
+    /// 将贴图窗口客户区局部像素点反变换回原始底图坐标（支持任意缩放/旋转/翻转）。
+    pub fn view_to_base_px(self, vx: f32, vy: f32, orig_w: u32, orig_h: u32) -> (f32, f32) {
+        let s = self.scale.max(MIN_PIN_SCALE);
+        let (ow, oh) = self.oriented_size(orig_w, orig_h);
+        let owf = ow.max(1) as f32;
+        let ohf = oh.max(1) as f32;
+
+        let mut ux = vx / s;
+        let mut uy = vy / s;
+        if self.flip_h {
+            ux = owf - ux;
+        }
+        if self.flip_v {
+            uy = ohf - uy;
+        }
+        let w = orig_w.max(1) as f32;
+        let h = orig_h.max(1) as f32;
+        match self.rotation_quarter_turns % 4 {
+            1 => (uy, h - ux),
+            2 => (w - ux, h - uy),
+            3 => (w - uy, ux),
+            _ => (ux, uy),
+        }
+    }
+}
+
+/// 贴图携带的原位翻译语块（支撑无损双层 `Tab` 对比与译图划词复制）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PinTranslatedBlock {
+    pub block_id: usize,
+    pub rect_px: RectPx,
+    pub original_text: String,
+    pub translated_text: String,
+}
+
+/// 贴图点击命中区域语义（零冲突判定划词 vs 拖动窗口）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PinHitZone {
+    DragWindow,
+    SelectText,
+    EditAnnotation,
+}
+
+/// 单张贴图的完整无损文档状态。
+#[derive(Debug, Clone)]
+pub struct PinDocument {
+    pub id: PinId,
+    pub base_image: BgraImage,
+    pub display_image: BgraImage,
+    pub annotations: AnnotationDoc,
+    pub transform: PinTransform,
+    pub screen_pos_px: PointPx,
+    pub ocr_doc: Option<OcrDocument>,
+    pub translated_blocks: Vec<PinTranslatedBlock>,
+    pub show_translated: bool,
+    pub editing_annotations: bool,
+    pub selected_ocr_lines: Vec<usize>,
+    pub selected_translated_blocks: Vec<usize>,
+}
+
+impl PinDocument {
+    pub fn new(id: PinId, base_image: BgraImage, screen_pos_px: PointPx) -> Self {
+        let display_image = if base_image.width > MAX_GPU_TEXTURE_DIM
+            || base_image.height > MAX_GPU_TEXTURE_DIM
+        {
+            base_image.downscale_to_max_dim(MAX_GPU_TEXTURE_DIM)
+        } else {
+            base_image.clone()
+        };
+        Self {
+            id,
+            base_image,
+            display_image,
+            annotations: AnnotationDoc::new(),
+            transform: PinTransform::default(),
+            screen_pos_px,
+            ocr_doc: None,
+            translated_blocks: Vec::new(),
+            show_translated: false,
+            editing_annotations: false,
+            selected_ocr_lines: Vec::new(),
+            selected_translated_blocks: Vec::new(),
+        }
+    }
+
+    /// 计算当前贴图窗口应呈现的像素宽高（折叠态返回精巧 76×76 缩略方块）。
+    pub fn window_pixel_size(&self) -> (u32, u32) {
+        if self.transform.collapsed {
+            return (76, 76);
+        }
+        let (ow, oh) = self
+            .transform
+            .oriented_size(self.display_image.width, self.display_image.height);
+        let w = ((ow as f32) * self.transform.scale).round().max(32.0) as u32;
+        let h = ((oh as f32) * self.transform.scale).round().max(32.0) as u32;
+        (w, h)
+    }
+
+    /// 判定在贴图视图坐标 `(vx, vy)` 按下左键时的行为（`alt_down` 强制拖动窗口）。
+    pub fn hit_zone(&self, vx: f32, vy: f32, alt_down: bool) -> PinHitZone {
+        if self.transform.collapsed {
+            return PinHitZone::DragWindow;
+        }
+        if self.editing_annotations {
+            return PinHitZone::EditAnnotation;
+        }
+        if alt_down {
+            return PinHitZone::DragWindow;
+        }
+        let (bx, by) = self.transform.view_to_base_px(
+            vx,
+            vy,
+            self.base_image.width,
+            self.base_image.height,
+        );
+        let pt = PointPx::new(bx.round() as i32, by.round() as i32);
+        if self.show_translated && !self.translated_blocks.is_empty() {
+            if self.translated_blocks.iter().any(|b| b.rect_px.contains(pt)) {
+                return PinHitZone::SelectText;
+            }
+        } else if let Some(ref ocr) = self.ocr_doc {
+            if ocr.lines.iter().any(|l| l.rect_px.contains(pt)) {
+                return PinHitZone::SelectText;
+            }
+        }
+        PinHitZone::DragWindow
+    }
+
+    /// 按视图矩形框选划词（译图态划选译文块，原图态划选 OCR 行）。
+    pub fn select_text_in_view_rect(&mut self, vx0: f32, vy0: f32, vx1: f32, vy1: f32) -> usize {
+        self.selected_ocr_lines.clear();
+        self.selected_translated_blocks.clear();
+
+        let (bx0, by0) = self.transform.view_to_base_px(
+            vx0,
+            vy0,
+            self.base_image.width,
+            self.base_image.height,
+        );
+        let (bx1, by1) = self.transform.view_to_base_px(
+            vx1,
+            vy1,
+            self.base_image.width,
+            self.base_image.height,
+        );
+        let sel = RectPx::new(
+            bx0.min(bx1).floor() as i32,
+            by0.min(by1).floor() as i32,
+            bx0.max(bx1).ceil() as i32,
+            by0.max(by1).ceil() as i32,
+        );
+
+        if self.show_translated && !self.translated_blocks.is_empty() {
+            for (i, b) in self.translated_blocks.iter().enumerate() {
+                if !b.rect_px.intersect(sel).is_empty() {
+                    self.selected_translated_blocks.push(i);
+                }
+            }
+            self.selected_translated_blocks.len()
+        } else if let Some(ref ocr) = self.ocr_doc {
+            for (i, l) in ocr.lines.iter().enumerate() {
+                if !l.rect_px.intersect(sel).is_empty() {
+                    self.selected_ocr_lines.push(i);
+                }
+            }
+            self.selected_ocr_lines.len()
+        } else {
+            0
+        }
+    }
+
+    /// 提取当前划词选中的文本（所见即所得：译图态复制译文，原图态复制原文）。
+    pub fn selected_text(&self) -> Option<String> {
+        if self.show_translated && !self.selected_translated_blocks.is_empty() {
+            let joined = self
+                .selected_translated_blocks
+                .iter()
+                .filter_map(|&i| self.translated_blocks.get(i))
+                .map(|b| b.translated_text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            return if joined.is_empty() { None } else { Some(joined) };
+        }
+        if !self.selected_ocr_lines.is_empty() {
+            if let Some(ref ocr) = self.ocr_doc {
+                let joined = self
+                    .selected_ocr_lines
+                    .iter()
+                    .filter_map(|&i| ocr.lines.get(i))
+                    .map(|l| l.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                return if joined.is_empty() { None } else { Some(joined) };
+            }
+        }
+        None
+    }
+
+    /// 切换原图/译图对比（`Tab` 键）。
+    pub fn toggle_translated_layer(&mut self) -> bool {
+        if self.translated_blocks.is_empty() {
+            return false;
+        }
+        self.show_translated = !self.show_translated;
+        self.selected_ocr_lines.clear();
+        self.selected_translated_blocks.clear();
+        true
+    }
+
+    /// 贴图后台自动预 OCR 隐私守卫：强制仅允许本地离线引擎执行，绝不静默上传付费云端 API！
+    pub fn run_background_pre_ocr(&mut self, backend: &dyn OcrBackend) -> Result<bool, String> {
+        if !backend.is_local_offline() {
+            return Ok(false);
+        }
+        let doc = backend.recognize(&self.base_image, "auto")?;
+        self.ocr_doc = Some(doc);
+        Ok(true)
+    }
+}
+
+/// 最近关闭贴图的轻量内存恢复项（PNG 压缩字节 + 超时自动清理）。
+#[derive(Debug, Clone)]
+pub struct PinHistoryEntry {
+    pub png_bytes: Vec<u8>,
+    pub screen_pos_px: PointPx,
+    pub closed_at: Instant,
+}
+
+/// 贴图关闭历史管理（最多保留 3 张，超过 10 分钟自动回收）。
+#[derive(Debug, Default)]
+pub struct ClosedPinHistory {
+    entries: Vec<PinHistoryEntry>,
+}
+
+impl ClosedPinHistory {
+    pub fn push(&mut self, png_bytes: Vec<u8>, screen_pos_px: PointPx) {
+        self.prune_expired(Duration::from_secs(CLOSED_HISTORY_TTL_SECS));
+        if self.entries.len() >= MAX_CLOSED_HISTORY {
+            self.entries.remove(0);
+        }
+        self.entries.push(PinHistoryEntry {
+            png_bytes,
+            screen_pos_px,
+            closed_at: Instant::now(),
+        });
+    }
+
+    pub fn pop_latest(&mut self) -> Option<PinHistoryEntry> {
+        self.prune_expired(Duration::from_secs(CLOSED_HISTORY_TTL_SECS));
+        self.entries.pop()
+    }
+
+    pub fn prune_expired(&mut self, ttl: Duration) {
+        let now = Instant::now();
+        self.entries.retain(|e| now.duration_since(e.closed_at) <= ttl);
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+/// 将剪贴板十六进制色值渲染为精致圆角色卡贴图（Lumina 浅色磨砂卡片风格）。
+pub fn render_color_card_image(
+    gpu: &SharedGpu,
+    hex: &str,
+    r: u8,
+    g: u8,
+    b: u8,
+) -> Result<BgraImage, String> {
+    render_card_via_d2d(gpu, 220, 116, |dc, dwrite| unsafe {
+        let bg = rgba(250, 252, 255, 1.0);
+        let border = rgba(15, 23, 42, 0.14);
+        let swatch = rgba(r, g, b, 1.0);
+        let ink = rgba(15, 23, 42, 1.0);
+        let sub = rgba(71, 85, 105, 0.9);
+        if let (Ok(bg_b), Ok(bd_b), Ok(sw_b), Ok(ink_b), Ok(sub_b)) = (
+            dc.CreateSolidColorBrush(&bg, None),
+            dc.CreateSolidColorBrush(&border, None),
+            dc.CreateSolidColorBrush(&swatch, None),
+            dc.CreateSolidColorBrush(&ink, None),
+            dc.CreateSolidColorBrush(&sub, None),
+        ) {
+            let full = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: 0.5,
+                    top: 0.5,
+                    right: 219.5,
+                    bottom: 115.5,
+                },
+                radiusX: 12.0,
+                radiusY: 12.0,
+            };
+            dc.FillRoundedRectangle(&full, &bg_b);
+            dc.DrawRoundedRectangle(&full, &bd_b, 1.0, None);
+
+            let sw_rc = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: 14.0,
+                    top: 14.0,
+                    right: 206.0,
+                    bottom: 62.0,
+                },
+                radiusX: 8.0,
+                radiusY: 8.0,
+            };
+            dc.FillRoundedRectangle(&sw_rc, &sw_b);
+
+            let fam = to_wide_null("Cascadia Mono");
+            let loc = to_wide_null("en-US");
+            if let Ok(fmt) = dwrite.CreateTextFormat(
+                PCWSTR(fam.as_ptr()),
+                None,
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                16.0,
+                PCWSTR(loc.as_ptr()),
+            ) {
+                let w_hex: Vec<u16> = hex.encode_utf16().collect();
+                dc.DrawText(
+                    &w_hex,
+                    &fmt,
+                    &D2D_RECT_F {
+                        left: 16.0,
+                        top: 70.0,
+                        right: 206.0,
+                        bottom: 92.0,
+                    },
+                    &ink_b,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+            if let Ok(fmt2) = dwrite.CreateTextFormat(
+                PCWSTR(fam.as_ptr()),
+                None,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                12.0,
+                PCWSTR(loc.as_ptr()),
+            ) {
+                let rgb_str = format!("RGB({r}, {g}, {b})");
+                let w_rgb: Vec<u16> = rgb_str.encode_utf16().collect();
+                dc.DrawText(
+                    &w_rgb,
+                    &fmt2,
+                    &D2D_RECT_F {
+                        left: 16.0,
+                        top: 92.0,
+                        right: 206.0,
+                        bottom: 110.0,
+                    },
+                    &sub_b,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+        }
+    })
+}
+
+/// 将剪贴板纯文本渲染为高分清晰 Lumina 浅色磨砂卡片贴图。
+pub fn render_text_card_image(gpu: &SharedGpu, text: &str) -> Result<BgraImage, String> {
+    let clipped: String = text.chars().take(1500).collect();
+    let line_count = clipped.lines().count().max(1);
+    let est_w = (clipped
+        .lines()
+        .map(|l| l.chars().count())
+        .max()
+        .unwrap_or(16) as u32
+        * 14
+        + 40)
+        .clamp(220, 640);
+    let est_h = ((line_count as u32 + (clipped.chars().count() as u32 / 36)) * 24 + 36)
+        .clamp(72, 560);
+
+    render_card_via_d2d(gpu, est_w, est_h, |dc, dwrite| unsafe {
+        let bg = rgba(250, 252, 255, 1.0);
+        let border = rgba(37, 99, 235, 0.24);
+        let ink = rgba(15, 23, 42, 1.0);
+        if let (Ok(bg_b), Ok(bd_b), Ok(ink_b)) = (
+            dc.CreateSolidColorBrush(&bg, None),
+            dc.CreateSolidColorBrush(&border, None),
+            dc.CreateSolidColorBrush(&ink, None),
+        ) {
+            let card = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: 0.5,
+                    top: 0.5,
+                    right: est_w as f32 - 0.5,
+                    bottom: est_h as f32 - 0.5,
+                },
+                radiusX: 12.0,
+                radiusY: 12.0,
+            };
+            dc.FillRoundedRectangle(&card, &bg_b);
+            dc.DrawRoundedRectangle(&card, &bd_b, 1.2, None);
+
+            let fam = to_wide_null("Microsoft YaHei UI");
+            let loc = to_wide_null("zh-CN");
+            if let Ok(fmt) = dwrite.CreateTextFormat(
+                PCWSTR(fam.as_ptr()),
+                None,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                15.0,
+                PCWSTR(loc.as_ptr()),
+            ) {
+                let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+                let wide: Vec<u16> = clipped.encode_utf16().collect();
+                dc.DrawText(
+                    &wide,
+                    &fmt,
+                    &D2D_RECT_F {
+                        left: 16.0,
+                        top: 14.0,
+                        right: est_w as f32 - 16.0,
+                        bottom: est_h as f32 - 14.0,
+                    },
+                    &ink_b,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+        }
+    })
+}
+
+fn render_card_via_d2d<F>(gpu: &SharedGpu, w: u32, h: u32, draw_fn: F) -> Result<BgraImage, String>
+where
+    F: FnOnce(
+        &windows::Win32::Graphics::Direct2D::ID2D1DeviceContext,
+        &windows::Win32::Graphics::DirectWrite::IDWriteFactory,
+    ),
+{
+    unsafe {
+        let dc = gpu
+            .d2d_device
+            .CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)
+            .map_err(|e| format!("卡片 CreateDeviceContext 失败: {e}"))?;
+        dc.SetUnitMode(D2D1_UNIT_MODE_PIXELS);
+        dc.SetDpi(96.0, 96.0);
+        let props = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+            bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
+            ..Default::default()
+        };
+        let target: ID2D1Bitmap1 = dc
+            .CreateBitmap(D2D_SIZE_U { width: w, height: h }, None, 0, &props)
+            .map_err(|e| format!("创建卡片目标位图失败: {e}"))?;
+        dc.SetTarget(&target);
+        dc.BeginDraw();
+        dc.Clear(Some(&rgba(0, 0, 0, 0.0)));
+        draw_fn(&dc, &gpu.dwrite_factory);
+        dc.EndDraw(None, None)
+            .map_err(|e| format!("卡片 EndDraw 失败: {e}"))?;
+        dc.SetTarget(None);
+
+        let stage_props = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+            bitmapOptions: D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+            ..Default::default()
+        };
+        let stage: ID2D1Bitmap1 = dc
+            .CreateBitmap(D2D_SIZE_U { width: w, height: h }, None, 0, &stage_props)
+            .map_err(|e| format!("创建卡片回读位图失败: {e}"))?;
+        stage
+            .CopyFromBitmap(None, &target, None)
+            .map_err(|e| format!("CopyFromBitmap 失败: {e}"))?;
+        let mapped = stage
+            .Map(D2D1_MAP_OPTIONS_READ)
+            .map_err(|e| format!("Map 失败: {e}"))?;
+        let row_bytes = (w as usize) * 4;
+        let mut pixels = vec![0u8; row_bytes * (h as usize)];
+        for row in 0..h as usize {
+            let src =
+                std::slice::from_raw_parts(mapped.bits.add(row * mapped.pitch as usize), row_bytes);
+            pixels[row * row_bytes..(row + 1) * row_bytes].copy_from_slice(src);
+        }
+        let _ = stage.Unmap();
+        Ok(BgraImage {
+            width: w,
+            height: h,
+            pixels,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ocr::{OcrBlock, OcrLine, OcrWord};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    struct FakeCloudOcr {
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl OcrBackend for FakeCloudOcr {
+        fn is_local_offline(&self) -> bool {
+            false
+        }
+        fn name(&self) -> &'static str {
+            "FakeCloud"
+        }
+        fn recognize(&self, _img: &BgraImage, _lang: &str) -> Result<OcrDocument, String> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(OcrDocument::default())
+        }
+    }
+
+    struct FakeLocalOcr;
+
+    impl OcrBackend for FakeLocalOcr {
+        fn is_local_offline(&self) -> bool {
+            true
+        }
+        fn name(&self) -> &'static str {
+            "FakeLocal"
+        }
+        fn recognize(&self, _img: &BgraImage, _lang: &str) -> Result<OcrDocument, String> {
+            Ok(OcrDocument {
+                lines: vec![OcrLine {
+                    rect_px: RectPx::new(10, 10, 120, 34),
+                    text: "Hello World".to_string(),
+                    words: vec![OcrWord {
+                        rect_px: RectPx::new(10, 10, 120, 34),
+                        text: "Hello World".to_string(),
+                    }],
+                }],
+                blocks: vec![OcrBlock {
+                    id: 0,
+                    rect_px: RectPx::new(10, 10, 120, 34),
+                    text: "Hello World".to_string(),
+                    line_indices: vec![0],
+                }],
+                detected_language: Some("en".to_string()),
+            })
+        }
+    }
+
+    #[test]
+    fn test_pin_background_pre_ocr_strictly_blocks_cloud_backend() {
+        let mut doc = PinDocument::new(
+            PinId(1),
+            BgraImage::new_solid(200, 100, 255, 255, 255, 255),
+            PointPx::new(0, 0),
+        );
+        let cloud_calls = Arc::new(AtomicUsize::new(0));
+        let cloud = FakeCloudOcr {
+            calls: Arc::clone(&cloud_calls),
+        };
+        assert_eq!(doc.run_background_pre_ocr(&cloud).unwrap(), false);
+        assert_eq!(
+            cloud_calls.load(Ordering::SeqCst),
+            0,
+            "严禁贴图后台自动预 OCR 静默上传云端 API"
+        );
+
+        assert_eq!(doc.run_background_pre_ocr(&FakeLocalOcr).unwrap(), true);
+        assert!(doc.ocr_doc.is_some());
+    }
+
+    #[test]
+    fn test_pin_wysiwyg_text_selection_and_alt_drag_override() {
+        let mut doc = PinDocument::new(
+            PinId(2),
+            BgraImage::new_solid(200, 100, 255, 255, 255, 255),
+            PointPx::new(0, 0),
+        );
+        doc.run_background_pre_ocr(&FakeLocalOcr).unwrap();
+        doc.translated_blocks.push(PinTranslatedBlock {
+            block_id: 0,
+            rect_px: RectPx::new(10, 10, 120, 34),
+            original_text: "Hello World".to_string(),
+            translated_text: "你好世界".to_string(),
+        });
+
+        assert_eq!(doc.hit_zone(50.0, 20.0, false), PinHitZone::SelectText);
+        assert_eq!(doc.hit_zone(180.0, 80.0, false), PinHitZone::DragWindow);
+        assert_eq!(doc.hit_zone(50.0, 20.0, true), PinHitZone::DragWindow);
+
+        doc.show_translated = false;
+        assert_eq!(doc.select_text_in_view_rect(5.0, 5.0, 130.0, 40.0), 1);
+        assert_eq!(doc.selected_text().as_deref(), Some("Hello World"));
+
+        assert!(doc.toggle_translated_layer());
+        assert!(doc.show_translated);
+        assert_eq!(doc.select_text_in_view_rect(5.0, 5.0, 130.0, 40.0), 1);
+        assert_eq!(doc.selected_text().as_deref(), Some("你好世界"));
+    }
+
+    #[test]
+    fn test_pin_transform_clamping_rotation_inverse_and_history_cap() {
+        let mut tf = PinTransform::default();
+        tf.zoom_by_factor(100.0);
+        assert!((tf.scale - MAX_PIN_SCALE).abs() < 1e-4);
+        tf.zoom_by_factor(0.001);
+        assert!((tf.scale - MIN_PIN_SCALE).abs() < 1e-4);
+        tf.adjust_opacity(-5.0);
+        assert!((tf.opacity - MIN_PIN_OPACITY).abs() < 1e-4);
+
+        let mut rot = PinTransform::default();
+        rot.rotate_cw_90();
+        let (bx, by) = rot.view_to_base_px(99.5, 0.5, 200, 100);
+        assert!(bx < 1.5 && by < 1.5, "got ({bx}, {by})");
+
+        let mut hist = ClosedPinHistory::default();
+        for i in 0..5 {
+            hist.push(vec![i as u8], PointPx::new(i * 10, 0));
+        }
+        assert_eq!(hist.len(), MAX_CLOSED_HISTORY);
+        assert_eq!(hist.pop_latest().unwrap().png_bytes, vec![4]);
+    }
+}
