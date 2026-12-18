@@ -1,0 +1,8 @@
+/target/
+/data/
+portable.flag
+*.log
+*.tmp
+.DS_Store
+Thumbs.db
+/.superpowers/
