@@ -146,4 +146,4 @@ cargo build --release --locked
 # 产物位于 target\release\lumipin.exe
 ```
 
-详细架构设计与交互规格请参阅 [2026-12-18-lumipin-design.md](docs/superpowers/specs/2026-12-18-lumipin-design.md)。
+详细架构设计与交互规格请参阅 [2026-12-18-lumipin-design.md](docs/superpowers/specs/2026-12-18-lumipin-design.md)，版本发布记录见 [CHANGELOG.md](CHANGELOG.md)。
