@@ -595,18 +595,24 @@ fn decode_dib_bytes(dib: &[u8]) -> Option<BgraImage> {
     if width == 0 || height == 0 || width > 32_768 || height > 32_768 {
         return None;
     }
+    if header.biSize < std::mem::size_of::<BITMAPINFOHEADER>() as u32 {
+        return None;
+    }
     let mut offset = header.biSize as usize;
-    if header.biCompression == 3 {
-        // BI_BITFIELDS 额外 12 字节掩码
-        if header.biSize == 40 {
-            offset += 12;
-        }
+    if header.biCompression == 3 && header.biSize == 40 {
+        offset = offset.checked_add(12)?;
     }
     if bpp != 32 && bpp != 24 {
         return None;
     }
-    let src_stride = (((width as usize) * (bpp as usize) + 31) / 32) * 4;
-    if offset + src_stride * (height as usize) > dib.len() {
+    let src_stride = (width as usize)
+        .checked_mul(bpp as usize)?
+        .checked_add(31)?
+        / 32
+        * 4;
+    let total_bytes = src_stride.checked_mul(height as usize)?;
+    let end = offset.checked_add(total_bytes)?;
+    if end > dib.len() {
         return None;
     }
     let mut pixels = vec![0u8; (width as usize) * (height as usize) * 4];
@@ -749,5 +755,27 @@ mod tests {
             Some(("#00FF88".to_string(), 0, 255, 136))
         );
         assert_eq!(parse_hex_color("hello"), None);
+    }
+
+    #[test]
+    fn test_decode_dib_bytes_rejects_overflow_header() {
+        let header = BITMAPINFOHEADER {
+            biSize: u32::MAX - 8,
+            biWidth: 100,
+            biHeight: 100,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        };
+        let mut raw = vec![0u8; 64];
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                &header as *const BITMAPINFOHEADER as *const u8,
+                raw.as_mut_ptr(),
+                std::mem::size_of::<BITMAPINFOHEADER>(),
+            );
+        }
+        assert!(decode_dib_bytes(&raw).is_none());
     }
 }

@@ -181,14 +181,14 @@ impl PinDocument {
         }
     }
 
-    /// 计算当前贴图窗口应呈现的像素宽高（折叠态返回精巧 76×76 缩略方块）。
+    /// 计算当前贴图窗口应呈现的像素宽高（统一以 `base_image` 物理坐标系为基准，折叠态返回 76×76 缩略方块）。
     pub fn window_pixel_size(&self) -> (u32, u32) {
         if self.transform.collapsed {
             return (76, 76);
         }
         let (ow, oh) = self
             .transform
-            .oriented_size(self.display_image.width, self.display_image.height);
+            .oriented_size(self.base_image.width, self.base_image.height);
         let w = ((ow as f32) * self.transform.scale).round().max(32.0) as u32;
         let h = ((oh as f32) * self.transform.scale).round().max(32.0) as u32;
         (w, h)
@@ -727,5 +727,17 @@ mod tests {
         }
         assert_eq!(hist.len(), MAX_CLOSED_HISTORY);
         assert_eq!(hist.pop_latest().unwrap().png_bytes, vec![4]);
+    }
+
+    #[test]
+    fn test_downscaled_pin_uses_unified_base_coordinate_space() {
+        // 模拟超长图降采样：base_image=400x200, display_image=200x100，窗口与划词都应与 base_image 一致
+        let mut doc = PinDocument::new(
+            PinId(9),
+            BgraImage::new_solid(400, 200, 255, 255, 255, 255),
+            PointPx::new(0, 0),
+        );
+        doc.display_image = BgraImage::new_solid(200, 100, 255, 255, 255, 255);
+        assert_eq!(doc.window_pixel_size(), (400, 200));
     }
 }

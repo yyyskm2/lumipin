@@ -3,8 +3,9 @@
 use crate::coords::{PointPx, RectPx};
 use crate::win::WM_APP_UIA_HIT;
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
-use std::thread::{self, JoinHandle};
+use std::thread;
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
@@ -125,11 +126,11 @@ pub struct UiaProbeResult {
     pub rects: Vec<RectPx>,
 }
 
-/// 截屏会话期间按需运行的轻量后台 UI Automation 子控件探测线程（会话结束即销毁，零闲置开销）。
+/// 截屏会话期间按需运行的轻量后台 UI Automation 子控件探测线程（会话结束即通知后台退出，绝不阻塞 UI 线程）。
 pub struct UiaProbeWorker {
     tx: Option<mpsc::Sender<(u64, PointPx)>>,
     latest: Arc<Mutex<Option<UiaProbeResult>>>,
-    join: Option<JoinHandle<()>>,
+    cancelled: Arc<AtomicBool>,
 }
 
 impl UiaProbeWorker {
@@ -137,59 +138,74 @@ impl UiaProbeWorker {
         let (tx, rx) = mpsc::channel::<(u64, PointPx)>();
         let latest = Arc::new(Mutex::new(None));
         let latest_bg = Arc::clone(&latest);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancel_bg = Arc::clone(&cancelled);
 
-        let join = thread::spawn(move || unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            let automation: Option<IUIAutomation> =
-                CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok();
-            let walker = automation.as_ref().and_then(|a| a.RawViewWalker().ok());
+        let _ = thread::spawn(move || unsafe {
+            let com_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+            // 显式内层作用域确保全部 COM 接口在 CoUninitialize() 前析构，杜绝 COM Release UB。
+            {
+                let automation: Option<IUIAutomation> =
+                    CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok();
+                let walker = automation.as_ref().and_then(|a| a.RawViewWalker().ok());
 
-            while let Ok(mut item) = rx.recv() {
-                // 丢弃积压旧光标点，永远只探测最新位置，保持丝滑零卡顿。
-                while let Ok(newer) = rx.try_recv() {
-                    item = newer;
-                }
-                let (ver, pt) = item;
-                let mut found = Vec::new();
-                if let Some(ref uia) = automation {
-                    if let Ok(mut elem) = uia.ElementFromPoint(POINT { x: pt.x, y: pt.y }) {
-                        for _ in 0..4 {
-                            if let Ok(r) = elem.CurrentBoundingRectangle() {
-                                found.push(RectPx::new(r.left, r.top, r.right, r.bottom));
-                            }
-                            let Some(ref w) = walker else {
-                                break;
-                            };
-                            match w.GetParentElement(&elem) {
-                                Ok(parent) => elem = parent,
-                                Err(_) => break,
+                while let Ok(mut item) = rx.recv() {
+                    if cancel_bg.load(Ordering::Acquire) {
+                        break;
+                    }
+                    while let Ok(newer) = rx.try_recv() {
+                        item = newer;
+                    }
+                    let (ver, pt) = item;
+                    let mut found = Vec::new();
+                    if let Some(ref uia) = automation {
+                        if let Ok(mut elem) = uia.ElementFromPoint(POINT { x: pt.x, y: pt.y }) {
+                            for _ in 0..4 {
+                                if cancel_bg.load(Ordering::Acquire) {
+                                    break;
+                                }
+                                if let Ok(r) = elem.CurrentBoundingRectangle() {
+                                    found.push(RectPx::new(r.left, r.top, r.right, r.bottom));
+                                }
+                                let Some(ref w) = walker else {
+                                    break;
+                                };
+                                match w.GetParentElement(&elem) {
+                                    Ok(parent) => elem = parent,
+                                    Err(_) => break,
+                                }
                             }
                         }
                     }
-                }
-                let normalized = normalize_candidate_hierarchy(found, desktop_bounds);
-                if let Ok(mut guard) = latest_bg.lock() {
-                    *guard = Some(UiaProbeResult {
-                        version: ver,
-                        rects: normalized,
-                    });
-                }
-                if notify_hwnd != 0 {
-                    let _ = PostMessageW(
-                        HWND(notify_hwnd as *mut c_void),
-                        WM_APP_UIA_HIT,
-                        WPARAM(ver as usize),
-                        LPARAM(0),
-                    );
+                    if cancel_bg.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let normalized = normalize_candidate_hierarchy(found, desktop_bounds);
+                    if let Ok(mut guard) = latest_bg.lock() {
+                        *guard = Some(UiaProbeResult {
+                            version: ver,
+                            rects: normalized,
+                        });
+                    }
+                    if notify_hwnd != 0 && !cancel_bg.load(Ordering::Acquire) {
+                        let _ = PostMessageW(
+                            HWND(notify_hwnd as *mut c_void),
+                            WM_APP_UIA_HIT,
+                            WPARAM(ver as usize),
+                            LPARAM(0),
+                        );
+                    }
                 }
             }
-            CoUninitialize();
+            if com_ok {
+                CoUninitialize();
+            }
         });
 
         Self {
             tx: Some(tx),
             latest,
-            join: Some(join),
+            cancelled,
         }
     }
 
@@ -206,10 +222,9 @@ impl UiaProbeWorker {
 
 impl Drop for UiaProbeWorker {
     fn drop(&mut self) {
+        // 先置取消标志再关闭通道，后台线程完成当前 COM 调用后自然退出，绝不在 UI 线程同步阻塞 join。
+        self.cancelled.store(true, Ordering::Release);
         self.tx.take();
-        if let Some(handle) = self.join.take() {
-            let _ = handle.join();
-        }
     }
 }
 

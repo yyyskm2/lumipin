@@ -4,7 +4,7 @@ use crate::translate::http::{url_encode, HttpTransport};
 use crate::translate::TranslateBackend;
 use serde_json::Value;
 use std::collections::VecDeque;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const LRU_CAPACITY: usize = 64;
@@ -19,39 +19,124 @@ struct BingAuth {
     fetched_at: Instant,
 }
 
-/// 免费多源合批翻译实现。
+#[derive(Default)]
+struct SharedFreeCache {
+    lru: VecDeque<((String, String, String), String)>,
+    bing_auth: Option<BingAuth>,
+}
+
+fn global_free_cache() -> &'static Mutex<SharedFreeCache> {
+    static CACHE: OnceLock<Mutex<SharedFreeCache>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        Mutex::new(SharedFreeCache {
+            lru: VecDeque::with_capacity(LRU_CAPACITY),
+            bing_auth: None,
+        })
+    })
+}
+
+/// 免费多源合批翻译实现（支持共享进程级 LRU/BingAuth 或测试独立隔离缓存）。
 pub struct FreeMultiTranslateBackend<T: HttpTransport> {
     transport: Arc<T>,
-    cache: VecDeque<((String, String, String), String)>,
-    bing_auth: Option<BingAuth>,
+    use_shared_cache: bool,
+    local_cache: SharedFreeCache,
 }
 
 impl<T: HttpTransport> FreeMultiTranslateBackend<T> {
     pub fn new(transport: Arc<T>) -> Self {
         Self {
             transport,
-            cache: VecDeque::with_capacity(LRU_CAPACITY),
-            bing_auth: None,
+            use_shared_cache: false,
+            local_cache: SharedFreeCache {
+                lru: VecDeque::with_capacity(LRU_CAPACITY),
+                bing_auth: None,
+            },
+        }
+    }
+
+    /// 生产环境构造：跨截屏/贴图后台线程共享 64 项会话 LRU 与 20 分钟 Bing 鉴权令牌。
+    pub fn new_shared(transport: Arc<T>) -> Self {
+        Self {
+            transport,
+            use_shared_cache: true,
+            local_cache: SharedFreeCache::default(),
         }
     }
 
     fn cache_get(&mut self, key: &(String, String, String)) -> Option<String> {
-        if let Some(pos) = self.cache.iter().position(|(k, _)| k == key) {
-            let entry = self.cache.remove(pos)?;
-            let val = entry.1.clone();
-            self.cache.push_back(entry);
-            return Some(val);
+        if self.use_shared_cache {
+            let mut g = global_free_cache().lock().ok()?;
+            if let Some(pos) = g.lru.iter().position(|(k, _)| k == key) {
+                let entry = g.lru.remove(pos)?;
+                let val = entry.1.clone();
+                g.lru.push_back(entry);
+                return Some(val);
+            }
+            None
+        } else {
+            if let Some(pos) = self.local_cache.lru.iter().position(|(k, _)| k == key) {
+                let entry = self.local_cache.lru.remove(pos)?;
+                let val = entry.1.clone();
+                self.local_cache.lru.push_back(entry);
+                return Some(val);
+            }
+            None
         }
-        None
     }
 
     fn cache_put(&mut self, key: (String, String, String), val: String) {
-        if let Some(pos) = self.cache.iter().position(|(k, _)| k == &key) {
-            self.cache.remove(pos);
-        } else if self.cache.len() >= LRU_CAPACITY {
-            self.cache.pop_front();
+        let put = |lru: &mut VecDeque<((String, String, String), String)>| {
+            if let Some(pos) = lru.iter().position(|(k, _)| k == &key) {
+                lru.remove(pos);
+            } else if lru.len() >= LRU_CAPACITY {
+                lru.pop_front();
+            }
+            lru.push_back((key, val));
+        };
+        if self.use_shared_cache {
+            if let Ok(mut g) = global_free_cache().lock() {
+                put(&mut g.lru);
+            }
+        } else {
+            put(&mut self.local_cache.lru);
         }
-        self.cache.push_back((key, val));
+    }
+
+    fn get_cached_bing_auth(&self) -> Option<BingAuth> {
+        if self.use_shared_cache {
+            global_free_cache().lock().ok().and_then(|g| g.bing_auth.clone())
+        } else {
+            self.local_cache.bing_auth.clone()
+        }
+    }
+
+    fn set_cached_bing_auth(&mut self, auth: Option<BingAuth>) {
+        if self.use_shared_cache {
+            if let Ok(mut g) = global_free_cache().lock() {
+                g.bing_auth = auth;
+            }
+        } else {
+            self.local_cache.bing_auth = auth;
+        }
+    }
+
+    /// 执行单次多源降级请求（不写入 LRU，供合批请求调用避免拼接串污染单块缓存）。
+    fn translate_raw_uncached(&mut self, text: &str, src: &str, dst: &str) -> Result<String, String> {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Ok(String::new());
+        }
+        let primary_err = match self.translate_bing(trimmed, src, dst) {
+            Ok(res) => return Ok(res),
+            Err(e) => e,
+        };
+        if let Ok(res) = self.translate_google(trimmed, src, dst) {
+            return Ok(res);
+        }
+        if let Ok(res) = self.translate_youdao_mobile(trimmed, src, dst) {
+            return Ok(res);
+        }
+        Err(format!("免费多源翻译均不可用 ({primary_err})"))
     }
 
     fn translate_single(&mut self, text: &str, src: &str, dst: &str) -> Result<String, String> {
@@ -63,33 +148,16 @@ impl<T: HttpTransport> FreeMultiTranslateBackend<T> {
         if let Some(cached) = self.cache_get(&key) {
             return Ok(cached);
         }
-
-        let primary_err = match self.translate_bing(trimmed, src, dst) {
-            Ok(res) => {
-                self.cache_put(key, res.clone());
-                return Ok(res);
-            }
-            Err(e) => e,
-        };
-
-        if let Ok(res) = self.translate_google(trimmed, src, dst) {
-            self.cache_put(key, res.clone());
-            return Ok(res);
-        }
-
-        if let Ok(res) = self.translate_youdao_mobile(trimmed, src, dst) {
-            self.cache_put(key, res.clone());
-            return Ok(res);
-        }
-
-        Err(format!("免费多源翻译均不可用 ({primary_err})"))
+        let res = self.translate_raw_uncached(trimmed, src, dst)?;
+        self.cache_put(key, res.clone());
+        Ok(res)
     }
 
     fn get_bing_auth(&mut self, force_refresh: bool) -> Result<BingAuth, String> {
         if !force_refresh {
-            if let Some(auth) = &self.bing_auth {
+            if let Some(auth) = self.get_cached_bing_auth() {
                 if auth.fetched_at.elapsed() < Duration::from_secs(1200) {
-                    return Ok(auth.clone());
+                    return Ok(auth);
                 }
             }
         }
@@ -106,7 +174,7 @@ impl<T: HttpTransport> FreeMultiTranslateBackend<T> {
         let html = String::from_utf8_lossy(&bytes);
         let auth = parse_bing_auth_from_html(&html)
             .ok_or_else(|| "Bing 页面解析 IG/Token 失败".to_string())?;
-        self.bing_auth = Some(auth.clone());
+        self.set_cached_bing_auth(Some(auth.clone()));
         Ok(auth)
     }
 
@@ -138,7 +206,7 @@ impl<T: HttpTransport> FreeMultiTranslateBackend<T> {
             )?;
             if status != 200 {
                 if attempt == 0 {
-                    self.bing_auth = None;
+                    self.set_cached_bing_auth(None);
                     continue;
                 }
                 return Err(format!("Bing HTTP {status}"));
@@ -146,7 +214,7 @@ impl<T: HttpTransport> FreeMultiTranslateBackend<T> {
             let json: Value = match serde_json::from_slice(&bytes) {
                 Ok(v) => v,
                 Err(_) if attempt == 0 => {
-                    self.bing_auth = None;
+                    self.set_cached_bing_auth(None);
                     continue;
                 }
                 Err(_) => return Err("Bing JSON 解析失败".to_string()),
@@ -163,7 +231,7 @@ impl<T: HttpTransport> FreeMultiTranslateBackend<T> {
                 return Ok(translated.to_string());
             }
             if attempt == 0 {
-                self.bing_auth = None;
+                self.set_cached_bing_auth(None);
                 continue;
             }
             return Err("Bing 响应缺少译文".to_string());
@@ -274,7 +342,12 @@ pub fn unpack_batch_payload(translated_all: &str, expected_count: usize) -> Opti
         } else {
             translated_all.len()
         };
-        parts.push(translated_all[start..end].trim().to_string());
+        let piece = translated_all[start..end].trim();
+        // 若某非空源块的译文被吞空，拒绝拆包并退化为逐块翻译。
+        if piece.is_empty() {
+            return None;
+        }
+        parts.push(piece.to_string());
     }
     Some(parts)
 }
@@ -336,10 +409,19 @@ impl<T: HttpTransport> TranslateBackend for FreeMultiTranslateBackend<T> {
                 chunk_start += 1;
             }
 
+            // 单块直接走单条翻译，不加锚点标记防止锚点被翻译源改写透传给用户。
+            if chunk.len() == 1 {
+                let orig_idx = chunk[0];
+                let single =
+                    self.translate_single(&texts[orig_idx], source_lang, target_lang)?;
+                results[orig_idx] = single;
+                continue;
+            }
+
             let chunk_texts: Vec<String> = chunk.iter().map(|&i| texts[i].clone()).collect();
             let packed = pack_batch_payload(&chunk_texts);
             let batch_parsed = self
-                .translate_single(&packed, source_lang, target_lang)
+                .translate_raw_uncached(&packed, source_lang, target_lang)
                 .ok()
                 .and_then(|raw| unpack_batch_payload(&raw, chunk.len()));
 
@@ -506,5 +588,11 @@ mod tests {
         let mut backend = FreeMultiTranslateBackend::new(Arc::clone(&transport));
         let out = backend.translate_batch(&texts, "auto", "zh-CN").unwrap();
         assert_eq!(out, vec!["译文#1".to_string(), "译文#2".to_string()]);
+    }
+
+    #[test]
+    fn test_unpack_rejects_empty_segment_for_non_empty_source() {
+        // 翻译源保留锚点但吞空第 1 块正文时，unpack 必须拒绝以触发逐块降级
+        assert!(unpack_batch_payload("[[LP0]]\n\n[[LP1]]\n译文二", 2).is_none());
     }
 }

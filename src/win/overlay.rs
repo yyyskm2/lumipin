@@ -29,7 +29,7 @@ use crate::win::clipboard::{
 use crate::win::gpu::{rgba, SharedGpu, WindowRenderSurface};
 use crate::win::text_input::{MultilineTextInput, TextEditAction};
 use crate::win::{to_wide_null, WM_APP_OCR_READY, WM_APP_TRANSLATE_READY, WM_APP_UIA_HIT};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -48,6 +48,7 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_NATURAL,
     DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
 };
+use windows::Win32::Graphics::Gdi::ValidateRect;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::Ime::{
     ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext, ImmSetCandidateWindow,
@@ -153,6 +154,12 @@ struct ActiveTextEdit {
     input: MultilineTextInput,
 }
 
+enum PendingOverlayModal {
+    Save,
+    PickSourceLang(HWND),
+    PickTargetLang(HWND),
+}
+
 struct OverlayRuntime<'a> {
     gpu: &'a SharedGpu,
     cfg: &'a AppConfig,
@@ -174,6 +181,7 @@ struct OverlayRuntime<'a> {
     dragging_existing_id: Option<u64>,
     dragging_handle: Option<EditHandle>,
     drag_prev_local: (f32, f32),
+    edit_snapshot_taken: bool,
     text_edit: Option<ActiveTextEdit>,
     cached_mosaiced_sel: Option<(RectPx, BgraImage)>,
 
@@ -192,6 +200,7 @@ struct OverlayRuntime<'a> {
     async_tx: mpsc::Sender<OverlayAsyncMsg>,
     async_rx: mpsc::Receiver<OverlayAsyncMsg>,
     status_toast: Option<String>,
+    pending_modal: Option<PendingOverlayModal>,
 
     done: bool,
     outcome: OverlayOutcome,
@@ -199,6 +208,7 @@ struct OverlayRuntime<'a> {
 
 thread_local! {
     static OVERLAY_PTR: RefCell<*mut c_void> = const { RefCell::new(std::ptr::null_mut()) };
+    static OVERLAY_IN_MODAL: Cell<bool> = const { Cell::new(false) };
 }
 
 /// 启动多屏 Per-Monitor V2 DPI 截屏交互会话并阻塞至用户完成复制/保存/贴图/长截图或取消。
@@ -311,6 +321,7 @@ pub fn run_capture_overlay(
         dragging_existing_id: None,
         dragging_handle: None,
         drag_prev_local: (0.0, 0.0),
+        edit_snapshot_taken: false,
         text_edit: None,
         cached_mosaiced_sel: None,
         source_lang: cfg.source_lang.clone(),
@@ -327,6 +338,7 @@ pub fn run_capture_overlay(
         async_tx,
         async_rx,
         status_toast: None,
+        pending_modal: None,
         done: false,
         outcome: OverlayOutcome::Cancelled,
     };
@@ -342,6 +354,33 @@ pub fn run_capture_overlay(
 
         let mut msg = MSG::default();
         while !rt.done {
+            // 在外层循环无 WndProc 活跃借用时安全执行模态保存/语种菜单，彻底避免嵌套 &mut 别名 UB。
+            if let Some(modal) = rt.pending_modal.take() {
+                OVERLAY_IN_MODAL.with(|f| f.set(true));
+                match modal {
+                    PendingOverlayModal::Save => rt.finish_save_modal(),
+                    PendingOverlayModal::PickSourceLang(h) => {
+                        if let Some(code) = show_lang_popup(h, SOURCE_LANGUAGES, &rt.source_lang) {
+                            rt.source_lang = code;
+                            if rt.translate_mode_active {
+                                rt.trigger_in_place_translate();
+                            } else if rt.ocr_mode_active {
+                                rt.trigger_ocr_and_qr();
+                            }
+                        }
+                    }
+                    PendingOverlayModal::PickTargetLang(h) => {
+                        if let Some(code) = show_lang_popup(h, TARGET_LANGUAGES, &rt.target_lang) {
+                            rt.target_lang = code;
+                            rt.trigger_in_place_translate();
+                        }
+                    }
+                }
+                OVERLAY_IN_MODAL.with(|f| f.set(false));
+                if rt.done {
+                    break;
+                }
+            }
             let r = GetMessageW(&mut msg, HWND::default(), 0, 0);
             if r.0 <= 0 {
                 break;
@@ -365,9 +404,8 @@ pub fn run_capture_overlay(
 }
 
 impl<'a> OverlayRuntime<'a> {
-    fn repaint_all(&mut self) {
+    fn refresh_mosaic_cache_if_needed(&mut self) {
         let sel_opt = self.session.selection_px;
-        // 若选区存在马赛克图元则按需刷新选区马赛克缓存。
         let has_mosaic = self.annotations.items.iter().any(|it| {
             matches!(
                 it.kind,
@@ -386,15 +424,40 @@ impl<'a> OverlayRuntime<'a> {
         } else {
             self.cached_mosaiced_sel = None;
         }
+    }
 
+    fn toolbar_host_bounds(&self) -> Option<RectPx> {
         let focus_mon = self
             .session
             .selection_px
             .map(|s| PointPx::new((s.left + s.right) / 2, (s.top + s.bottom) / 2))
             .unwrap_or(self.session.cursor_px);
+        // 使用 monitor_at 唯一确定工具条宿主屏，即使异形多屏跨屏选区中心落入空洞也不会丢失工具条。
+        self.snapshot
+            .desktop
+            .monitor_at(focus_mon)
+            .map(|m| m.bounds_px)
+    }
 
-        for win in &mut self.windows {
+    fn repaint_one(&mut self, target_hwnd: HWND) {
+        self.refresh_mosaic_cache_if_needed();
+        let host_bounds = self.toolbar_host_bounds();
+        let preview = self
+            .dragging_new_anno
+            .then(|| {
+                build_preview_item(
+                    self.active_tool,
+                    self.active_style,
+                    self.anno_start_local,
+                    self.anno_curr_local,
+                    &self.anno_points,
+                    is_key_down(VK_SHIFT.0),
+                )
+            })
+            .flatten();
+        if let Some(win) = self.windows.iter_mut().find(|w| w.hwnd == target_hwnd) {
             win.hit_buttons.clear();
+            let is_host = host_bounds.is_some_and(|b| b == win.monitor.bounds_px);
             render_single_monitor_overlay(
                 win,
                 self.gpu,
@@ -403,14 +466,7 @@ impl<'a> OverlayRuntime<'a> {
                 &self.annotations,
                 self.active_tool,
                 self.active_style,
-                self.dragging_new_anno.then(|| build_preview_item(
-                    self.active_tool,
-                    self.active_style,
-                    self.anno_start_local,
-                    self.anno_curr_local,
-                    &self.anno_points,
-                    is_key_down(VK_SHIFT.0),
-                )).flatten().as_ref(),
+                preview.as_ref(),
                 self.text_edit.as_ref(),
                 self.cached_mosaiced_sel.as_ref(),
                 self.ocr_mode_active,
@@ -424,7 +480,54 @@ impl<'a> OverlayRuntime<'a> {
                 &self.source_lang,
                 &self.target_lang,
                 self.status_toast.as_deref(),
-                win.monitor.bounds_px.contains(focus_mon),
+                is_host,
+            );
+        }
+    }
+
+    fn repaint_all(&mut self) {
+        self.refresh_mosaic_cache_if_needed();
+        let host_bounds = self.toolbar_host_bounds();
+        let preview = self
+            .dragging_new_anno
+            .then(|| {
+                build_preview_item(
+                    self.active_tool,
+                    self.active_style,
+                    self.anno_start_local,
+                    self.anno_curr_local,
+                    &self.anno_points,
+                    is_key_down(VK_SHIFT.0),
+                )
+            })
+            .flatten();
+
+        for win in &mut self.windows {
+            win.hit_buttons.clear();
+            let is_host = host_bounds.is_some_and(|b| b == win.monitor.bounds_px);
+            render_single_monitor_overlay(
+                win,
+                self.gpu,
+                &self.snapshot,
+                &self.session,
+                &self.annotations,
+                self.active_tool,
+                self.active_style,
+                preview.as_ref(),
+                self.text_edit.as_ref(),
+                self.cached_mosaiced_sel.as_ref(),
+                self.ocr_mode_active,
+                self.ocr_doc.as_ref(),
+                &self.qr_codes,
+                &self.selected_ocr_indices,
+                self.translate_mode_active,
+                self.show_translated,
+                &self.overlay_layouts,
+                &self.selected_trans_indices,
+                &self.source_lang,
+                &self.target_lang,
+                self.status_toast.as_deref(),
+                is_host,
             );
         }
     }
@@ -475,8 +578,8 @@ impl<'a> OverlayRuntime<'a> {
                     with_backdrop: false,
                 },
             );
-            self.session.has_annotations = !self.annotations.is_empty();
         }
+        self.session.has_annotations = !self.annotations.is_empty();
     }
 
     fn trigger_ocr_and_qr(&mut self) {
@@ -545,7 +648,7 @@ impl<'a> OverlayRuntime<'a> {
                 Ok(ocr_doc) if !ocr_doc.blocks.is_empty() => {
                     let texts: Vec<String> =
                         ocr_doc.blocks.iter().map(|b| b.text.clone()).collect();
-                    let mut disp = TranslateDispatcher::new(Arc::new(WinHttpTransport));
+                    let mut disp = TranslateDispatcher::new_shared(Arc::new(WinHttpTransport));
                     let tr_id = disp.next_request_id();
                     match disp.translate_blocks(tr_id, &texts, &src_lang, &dst_lang, &cfg) {
                         Ok(out) => {
@@ -664,7 +767,7 @@ impl<'a> OverlayRuntime<'a> {
         }
     }
 
-    fn finish_save(&mut self) {
+    fn finish_save_modal(&mut self) {
         self.commit_active_text_edit();
         if let Ok((sel, baked)) = self.bake_final_selection_image() {
             let def_dir = if self.cfg.last_save_dir.is_empty() {
@@ -685,6 +788,10 @@ impl<'a> OverlayRuntime<'a> {
                 }
             }
         }
+    }
+
+    fn request_save(&mut self) {
+        self.pending_modal = Some(PendingOverlayModal::Save);
     }
 
     fn finish_pin(&mut self) {
@@ -738,7 +845,7 @@ impl<'a> OverlayRuntime<'a> {
                 }
             }
             ToolbarBtn::Pin => self.finish_pin(),
-            ToolbarBtn::Save => self.finish_save(),
+            ToolbarBtn::Save => self.request_save(),
             ToolbarBtn::Cancel => {
                 self.outcome = OverlayOutcome::Cancelled;
                 self.done = true;
@@ -793,20 +900,10 @@ impl<'a> OverlayRuntime<'a> {
                 self.repaint_all();
             }
             ToolbarBtn::PickSourceLang => {
-                if let Some(code) = show_lang_popup(hwnd, SOURCE_LANGUAGES, &self.source_lang) {
-                    self.source_lang = code;
-                    if self.translate_mode_active {
-                        self.trigger_in_place_translate();
-                    } else if self.ocr_mode_active {
-                        self.trigger_ocr_and_qr();
-                    }
-                }
+                self.pending_modal = Some(PendingOverlayModal::PickSourceLang(hwnd));
             }
             ToolbarBtn::PickTargetLang => {
-                if let Some(code) = show_lang_popup(hwnd, TARGET_LANGUAGES, &self.target_lang) {
-                    self.target_lang = code;
-                    self.trigger_in_place_translate();
-                }
+                self.pending_modal = Some(PendingOverlayModal::PickTargetLang(hwnd));
             }
             ToolbarBtn::ToggleOrigTrans => {
                 if !self.overlay_layouts.is_empty() {
@@ -1597,7 +1694,16 @@ unsafe fn draw_toolbar_and_subbars(
     if show_sub {
         let sub_w = 342.0_f32;
         let sub_h = 34.0_f32;
-        let sub_y = if bar_dip.bottom + 6.0 + sub_h <= mon.bounds_px.height() as f32 / scale - 4.0 {
+        let sel_dip_for_sub = mon.virtual_rect_to_local_dip(sel_px);
+        let mon_h_dip = mon.bounds_px.height() as f32 / scale;
+        let bar_is_above_sel = bar_dip.bottom <= sel_dip_for_sub.top + 2.0;
+        let sub_y = if bar_is_above_sel {
+            if bar_dip.top - 6.0 - sub_h >= 4.0 {
+                bar_dip.top - 6.0 - sub_h
+            } else {
+                (bar_dip.bottom + 6.0).min(mon_h_dip - sub_h - 4.0)
+            }
+        } else if bar_dip.bottom + 6.0 + sub_h <= mon_h_dip - 4.0 {
             bar_dip.bottom + 6.0
         } else {
             (bar_dip.top - 6.0 - sub_h).max(4.0)
@@ -1671,7 +1777,9 @@ unsafe fn draw_toolbar_and_subbars(
         let ctrl_y = if sel_dip.top >= ctrl_h + 34.0 {
             sel_dip.top - ctrl_h - 6.0
         } else {
-            (sel_dip.top + 8.0).min(mon.bounds_px.height() as f32 / scale - ctrl_h - 8.0)
+            (sel_dip.top + 8.0)
+                .max(8.0)
+                .min((mon.bounds_px.height() as f32 / scale - ctrl_h - 8.0).max(8.0))
         };
         let mut items: Vec<(ToolbarBtn, String, bool)> = Vec::new();
         if translate_mode_active {
@@ -1982,9 +2090,11 @@ unsafe extern "system" fn overlay_wnd_proc(
 
     match msg {
         WM_PAINT => {
-            rt.repaint_all();
+            let _ = ValidateRect(hwnd, None);
+            rt.repaint_one(hwnd);
             LRESULT(0)
         }
+        _ if OVERLAY_IN_MODAL.with(|f| f.get()) => DefWindowProcW(hwnd, msg, wparam, lparam),
         WM_APP_UIA_HIT => {
             if let Some(res) = rt.uia_worker.take_latest() {
                 if res.version == rt.uia_version {
@@ -2010,6 +2120,10 @@ unsafe extern "system" fn overlay_wnd_proc(
                 let ly = (vpt.y - sel.top) as f32;
 
                 if let (Some(id), Some(handle)) = (rt.dragging_existing_id, rt.dragging_handle) {
+                    if !rt.edit_snapshot_taken {
+                        rt.annotations.begin_edit_snapshot();
+                        rt.edit_snapshot_taken = true;
+                    }
                     rt.annotations.drag_handle(id, handle, lx, ly);
                     rt.invalidate_mosaic_cache();
                     rt.repaint_all();
@@ -2018,10 +2132,16 @@ unsafe extern "system" fn overlay_wnd_proc(
                 if let Some(id) = rt.dragging_existing_id {
                     let dx = lx - rt.drag_prev_local.0;
                     let dy = ly - rt.drag_prev_local.1;
-                    rt.drag_prev_local = (lx, ly);
-                    rt.annotations.translate_item(id, dx, dy);
-                    rt.invalidate_mosaic_cache();
-                    rt.repaint_all();
+                    if dx.abs() > 0.25 || dy.abs() > 0.25 {
+                        if !rt.edit_snapshot_taken {
+                            rt.annotations.begin_edit_snapshot();
+                            rt.edit_snapshot_taken = true;
+                        }
+                        rt.drag_prev_local = (lx, ly);
+                        rt.annotations.translate_item(id, dx, dy);
+                        rt.invalidate_mosaic_cache();
+                        rt.repaint_all();
+                    }
                     return LRESULT(0);
                 }
                 if rt.dragging_new_anno {
@@ -2112,14 +2232,18 @@ unsafe extern "system" fn overlay_wnd_proc(
                     }
                 }
 
-                // 3. 标注与事后二次编辑交互
-                if rt.active_tool.is_some() || rt.annotations.selected_id.is_some() {
+                // 3. 标注与事后二次编辑交互（只要存在已有标注且未在 OCR/翻译查看模式，即使取消工具也支持直接点选二次编辑）
+                let allow_anno_interact = rt.active_tool.is_some()
+                    || rt.annotations.selected_id.is_some()
+                    || (!rt.annotations.is_empty() && !rt.ocr_mode_active && !rt.translate_mode_active);
+                if allow_anno_interact {
                     rt.commit_active_text_edit();
-                    let _ = SetCapture(hwnd);
+                    let tol = 8.0 * s;
 
                     if rt.active_tool == Some(AnnotationTool::Eraser) {
+                        let _ = SetCapture(hwnd);
                         rt.dragging_new_anno = true;
-                        if rt.annotations.erase_at(lx, ly, 10.0) {
+                        if rt.annotations.erase_at(lx, ly, 10.0 * s) {
                             rt.session.has_annotations = !rt.annotations.is_empty();
                             rt.invalidate_mosaic_cache();
                         }
@@ -2127,33 +2251,39 @@ unsafe extern "system" fn overlay_wnd_proc(
                         return LRESULT(0);
                     }
 
-                    // 3a. 先命中选中图元的控制手柄 -> 拖拽变形
-                    if let Some(handle) = rt.annotations.hit_test_selected_handle(lx, ly, 9.0) {
-                        rt.annotations.begin_edit_snapshot();
+                    // 3a. 先命中选中图元的控制手柄 -> 拖拽变形（开始前规范化一次，延迟到首次移动再压 Undo 快照）
+                    if let Some(handle) = rt.annotations.hit_test_selected_handle(lx, ly, 9.0 * s) {
+                        let _ = SetCapture(hwnd);
+                        if let Some(sel_id) = rt.annotations.selected_id {
+                            rt.annotations.normalize_item_geometry(sel_id);
+                        }
                         rt.dragging_existing_id = rt.annotations.selected_id;
                         rt.dragging_handle = Some(handle);
                         rt.drag_prev_local = (lx, ly);
+                        rt.edit_snapshot_taken = false;
                         rt.repaint_all();
                         return LRESULT(0);
                     }
 
-                    // 3b. 命中已有矢量图元 -> 选中并拖拽平移（实现事后二次编辑）
-                    if let Some(hit_id) = rt.annotations.hit_test(lx, ly, 8.0) {
+                    // 3b. 命中已有矢量图元 -> 选中并准备拖动平移（单击绝不压幽灵 Undo 快照）
+                    if let Some(hit_id) = rt.annotations.hit_test(lx, ly, tol) {
+                        let _ = SetCapture(hwnd);
                         rt.annotations.selected_id = Some(hit_id);
                         if let Some(item) = rt.annotations.get_item(hit_id) {
                             rt.active_style = item.style;
                         }
-                        rt.annotations.begin_edit_snapshot();
                         rt.dragging_existing_id = Some(hit_id);
                         rt.dragging_handle = None;
                         rt.drag_prev_local = (lx, ly);
+                        rt.edit_snapshot_taken = false;
                         rt.repaint_all();
                         return LRESULT(0);
                     }
 
-                    // 3c. 创建新矢量图元
+                    // 3c. 未命中已有图元：若处于绘图工具则创建新图元；若无绘图工具则取消选中并交回选区拖拽
                     rt.annotations.selected_id = None;
                     if let Some(tool) = rt.active_tool {
+                        let _ = SetCapture(hwnd);
                         match tool {
                             AnnotationTool::StepNumber => {
                                 let num = rt.annotations.next_step_number();
@@ -2210,9 +2340,11 @@ unsafe extern "system" fn overlay_wnd_proc(
             let (cx, cy) = lparam_client_px(lparam);
             let vpt = PointPx::new(mon.bounds_px.left + cx, mon.bounds_px.top + cy);
 
-            if rt.dragging_existing_id.is_some() {
-                rt.dragging_existing_id = None;
-                rt.dragging_handle = None;
+            if let Some(edit_id) = rt.dragging_existing_id.take() {
+                if rt.dragging_handle.take().is_some() {
+                    rt.annotations.normalize_item_geometry(edit_id);
+                }
+                rt.edit_snapshot_taken = false;
                 rt.repaint_all();
                 return LRESULT(0);
             }
@@ -2220,17 +2352,26 @@ unsafe extern "system" fn overlay_wnd_proc(
                 rt.dragging_new_anno = false;
                 if let Some(sel) = rt.session.selection_px {
                     rt.anno_curr_local = ((vpt.x - sel.left) as f32, (vpt.y - sel.top) as f32);
-                    if let Some(item) = build_preview_item(
-                        rt.active_tool,
-                        rt.active_style,
-                        rt.anno_start_local,
-                        rt.anno_curr_local,
-                        &rt.anno_points,
-                        is_key_down(VK_SHIFT.0),
-                    ) {
-                        rt.annotations.push_item(item.style, item.kind);
-                        rt.session.has_annotations = true;
-                        rt.invalidate_mosaic_cache();
+                    let drag_dist = (rt.anno_curr_local.0 - rt.anno_start_local.0)
+                        .hypot(rt.anno_curr_local.1 - rt.anno_start_local.1);
+                    let valid_size = drag_dist >= 3.0
+                        || matches!(
+                            rt.active_tool,
+                            Some(AnnotationTool::Pen | AnnotationTool::Highlighter)
+                        ) && rt.anno_points.len() >= 3;
+                    if valid_size {
+                        if let Some(item) = build_preview_item(
+                            rt.active_tool,
+                            rt.active_style,
+                            rt.anno_start_local,
+                            rt.anno_curr_local,
+                            &rt.anno_points,
+                            is_key_down(VK_SHIFT.0),
+                        ) {
+                            rt.annotations.push_item(item.style, item.kind);
+                            rt.session.has_annotations = true;
+                            rt.invalidate_mosaic_cache();
+                        }
                     }
                 }
                 rt.anno_points.clear();
@@ -2436,7 +2577,7 @@ unsafe extern "system" fn overlay_wnd_proc(
                 return LRESULT(0);
             }
             if ctrl && vk == b'S' as u32 {
-                rt.finish_save();
+                rt.request_save();
                 return LRESULT(0);
             }
             if ctrl && vk == b'Z' as u32 {

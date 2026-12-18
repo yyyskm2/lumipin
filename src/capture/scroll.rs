@@ -71,6 +71,11 @@ impl ScrollStitcher {
         if frame.width == 0 || frame.height == 0 {
             return StitchFrameOutcome::NoChange;
         }
+        if self.last_frame.is_some() && self.total_height() >= self.config.max_height_px {
+            return StitchFrameOutcome::ReachedHeightLimit {
+                total_height: self.total_height(),
+            };
+        }
         let Some(ref prev) = self.last_frame else {
             self.width = frame.width;
             self.body_height = frame.height.min(self.config.max_height_px);
@@ -136,14 +141,19 @@ impl ScrollStitcher {
             return StitchFrameOutcome::ScrolledTooFast;
         }
 
-        // 2. 在动态带内精确搜索垂直向下滚动偏移 delta_y。
-        let Some(delta_y) = find_vertical_scroll_delta(prev, &frame, dyn_top, dyn_bottom, active_w)
+        // 2. 在有效动态带内搜索位移（若上一帧底栏刚收缩，prev 的旧静止底带仍与新帧顶部匹配）。
+        let prev_search_bottom = if self.frame_count > 1 && footer_h < self.fixed_footer_h as usize {
+            h.saturating_sub(self.fixed_footer_h as usize)
+        } else {
+            dyn_bottom
+        };
+        let match_bottom = prev_search_bottom.min(dyn_bottom);
+        let Some(delta_y) = find_vertical_scroll_delta(prev, &frame, dyn_top, match_bottom, active_w)
         else {
             return StitchFrameOutcome::ScrolledTooFast;
         };
 
         let row_bytes = w * 4;
-        // 首次确认固定底栏高度时，将首帧尾部已拼入的底栏抽离至 latest_footer_pixels，杜绝重复粘连。
         if self.frame_count == 1 {
             self.fixed_header_h = header_h as u32;
             self.fixed_footer_h = footer_h as u32;
@@ -151,11 +161,29 @@ impl ScrollStitcher {
                 self.body_height -= footer_h as u32;
                 self.body_pixels.truncate(row_bytes * (self.body_height as usize));
             }
+        } else {
+            // 若后续帧探测到的固定底栏缩小（例如首帧底部偶发静态留白），将原先多裁的 [h-old..h-new) 行补回 body，
+            // 严格维护 dyn_bottom == h - self.fixed_footer_h 不变式，杜绝重复粘连。
+            self.fixed_header_h = header_h as u32;
+            let old_footer = self.fixed_footer_h as usize;
+            if footer_h < old_footer {
+                let restore_start = h - old_footer;
+                let restore_end = h - footer_h;
+                let restore_rows = restore_end - restore_start;
+                self.body_pixels.extend_from_slice(
+                    &prev.pixels[restore_start * row_bytes..restore_end * row_bytes],
+                );
+                self.body_height += restore_rows as u32;
+                self.fixed_footer_h = footer_h as u32;
+            }
         }
+
         if self.fixed_footer_h > 0 {
             let fh = self.fixed_footer_h as usize;
             let f_start = (h - fh) * row_bytes;
             self.latest_footer_pixels = frame.pixels[f_start..h * row_bytes].to_vec();
+        } else {
+            self.latest_footer_pixels.clear();
         }
 
         // 3. 将新增动态滚动行追加至 body_pixels，并执行 30,000 px 安全封顶保护。
@@ -379,11 +407,13 @@ fn compute_overlap_ncc(
         }
         r2 += row_step;
     }
-    let denom = (da2 * db2).sqrt();
-    if denom < 1e-6 {
-        // 两者均为纯平区域时，若误差极低则视为相关。
-        return 1.0;
+    let std_a = (da2 / n as f64).sqrt();
+    let std_b = (db2 / n as f64).sqrt();
+    // 纯平无纹理空白区无法确定真实垂直偏移，拒绝匹配防误判 delta=1。
+    if std_a < 2.5 || std_b < 2.5 {
+        return 0.0;
     }
+    let denom = (da2 * db2).sqrt();
     (num / denom) as f32
 }
 
@@ -604,5 +634,68 @@ mod tests {
             "重叠行A\n重叠行B\n第5行\n第6行".to_string(),
         ]);
         assert_eq!(merged, "第1行\n第2行\n重叠行A\n重叠行B\n第5行\n第6行");
+    }
+
+    #[test]
+    fn test_stitch_footer_shrink_does_not_duplicate_rows() {
+        let page = make_synthetic_long_page(200, 700);
+        let view_h = 260;
+        let header_h = 20;
+        let footer_h = 24;
+
+        let mut f0 = slice_frame_with_fixed_bars(&page, 0, view_h, header_h, footer_h);
+        let mut f1 = slice_frame_with_fixed_bars(&page, 60, view_h, header_h, footer_h);
+        // 模拟 f0 与 f1 在底栏上方额外还有 36px 暂时静止的留白，导致第 1 次探测到 footer=60px
+        let row_bytes = (200 * 4) as usize;
+        for y in (view_h - 60)..(view_h - footer_h) {
+            let off = (y as usize) * row_bytes;
+            f0.pixels[off..off + row_bytes].fill(250);
+            f1.pixels[off..off + row_bytes].fill(250);
+        }
+        // 第 3 帧滚动后真实内容滚入原留白区，footer 收缩回真实 24px
+        let f2 = slice_frame_with_fixed_bars(&page, 120, view_h, header_h, footer_h);
+
+        let mut stitcher = ScrollStitcher::new(ScrollStitchConfig::default());
+        assert_eq!(stitcher.push_frame(f0), StitchFrameOutcome::Initialized);
+        assert!(matches!(
+            stitcher.push_frame(f1),
+            StitchFrameOutcome::Appended { delta_y: 60, .. }
+        ));
+        let res2 = stitcher.push_frame(f2);
+        assert_eq!(
+            res2,
+            StitchFrameOutcome::Appended {
+                delta_y: 60,
+                total_height: view_h + 120
+            },
+            "底栏收缩后总高度必须严格等于 view_h + 120，不能重复粘连底栏上方内容"
+        );
+        assert_eq!(stitcher.finalize().unwrap().height, view_h + 120);
+    }
+
+    #[test]
+    fn test_stitch_rejects_flat_blank_overlap_as_too_fast() {
+        // 首帧仅顶部有少量纹理，下半全白；次帧全白（无真实重叠特征）
+        let mut f0 = BgraImage::new_solid(200, 200, 255, 255, 255, 255);
+        for y in 0..20 {
+            for x in 0..200 {
+                let idx = ((y * 200 + x) * 4) as usize;
+                f0.pixels[idx] = ((x * 13 + y * 7) & 0xFF) as u8;
+            }
+        }
+        let mut f1 = BgraImage::new_solid(200, 200, 255, 255, 255, 255);
+        for y in 180..200 {
+            for x in 0..200 {
+                let idx = ((y * 200 + x) * 4) as usize;
+                f1.pixels[idx] = ((x * 29 + y * 11) & 0xFF) as u8;
+            }
+        }
+        let mut stitcher = ScrollStitcher::new(ScrollStitchConfig::default());
+        stitcher.push_frame(f0);
+        assert_eq!(
+            stitcher.push_frame(f1),
+            StitchFrameOutcome::ScrolledTooFast,
+            "纯平大空白重叠绝不能误判为 delta=1"
+        );
     }
 }

@@ -8,6 +8,9 @@ use windows::Win32::Foundation::{HLOCAL, LocalFree};
 use windows::Win32::Security::Cryptography::{
     CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
 };
+use windows::Win32::Storage::FileSystem::{
+    MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+};
 
 /// OCR 引擎选择。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -309,11 +312,26 @@ pub fn save_config(paths: &DataPaths, cfg: &AppConfig) -> Result<(), String> {
         .map_err(|e| format!("序列化配置失败: {e}"))?;
     let tmp = paths.config_file.with_extension("json.tmp");
     fs::write(&tmp, json.as_bytes()).map_err(|e| format!("写入临时配置失败: {e}"))?;
-    // Windows 上原子替换：若目标存在先移除再重命名。
-    if paths.config_file.exists() {
-        let _ = fs::remove_file(&paths.config_file);
+    // 使用 Windows 原生 MoveFileExW 原子覆盖替换，杜绝先删后改导致崩溃丢配置。
+    let src_w: Vec<u16> = tmp
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(Some(0))
+        .collect();
+    let dst_w: Vec<u16> = paths
+        .config_file
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(Some(0))
+        .collect();
+    unsafe {
+        MoveFileExW(
+            PCWSTR(src_w.as_ptr()),
+            PCWSTR(dst_w.as_ptr()),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+        .map_err(|e| format!("原子替换配置文件失败: {e}"))?;
     }
-    fs::rename(&tmp, &paths.config_file).map_err(|e| format!("替换配置文件失败: {e}"))?;
     Ok(())
 }
 

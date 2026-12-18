@@ -83,6 +83,15 @@ impl<T: HttpTransport> TranslateDispatcher<T> {
         }
     }
 
+    /// 生产环境构造：跨截屏/贴图后台线程共享 64 项会话 LRU 与 Bing 鉴权缓存。
+    pub fn new_shared(transport: Arc<T>) -> Self {
+        Self {
+            latest_request_id: Arc::new(AtomicU64::new(0)),
+            free: FreeMultiTranslateBackend::new_shared(Arc::clone(&transport)),
+            transport,
+        }
+    }
+
     /// 申请一个新的单调递增请求号（用于在并发切换目标语言时丢弃过时响应）。
     pub fn next_request_id(&self) -> u64 {
         self.latest_request_id.fetch_add(1, Ordering::SeqCst) + 1

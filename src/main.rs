@@ -1,4 +1,4 @@
-//! LumiPin 主程序入口：单进程单实例常驻、按需懒初始化 GPU、热键/托盘调度、截屏/贴图/长截图/原位翻译与设置中心全链路闭环。
+//! LumiPin 主程序入口：单进程单实例常驻、零重入外层命令队列调度、按需懒初始化 GPU、热键事务回滚与多屏负坐标适配。
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -13,18 +13,19 @@ use lumipin::pin::{
 use lumipin::win::clipboard::{read_clipboard_content, ClipboardContent};
 use lumipin::win::gpu::{trim_working_set_only, SharedGpu};
 use lumipin::win::hotkey::{
-    is_auto_start_enabled, register_global_hotkey, set_auto_start, unregister_global_hotkey,
-    HOTKEY_ID_CAPTURE, HOTKEY_ID_PIN, HOTKEY_ID_TOGGLE_PINS,
+    apply_hotkey_change_with, is_auto_start_enabled, register_global_hotkey, set_auto_start,
+    unregister_global_hotkey, HOTKEY_ID_CAPTURE, HOTKEY_ID_PIN, HOTKEY_ID_TOGGLE_PINS,
 };
 use lumipin::win::overlay::{run_capture_overlay, OverlayOutcome};
 use lumipin::win::scroll_ui::{run_scroll_capture_session, ScrollSessionResult};
 use lumipin::win::settings_dialog::show_settings_dialog;
 use lumipin::win::tray::{create_app_icon, show_tray_menu, TrayAction, TrayIcon};
 use lumipin::win::{
-    enable_per_monitor_dpi_v2, to_wide_null, WM_APP_PIN_EVENT, WM_APP_TRAY, WM_APP_WAKE_EXISTING,
+    enable_per_monitor_dpi_v2, enumerate_virtual_desktop, to_wide_null, WM_APP_PIN_EVENT,
+    WM_APP_TRAY, WM_APP_WAKE_EXISTING,
 };
 use std::cell::RefCell;
-use std::ffi::c_void;
+use std::collections::VecDeque;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT,
@@ -55,20 +56,38 @@ impl Drop for SingleInstanceGuard {
     }
 }
 
+/// 由 `host_wnd_proc` 极简入队、在 `main()` 外层消息循环无活跃借用时安全执行的顶层动作，彻底消除嵌套模态 `&mut` 别名 UB。
+enum HostCommand {
+    StartCapture,
+    PinClipboard,
+    ToggleAllPins,
+    ShowTrayMenu,
+    DrainPinEvents,
+    WakeExisting,
+}
+
+thread_local! {
+    static HOST_CMD_QUEUE: RefCell<VecDeque<HostCommand>> = const { RefCell::new(VecDeque::new()) };
+}
+
+fn push_host_cmd(cmd: HostCommand) {
+    HOST_CMD_QUEUE.with(|q| q.borrow_mut().push_back(cmd));
+}
+
+fn pop_host_cmd() -> Option<HostCommand> {
+    HOST_CMD_QUEUE.with(|q| q.borrow_mut().pop_front())
+}
+
 struct AppHost {
     hwnd: HWND,
     paths: DataPaths,
     config: AppConfig,
     tray: TrayIcon,
-    /// 懒初始化共享 GPU 设备：冷启动驻留阶段不提前分配重型图形上下文，确保静默内存压至 ~6–12 MB。
     gpu: Option<SharedGpu>,
     pin_mgr: PinWindowManager,
     recent_selections: Vec<RectPx>,
     capturing: bool,
-}
-
-thread_local! {
-    static APP_HOST_PTR: RefCell<*mut c_void> = const { RefCell::new(std::ptr::null_mut()) };
+    settings_open: bool,
 }
 
 impl AppHost {
@@ -103,7 +122,8 @@ impl AppHost {
             conflicts.push(e);
         }
         if !conflicts.is_empty() {
-            self.tray.show_balloon("LumiPin 热键提醒", &conflicts.join("\n"));
+            self.tray
+                .show_balloon("LumiPin 热键提醒", &conflicts.join("\n"));
         }
     }
 
@@ -117,8 +137,46 @@ impl AppHost {
         self.recent_selections.push(rc);
     }
 
+    fn process_pending_commands(&mut self) {
+        while let Some(cmd) = pop_host_cmd() {
+            match cmd {
+                HostCommand::StartCapture => self.start_capture(),
+                HostCommand::PinClipboard => self.pin_from_clipboard(),
+                HostCommand::ToggleAllPins => self.pin_mgr.toggle_all_visible(),
+                HostCommand::DrainPinEvents => {
+                    if let Some(ref gpu) = self.gpu {
+                        self.pin_mgr.drain_async_events(gpu);
+                    }
+                }
+                HostCommand::WakeExisting => {
+                    self.tray.show_balloon(
+                        "LumiPin 已在后台运行",
+                        &format!(
+                            "按 {} 截屏，按 {} 贴图，右键托盘图标打开设置",
+                            self.config.hotkey_capture, self.config.hotkey_pin
+                        ),
+                    );
+                }
+                HostCommand::ShowTrayMenu => {
+                    if let Some(act) = show_tray_menu(
+                        self.hwnd,
+                        &self.config.hotkey_capture,
+                        &self.config.hotkey_pin,
+                        is_auto_start_enabled(),
+                        self.pin_mgr.active_count(),
+                        self.pin_mgr.all_visible,
+                        self.pin_mgr.closed_history.len(),
+                        self.pin_mgr.any_click_through(),
+                    ) {
+                        self.handle_tray_action(act);
+                    }
+                }
+            }
+        }
+    }
+
     fn start_capture(&mut self) {
-        if self.capturing {
+        if self.capturing || self.settings_open {
             return;
         }
         self.capturing = true;
@@ -137,10 +195,11 @@ impl AppHost {
             self.capturing = false;
             return;
         }
+        let cfg_snapshot = self.config.clone();
         let gpu_ref = self.gpu.as_ref().unwrap();
         let outcome = run_capture_overlay(
             gpu_ref,
-            &self.config,
+            &cfg_snapshot,
             snap,
             win_rects,
             self.recent_selections.clone(),
@@ -192,7 +251,8 @@ impl AppHost {
             }
             Ok(OverlayOutcome::StartScrollCapture { region_px }) => {
                 self.push_recent_selection(region_px);
-                match run_scroll_capture_session(region_px, &self.config) {
+                let cfg_scroll = self.config.clone();
+                match run_scroll_capture_session(region_px, &cfg_scroll) {
                     ScrollSessionResult::Cancelled => {}
                     ScrollSessionResult::CompletedCopied => {
                         self.tray.show_balloon("滚动长截图", "长图已复制到剪贴板");
@@ -241,7 +301,7 @@ impl AppHost {
         unsafe {
             let _ = GetCursorPos(&mut cur);
         }
-        let pos = PointPx::new((cur.x - 80).max(16), (cur.y - 40).max(16));
+        let cur_pt = PointPx::new(cur.x, cur.y);
 
         let img_res = {
             let gpu = self.gpu.as_ref().unwrap();
@@ -256,6 +316,19 @@ impl AppHost {
         };
         match img_res {
             Ok(img) => {
+                // 按当前鼠标所在显示器（含负坐标副屏）工作区夹紧贴图初始位置，绝不踢飞主屏。
+                let desktop = enumerate_virtual_desktop();
+                let pos = if let Some(mon) = desktop.monitor_at(cur_pt) {
+                    let wa = mon.work_area_px;
+                    let w = (img.width as i32).min(wa.width());
+                    let h = (img.height as i32).min(wa.height());
+                    PointPx::new(
+                        (cur_pt.x - w / 2).clamp(wa.left, wa.right - w),
+                        (cur_pt.y - h / 2).clamp(wa.top, wa.bottom - h),
+                    )
+                } else {
+                    PointPx::new(cur_pt.x - 80, cur_pt.y - 40)
+                };
                 let doc = PinDocument::new(PinId(0), img, pos);
                 if let Some(ref gpu) = self.gpu {
                     let _ = self.pin_mgr.spawn_pin(gpu, &self.config, doc, Vec::new());
@@ -269,9 +342,66 @@ impl AppHost {
     }
 
     fn open_settings(&mut self) {
+        if self.settings_open || self.capturing {
+            return;
+        }
+        self.settings_open = true;
         self.config.auto_start = is_auto_start_enabled();
-        if let Some(new_cfg) = show_settings_dialog(self.hwnd, &self.config, self.paths.portable) {
-            let auto_changed = new_cfg.auto_start != self.config.auto_start;
+        let current_snapshot = self.config.clone();
+        let result = show_settings_dialog(self.hwnd, &current_snapshot, self.paths.portable);
+        self.settings_open = false;
+
+        if let Some(mut new_cfg) = result {
+            let old_cfg = self.config.clone();
+            let auto_changed = new_cfg.auto_start != old_cfg.auto_start;
+
+            // 事务性应用热键变更：冲突时自动回滚旧热键并弹出托盘气泡提醒。
+            let mut conflicts = Vec::new();
+            let hwnd = self.hwnd;
+            if new_cfg.hotkey_capture != old_cfg.hotkey_capture {
+                match apply_hotkey_change_with(
+                    &old_cfg.hotkey_capture,
+                    &new_cfg.hotkey_capture,
+                    |spec| register_global_hotkey(hwnd, HOTKEY_ID_CAPTURE, spec),
+                ) {
+                    Ok(ok) => new_cfg.hotkey_capture = ok,
+                    Err((rolled, err)) => {
+                        new_cfg.hotkey_capture = rolled;
+                        conflicts.push(err);
+                    }
+                }
+            }
+            if new_cfg.hotkey_pin != old_cfg.hotkey_pin {
+                match apply_hotkey_change_with(
+                    &old_cfg.hotkey_pin,
+                    &new_cfg.hotkey_pin,
+                    |spec| register_global_hotkey(hwnd, HOTKEY_ID_PIN, spec),
+                ) {
+                    Ok(ok) => new_cfg.hotkey_pin = ok,
+                    Err((rolled, err)) => {
+                        new_cfg.hotkey_pin = rolled;
+                        conflicts.push(err);
+                    }
+                }
+            }
+            if new_cfg.hotkey_toggle_pins != old_cfg.hotkey_toggle_pins {
+                match apply_hotkey_change_with(
+                    &old_cfg.hotkey_toggle_pins,
+                    &new_cfg.hotkey_toggle_pins,
+                    |spec| register_global_hotkey(hwnd, HOTKEY_ID_TOGGLE_PINS, spec),
+                ) {
+                    Ok(ok) => new_cfg.hotkey_toggle_pins = ok,
+                    Err((rolled, err)) => {
+                        new_cfg.hotkey_toggle_pins = rolled;
+                        conflicts.push(err);
+                    }
+                }
+            }
+            if !conflicts.is_empty() {
+                self.tray
+                    .show_balloon("热键冲突已回滚", &conflicts.join("\n"));
+            }
+
             self.config = new_cfg;
             if let Err(e) = save_config(&self.paths, &self.config) {
                 self.tray.show_balloon("配置保存失败", &e);
@@ -281,7 +411,6 @@ impl AppHost {
                     let _ = set_auto_start(self.config.auto_start, &exe);
                 }
             }
-            self.register_all_hotkeys();
             self.bind_pin_context();
         }
     }
@@ -346,18 +475,12 @@ unsafe extern "system" fn host_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    let ptr = APP_HOST_PTR.with(|p| *p.borrow());
-    if ptr.is_null() {
-        return DefWindowProcW(hwnd, msg, wparam, lparam);
-    }
-    let host = &mut *(ptr as *mut AppHost);
-
     match msg {
         WM_HOTKEY => {
             match wparam.0 as i32 {
-                HOTKEY_ID_CAPTURE => host.start_capture(),
-                HOTKEY_ID_PIN => host.pin_from_clipboard(),
-                HOTKEY_ID_TOGGLE_PINS => host.pin_mgr.toggle_all_visible(),
+                HOTKEY_ID_CAPTURE => push_host_cmd(HostCommand::StartCapture),
+                HOTKEY_ID_PIN => push_host_cmd(HostCommand::PinClipboard),
+                HOTKEY_ID_TOGGLE_PINS => push_host_cmd(HostCommand::ToggleAllPins),
                 _ => {}
             }
             LRESULT(0)
@@ -365,37 +488,18 @@ unsafe extern "system" fn host_wnd_proc(
         WM_APP_TRAY => {
             let ev = (lparam.0 & 0xFFFF) as u32;
             if ev == WM_RBUTTONUP {
-                if let Some(act) = show_tray_menu(
-                    hwnd,
-                    &host.config.hotkey_capture,
-                    &host.config.hotkey_pin,
-                    is_auto_start_enabled(),
-                    host.pin_mgr.active_count(),
-                    host.pin_mgr.all_visible,
-                    host.pin_mgr.closed_history.len(),
-                    host.pin_mgr.any_click_through(),
-                ) {
-                    host.handle_tray_action(act);
-                }
+                push_host_cmd(HostCommand::ShowTrayMenu);
             } else if ev == WM_LBUTTONDBLCLK {
-                host.start_capture();
+                push_host_cmd(HostCommand::StartCapture);
             }
             LRESULT(0)
         }
         WM_APP_PIN_EVENT => {
-            if let Some(ref gpu) = host.gpu {
-                host.pin_mgr.drain_async_events(gpu);
-            }
+            push_host_cmd(HostCommand::DrainPinEvents);
             LRESULT(0)
         }
         WM_APP_WAKE_EXISTING => {
-            host.tray.show_balloon(
-                "LumiPin 已在后台运行",
-                &format!(
-                    "按 {} 截屏，按 {} 贴图，右键托盘图标打开设置",
-                    host.config.hotkey_capture, host.config.hotkey_pin
-                ),
-            );
+            push_host_cmd(HostCommand::WakeExisting);
             LRESULT(0)
         }
         WM_DESTROY => {
@@ -467,11 +571,10 @@ fn main() {
         pin_mgr: PinWindowManager::new(hwnd),
         recent_selections: Vec::new(),
         capturing: false,
+        settings_open: false,
     };
 
-    APP_HOST_PTR.with(|p| *p.borrow_mut() = (&mut host as *mut AppHost) as *mut c_void);
     host.register_all_hotkeys();
-    // 冷启动阶段温和修剪工作集，保持静默后台极致轻量化。
     trim_working_set_only();
 
     unsafe {
@@ -479,9 +582,10 @@ fn main() {
         while GetMessageW(&mut msg, HWND::default(), 0, 0).0 > 0 {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
+            // 在 DispatchMessageW 返回后无任何 WndProc 活跃借用时统一消费顶层命令，彻底根除嵌套模态 UB。
+            host.process_pending_commands();
         }
         PinWindowManager::unbind_thread_context();
-        APP_HOST_PTR.with(|p| *p.borrow_mut() = std::ptr::null_mut());
         let _ = DestroyWindow(hwnd);
     }
 }

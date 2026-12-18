@@ -340,7 +340,26 @@ impl AnnotationDoc {
         true
     }
 
-    /// 通过指定控制手柄实时调整选中图元形状或端点。
+    /// 拖拽前规范化矩形/椭圆/马赛克框的 `(x0 <= x1, y0 <= y1)`，保障拖拽跨对边时锚点稳定不跳变。
+    pub fn normalize_item_geometry(&mut self, id: u64) {
+        if let Some(item) = self.get_item_mut(id) {
+            match &mut item.kind {
+                AnnotationKind::Rect { x0, y0, x1, y1 }
+                | AnnotationKind::Ellipse { x0, y0, x1, y1 }
+                | AnnotationKind::MosaicRect { x0, y0, x1, y1 } => {
+                    if *x0 > *x1 {
+                        std::mem::swap(x0, x1);
+                    }
+                    if *y0 > *y1 {
+                        std::mem::swap(y0, y1);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// 通过指定控制手柄实时调整选中图元形状或端点（按固定字段写入，跨对边不互换锁死）。
     pub fn drag_handle(&mut self, id: u64, handle: EditHandle, x: f32, y: f32) -> bool {
         let Some(item) = self.get_item_mut(id) else {
             return false;
@@ -361,33 +380,29 @@ impl AnnotationDoc {
             },
             AnnotationKind::Rect { x0, y0, x1, y1 }
             | AnnotationKind::Ellipse { x0, y0, x1, y1 }
-            | AnnotationKind::MosaicRect { x0, y0, x1, y1 } => {
-                let (l, r) = if *x0 <= *x1 { (x0, x1) } else { (x1, x0) };
-                let (t, b) = if *y0 <= *y1 { (y0, y1) } else { (y1, y0) };
-                match handle {
-                    EditHandle::TopLeft => {
-                        *l = x;
-                        *t = y;
-                        true
-                    }
-                    EditHandle::TopRight => {
-                        *r = x;
-                        *t = y;
-                        true
-                    }
-                    EditHandle::BottomRight => {
-                        *r = x;
-                        *b = y;
-                        true
-                    }
-                    EditHandle::BottomLeft => {
-                        *l = x;
-                        *b = y;
-                        true
-                    }
-                    _ => false,
+            | AnnotationKind::MosaicRect { x0, y0, x1, y1 } => match handle {
+                EditHandle::TopLeft => {
+                    *x0 = x;
+                    *y0 = y;
+                    true
                 }
-            }
+                EditHandle::TopRight => {
+                    *x1 = x;
+                    *y0 = y;
+                    true
+                }
+                EditHandle::BottomRight => {
+                    *x1 = x;
+                    *y1 = y;
+                    true
+                }
+                EditHandle::BottomLeft => {
+                    *x0 = x;
+                    *y1 = y;
+                    true
+                }
+                _ => false,
+            },
             _ => false,
         }
     }
@@ -476,12 +491,17 @@ impl AnnotationDoc {
         true
     }
 
-    /// 重做已撤销操作（`Ctrl+Y`）。
+    /// 重做已撤销操作（`Ctrl+Y`），并自动清理失效的悬空 `selected_id`。
     pub fn redo(&mut self) -> bool {
         let Some(next) = self.redo_stack.pop() else {
             return false;
         };
         self.undo_stack.push(std::mem::replace(&mut self.items, next));
+        if let Some(sel) = self.selected_id {
+            if self.get_item(sel).is_none() {
+                self.selected_id = None;
+            }
+        }
         true
     }
 
@@ -792,5 +812,39 @@ mod tests {
         if let AnnotationKind::Text { text, .. } = &doc.items[0].kind {
             assert_eq!(text, "旧文本");
         }
+    }
+
+    #[test]
+    fn test_drag_handle_crossing_opposite_edge_stays_stable_and_redo_clears_selection() {
+        let mut doc = AnnotationDoc::new();
+        let rid = doc.push_item(
+            AnnotationStyle::default(),
+            AnnotationKind::Rect {
+                x0: 20.0,
+                y0: 20.0,
+                x1: 100.0,
+                y1: 80.0,
+            },
+        );
+        // 连续把 TopLeft 拖过右边 x=100 到 150 再到 180：原右边界 x1=100 必须保持不动！
+        assert!(doc.drag_handle(rid, EditHandle::TopLeft, 150.0, 40.0));
+        assert!(doc.drag_handle(rid, EditHandle::TopLeft, 180.0, 40.0));
+        assert_eq!(
+            doc.items[0].kind,
+            AnnotationKind::Rect {
+                x0: 180.0,
+                y0: 40.0,
+                x1: 100.0,
+                y1: 80.0
+            }
+        );
+
+        // 删除 -> 撤销 -> 选中 -> 重做删除：selected_id 必须清空防悬空
+        doc.selected_id = Some(rid);
+        assert!(doc.delete_selected());
+        assert!(doc.undo());
+        doc.selected_id = Some(rid);
+        assert!(doc.redo());
+        assert_eq!(doc.selected_id, None, "redo 删除后必须清理悬空 selected_id");
     }
 }
