@@ -1,5 +1,7 @@
 //! 双轨可插拔 OCR 抽象、结果模型与逻辑段落聚类算法（Block Clustering）。
 
+pub mod custom_vision;
+pub mod qrcode;
 pub mod winrt_ocr;
 
 use crate::coords::RectPx;

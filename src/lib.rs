@@ -6,4 +6,5 @@ pub mod config;
 pub mod coords;
 pub mod ocr;
 pub mod pin;
+pub mod translate;
 pub mod win;

@@ -1,0 +1,202 @@
+//! 双轨可插拔翻译引擎抽象、语种定义、合批调度、单调请求号防乱序与原位覆盖排版。
+
+pub mod free_multi;
+pub mod http;
+pub mod openai_compat;
+pub mod overlay_layout;
+
+use crate::config::{AppConfig, TranslateEngineKind};
+use crate::translate::free_multi::FreeMultiTranslateBackend;
+use crate::translate::http::HttpTransport;
+use crate::translate::openai_compat::OpenAiCompatTranslateBackend;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+/// 内置常用语言条目 `(code, display_label)`。
+pub const SOURCE_LANGUAGES: &[(&str, &str)] = &[
+    ("auto", "自动识别"),
+    ("en", "英语"),
+    ("zh-CN", "中文"),
+    ("ja", "日语"),
+    ("ko", "韩语"),
+    ("fr", "法语"),
+    ("de", "德语"),
+    ("ru", "俄语"),
+    ("es", "西班牙语"),
+];
+
+/// 内置目标翻译语言条目（默认简体中文 `zh-CN`）。
+pub const TARGET_LANGUAGES: &[(&str, &str)] = &[
+    ("zh-CN", "简体中文"),
+    ("zh-TW", "繁体中文"),
+    ("en", "英语"),
+    ("ja", "日语"),
+    ("ko", "韩语"),
+    ("fr", "法语"),
+    ("de", "德语"),
+    ("ru", "俄语"),
+];
+
+/// 查找语言显示标签。
+pub fn lang_display_label(code: &str) -> &'static str {
+    SOURCE_LANGUAGES
+        .iter()
+        .chain(TARGET_LANGUAGES.iter())
+        .find(|(c, _)| c.eq_ignore_ascii_case(code))
+        .map(|(_, l)| *l)
+        .unwrap_or("简体中文")
+}
+
+/// 批量翻译结果载荷。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchTranslateOutput {
+    pub request_id: u64,
+    pub translations: Vec<String>,
+    pub provider: String,
+    pub used_fallback: bool,
+}
+
+/// 翻译引擎统一抽象。
+pub trait TranslateBackend: Send + Sync {
+    fn name(&self) -> &'static str;
+    fn translate_batch(
+        &mut self,
+        texts: &[String],
+        source_lang: &str,
+        target_lang: &str,
+    ) -> Result<Vec<String>, String>;
+}
+
+/// 带单调 `request_id` 防并发乱序与双轨回退的翻译调度器。
+pub struct TranslateDispatcher<T: HttpTransport> {
+    latest_request_id: Arc<AtomicU64>,
+    free: FreeMultiTranslateBackend<T>,
+    transport: Arc<T>,
+}
+
+impl<T: HttpTransport> TranslateDispatcher<T> {
+    pub fn new(transport: Arc<T>) -> Self {
+        Self {
+            latest_request_id: Arc::new(AtomicU64::new(0)),
+            free: FreeMultiTranslateBackend::new(Arc::clone(&transport)),
+            transport,
+        }
+    }
+
+    /// 申请一个新的单调递增请求号（用于在并发切换目标语言时丢弃过时响应）。
+    pub fn next_request_id(&self) -> u64 {
+        self.latest_request_id.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// 判断某个响应的 `request_id` 是否仍为最新有效请求。
+    pub fn is_latest(&self, request_id: u64) -> bool {
+        self.latest_request_id.load(Ordering::SeqCst) == request_id
+    }
+
+    /// 按当前配置执行整图批量翻译（高精度优先，失败或未配置时按开关自动回退免费多源）。
+    pub fn translate_blocks(
+        &mut self,
+        request_id: u64,
+        texts: &[String],
+        source_lang: &str,
+        target_lang: &str,
+        config: &AppConfig,
+    ) -> Result<BatchTranslateOutput, String> {
+        if texts.is_empty() {
+            return Ok(BatchTranslateOutput {
+                request_id,
+                translations: Vec::new(),
+                provider: "None".to_string(),
+                used_fallback: false,
+            });
+        }
+
+        let try_openai = config.translate_engine == TranslateEngineKind::OpenAiCompat
+            && !config.translate_api.api_key.trim().is_empty();
+
+        if try_openai {
+            let mut ai =
+                OpenAiCompatTranslateBackend::new(config.translate_api.clone(), Arc::clone(&self.transport));
+            match ai.translate_batch(texts, source_lang, target_lang) {
+                Ok(translations) => {
+                    return Ok(BatchTranslateOutput {
+                        request_id,
+                        translations,
+                        provider: ai.name().to_string(),
+                        used_fallback: false,
+                    });
+                }
+                Err(ai_err) => {
+                    if !config.translate_fallback_to_free {
+                        return Err(ai_err);
+                    }
+                    let translations = self
+                        .free
+                        .translate_batch(texts, source_lang, target_lang)?;
+                    return Ok(BatchTranslateOutput {
+                        request_id,
+                        translations,
+                        provider: format!("{} (自动回退)", self.free.name()),
+                        used_fallback: true,
+                    });
+                }
+            }
+        }
+
+        let translations = self
+            .free
+            .translate_batch(texts, source_lang, target_lang)?;
+        Ok(BatchTranslateOutput {
+            request_id,
+            translations,
+            provider: self.free.name().to_string(),
+            used_fallback: false,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct MockFallbackTransport;
+
+    impl HttpTransport for MockFallbackTransport {
+        fn request(
+            &self,
+            _method: &str,
+            url: &str,
+            _headers: &[(&str, &str)],
+            _body: Option<&[u8]>,
+            _timeout_ms: u32,
+        ) -> Result<(u16, Vec<u8>), String> {
+            if url.contains("chat/completions") {
+                return Ok((500, b"upstream error".to_vec()));
+            }
+            if url.contains("translate.googleapis.com") {
+                return Ok((200, r#"[[["回退译文","orig",null,null,0]]]"#.as_bytes().to_vec()));
+            }
+            Err("bing mock down".to_string())
+        }
+    }
+
+    #[test]
+    fn test_dispatcher_monotonic_request_id_and_openai_fallback_to_free() {
+        let mut disp = TranslateDispatcher::new(Arc::new(MockFallbackTransport));
+        let r1 = disp.next_request_id();
+        let r2 = disp.next_request_id();
+        assert!(!disp.is_latest(r1), "旧请求号必须被识别为过时");
+        assert!(disp.is_latest(r2));
+
+        let mut cfg = AppConfig::default();
+        cfg.translate_engine = TranslateEngineKind::OpenAiCompat;
+        cfg.translate_api.api_key = "sk-test".to_string();
+        cfg.translate_fallback_to_free = true;
+
+        let out = disp
+            .translate_blocks(r2, &["Hello".to_string()], "auto", "zh-CN", &cfg)
+            .unwrap();
+        assert!(out.used_fallback);
+        assert_eq!(out.translations, vec!["回退译文".to_string()]);
+    }
+}
