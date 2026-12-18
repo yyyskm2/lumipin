@@ -6,7 +6,7 @@ use crate::annotate::{
     AnnotationDoc, AnnotationKind, AnnotationStyle, AnnotationTool, EditHandle, MosaicMode,
     PRESET_COLORS,
 };
-use crate::capture::detect::{detect_visual_box_at, UiaProbeWorker, WindowRect};
+use crate::capture::detect::{UiaProbeWorker, WindowRect};
 use crate::capture::session::{CaptureAction, CapturePhase, CaptureSession};
 use crate::capture::{format_color, DesktopSnapshot};
 use crate::config::{
@@ -22,7 +22,8 @@ use crate::ocr::{
 };
 use crate::translate::http::WinHttpTransport;
 use crate::translate::overlay_layout::{
-    draw_translation_overlay_d2d, layout_translation_overlay, OverlayBlockLayout,
+    build_translation_selectable_glyphs, draw_translation_overlay_d2d, layout_translation_overlay,
+    OverlayBlockLayout,
 };
 use crate::translate::{
     lang_display_label, TranslateDispatcher, SOURCE_LANGUAGES, TARGET_LANGUAGES,
@@ -246,7 +247,10 @@ struct OverlayRuntime<'a> {
     translate_mode_active: bool,
     show_translated: bool,
     overlay_layouts: Vec<OverlayBlockLayout>,
-    selected_trans_indices: Vec<usize>,
+    trans_glyphs: Vec<OcrSelectableGlyph>,
+    trans_sel_anchor: Option<usize>,
+    trans_sel_head: Option<usize>,
+    trans_dragging: bool,
     latest_async_id: Arc<AtomicU64>,
     async_tx: mpsc::Sender<OverlayAsyncMsg>,
     async_rx: mpsc::Receiver<OverlayAsyncMsg>,
@@ -343,9 +347,9 @@ pub fn run_capture_overlay(
 
     let uia_worker = UiaProbeWorker::spawn(primary_hwnd.0 as isize, snapshot.desktop.bounds_px);
     if let Some((h, wb)) = session.current_hover_window() {
-        uia_worker.request_drill_at(h, wb, cur_pt);
-        let vbox = detect_visual_box_at(&snapshot, cur_pt, wb);
-        session.set_visual_box_hint(vbox);
+        if session.should_request_uia_drill(h, cur_pt) {
+            uia_worker.request_drill_at(h, wb, cur_pt);
+        }
     }
 
     let (async_tx, async_rx) = mpsc::channel();
@@ -392,7 +396,10 @@ pub fn run_capture_overlay(
         translate_mode_active: false,
         show_translated: false,
         overlay_layouts: Vec::new(),
-        selected_trans_indices: Vec::new(),
+        trans_glyphs: Vec::new(),
+        trans_sel_anchor: None,
+        trans_sel_head: None,
+        trans_dragging: false,
         latest_async_id: Arc::new(AtomicU64::new(0)),
         async_tx,
         async_rx,
@@ -549,10 +556,14 @@ impl<'a> OverlayRuntime<'a> {
             (Some(a), Some(b)) => Some((a, b)),
             _ => None,
         };
-        let ocr_sel_char_count = self
-            .current_ocr_selected_text()
+        let active_sel_char_count = self
+            .current_active_selected_text()
             .map(|s| s.chars().count())
             .unwrap_or(0);
+        let trans_sel_range = match (self.trans_sel_anchor, self.trans_sel_head) {
+            (Some(a), Some(b)) => Some((a, b)),
+            _ => None,
+        };
         if let Some(win) = self.windows.iter_mut().find(|w| w.hwnd == target_hwnd) {
             win.hit_buttons.clear();
             let is_host = host_bounds.is_some_and(|b| b == win.monitor.bounds_px);
@@ -575,12 +586,13 @@ impl<'a> OverlayRuntime<'a> {
                 self.ocr_doc.as_ref(),
                 &self.ocr_glyphs,
                 ocr_sel_range,
-                ocr_sel_char_count,
+                active_sel_char_count,
                 &self.qr_codes,
                 self.translate_mode_active,
                 self.show_translated,
                 &self.overlay_layouts,
-                &self.selected_trans_indices,
+                &self.trans_glyphs,
+                trans_sel_range,
                 &self.source_lang,
                 &self.target_lang,
                 self.status_toast.as_deref(),
@@ -610,10 +622,14 @@ impl<'a> OverlayRuntime<'a> {
             (Some(a), Some(b)) => Some((a, b)),
             _ => None,
         };
-        let ocr_sel_char_count = self
-            .current_ocr_selected_text()
+        let active_sel_char_count = self
+            .current_active_selected_text()
             .map(|s| s.chars().count())
             .unwrap_or(0);
+        let trans_sel_range = match (self.trans_sel_anchor, self.trans_sel_head) {
+            (Some(a), Some(b)) => Some((a, b)),
+            _ => None,
+        };
 
         for win in &mut self.windows {
             win.hit_buttons.clear();
@@ -637,12 +653,13 @@ impl<'a> OverlayRuntime<'a> {
                 self.ocr_doc.as_ref(),
                 &self.ocr_glyphs,
                 ocr_sel_range,
-                ocr_sel_char_count,
+                active_sel_char_count,
                 &self.qr_codes,
                 self.translate_mode_active,
                 self.show_translated,
                 &self.overlay_layouts,
-                &self.selected_trans_indices,
+                &self.trans_glyphs,
+                trans_sel_range,
                 &self.source_lang,
                 &self.target_lang,
                 self.status_toast.as_deref(),
@@ -717,6 +734,27 @@ impl<'a> OverlayRuntime<'a> {
         }
     }
 
+    fn current_trans_selected_text(&self) -> Option<String> {
+        let (a, b) = (self.trans_sel_anchor?, self.trans_sel_head?);
+        let txt = extract_selected_text(&self.trans_glyphs, a, b);
+        if txt.is_empty() {
+            None
+        } else {
+            Some(txt)
+        }
+    }
+
+    /// 所见即所得返回当前可见文字层（译图态划选译文 / 原图或 OCR 态划选原文）的选中文本。
+    fn current_active_selected_text(&self) -> Option<String> {
+        if self.translate_mode_active && self.show_translated {
+            self.current_trans_selected_text()
+        } else if self.ocr_mode_active || (self.translate_mode_active && !self.show_translated) {
+            self.current_ocr_selected_text()
+        } else {
+            None
+        }
+    }
+
     fn trigger_ocr_and_qr(&mut self) {
         let Ok((_, img)) = self.selection_base_image() else {
             return;
@@ -766,7 +804,13 @@ impl<'a> OverlayRuntime<'a> {
         self.active_tool = None;
         self.translate_mode_active = true;
         self.ocr_mode_active = false;
-        self.selected_trans_indices.clear();
+        self.trans_glyphs.clear();
+        self.trans_sel_anchor = None;
+        self.trans_sel_head = None;
+        self.trans_dragging = false;
+        self.ocr_sel_anchor = None;
+        self.ocr_sel_head = None;
+        self.ocr_dragging = false;
         self.status_toast = Some(format!(
             "正在原位翻译 ({} → {})...",
             lang_display_label(&self.source_lang),
@@ -876,11 +920,18 @@ impl<'a> OverlayRuntime<'a> {
                     if request_id != latest {
                         continue;
                     }
+                    self.ocr_glyphs = build_selectable_glyphs(&ocr);
+                    self.trans_glyphs = build_translation_selectable_glyphs(&layouts);
+                    self.trans_sel_anchor = None;
+                    self.trans_sel_head = None;
+                    self.ocr_sel_anchor = None;
+                    self.ocr_sel_head = None;
                     self.ocr_doc = Some(ocr);
                     self.overlay_layouts = layouts;
                     self.show_translated = true;
-                    self.status_toast =
-                        Some(format!("原位翻译完成 [{provider}]（按 Tab 对比原图）"));
+                    self.status_toast = Some(format!(
+                        "原位翻译完成 [{provider}]（直接拖动自由划选译文 · Tab 对比原图）"
+                    ));
                     dirty = true;
                 }
                 OverlayAsyncMsg::TranslateFailed { request_id, error } => {
@@ -1184,7 +1235,7 @@ impl<'a> OverlayRuntime<'a> {
                 }
             }
             ToolbarBtn::CopySelectedText => {
-                if let Some(txt) = self.current_ocr_selected_text() {
+                if let Some(txt) = self.current_active_selected_text() {
                     let _ = copy_text_to_clipboard(&txt);
                     let cnt = txt.chars().count();
                     self.status_toast = Some(format!("已复制划选文字（{cnt} 字）"));
@@ -1392,12 +1443,13 @@ fn render_single_monitor_overlay(
     ocr_doc: Option<&OcrDocument>,
     ocr_glyphs: &[OcrSelectableGlyph],
     ocr_sel_range: Option<(usize, usize)>,
-    ocr_sel_char_count: usize,
+    active_sel_char_count: usize,
     qr_codes: &[QrDetection],
     translate_mode_active: bool,
     show_translated: bool,
     overlay_layouts: &[OverlayBlockLayout],
-    selected_trans_indices: &[usize],
+    trans_glyphs: &[OcrSelectableGlyph],
+    trans_sel_range: Option<(usize, usize)>,
     source_lang: &str,
     target_lang: &str,
     status_toast: Option<&str>,
@@ -1483,15 +1535,33 @@ fn render_single_monitor_overlay(
             }
 
             if translate_mode_active && show_translated && !overlay_layouts.is_empty() {
-                draw_translation_overlay_d2d(
-                    dc,
-                    &gpu.dwrite_factory,
-                    overlay_layouts,
-                    selected_trans_indices,
-                );
+                draw_translation_overlay_d2d(dc, &gpu.dwrite_factory, overlay_layouts, &[]);
+                if let Some((a, b)) = trans_sel_range {
+                    let hi = rgba(37, 99, 235, 0.34);
+                    let bd = rgba(37, 99, 235, 0.88);
+                    if let (Ok(hb), Ok(bb)) = (
+                        dc.CreateSolidColorBrush(&hi, None),
+                        dc.CreateSolidColorBrush(&bd, None),
+                    ) {
+                        for r in selected_line_rects(trans_glyphs, a, b) {
+                            let rr = D2D1_ROUNDED_RECT {
+                                rect: D2D_RECT_F {
+                                    left: r.left as f32 - 1.0,
+                                    top: r.top as f32 - 1.0,
+                                    right: r.right as f32 + 1.0,
+                                    bottom: r.bottom as f32 + 1.0,
+                                },
+                                radiusX: 3.0,
+                                radiusY: 3.0,
+                            };
+                            dc.FillRoundedRectangle(&rr, &hb);
+                            dc.DrawRoundedRectangle(&rr, &bb, 1.0, None);
+                        }
+                    }
+                }
             }
 
-            if ocr_mode_active {
+            if ocr_mode_active || (translate_mode_active && !show_translated) {
                 // 极淡识别行提示底框 + 精准自由划选蓝底高亮（绝不整段硬框）
                 if let Some(doc) = ocr_doc {
                     let subtle_fill = rgba(37, 99, 235, 0.06);
@@ -1682,7 +1752,7 @@ fn render_single_monitor_overlay(
                         text_edit.is_some(),
                         hover_btn,
                         ocr_mode_active,
-                        ocr_sel_char_count,
+                        active_sel_char_count,
                         qr_codes,
                         translate_mode_active,
                         show_translated,
@@ -2379,6 +2449,13 @@ unsafe fn draw_toolbar_and_subbars(
                 },
                 false,
             ));
+            if ocr_sel_char_count > 0 {
+                items.push((
+                    ToolbarBtn::CopySelectedText,
+                    format!("复制选中({ocr_sel_char_count}字)"),
+                    true,
+                ));
+            }
             items.push((ToolbarBtn::CopyAllText, "复制译文".to_string(), false));
         } else {
             items.push((
@@ -2892,9 +2969,16 @@ unsafe extern "system" fn overlay_wnd_proc(
         WM_SETCURSOR => {
             let cursor_id = if rt.hover_btn.is_some() {
                 IDC_HAND
-            } else if rt.ocr_mode_active && rt.active_tool.is_none() {
+            } else if rt.active_tool.is_none()
+                && (rt.ocr_mode_active || rt.translate_mode_active)
+            {
+                let active_glyphs = if rt.translate_mode_active && rt.show_translated {
+                    &rt.trans_glyphs
+                } else {
+                    &rt.ocr_glyphs
+                };
                 let over_text = rt.hover_local_px.is_some_and(|(lx, ly)| {
-                    hit_test_glyph(&rt.ocr_glyphs, PointPx::new(lx as i32, ly as i32)).is_some()
+                    hit_test_glyph(active_glyphs, PointPx::new(lx as i32, ly as i32)).is_some()
                 });
                 if over_text {
                     IDC_IBEAM
@@ -2923,6 +3007,7 @@ unsafe extern "system" fn overlay_wnd_proc(
             let new_hover = if !rt.dragging_new_anno
                 && rt.dragging_existing_id.is_none()
                 && !rt.ocr_dragging
+                && !rt.trans_dragging
             {
                 rt.windows
                     .iter()
@@ -2945,7 +3030,21 @@ unsafe extern "system" fn overlay_wnd_proc(
                 let ly = (vpt.y - sel.top) as f32;
                 rt.hover_local_px = Some((lx, ly));
 
-                if rt.ocr_dragging && rt.ocr_mode_active {
+                if rt.trans_dragging && rt.translate_mode_active && rt.show_translated {
+                    if let Some(g_idx) =
+                        hit_test_glyph(&rt.trans_glyphs, PointPx::new(lx as i32, ly as i32))
+                    {
+                        if rt.trans_sel_head != Some(g_idx) {
+                            rt.trans_sel_head = Some(g_idx);
+                            rt.repaint_all();
+                        }
+                    }
+                    return LRESULT(0);
+                }
+
+                if rt.ocr_dragging
+                    && (rt.ocr_mode_active || (rt.translate_mode_active && !rt.show_translated))
+                {
                     if let Some(g_idx) =
                         hit_test_glyph(&rt.ocr_glyphs, PointPx::new(lx as i32, ly as i32))
                     {
@@ -3005,20 +3104,9 @@ unsafe extern "system" fn overlay_wnd_proc(
             if rt.session.on_mouse_move(vpt) == CaptureAction::Repaint {
                 if rt.session.phase == CapturePhase::HoverDetect {
                     if let Some((h, wb)) = rt.session.current_hover_window() {
-                        // 若缓存中尚未命中足够精细的子控件（如最细框仍大于 140×140），后台沿光标位置极速下钻补细！
-                        let need_drill = !rt.session.window_uia_trees.contains_key(&h)
-                            || rt
-                                .session
-                                .current_hover_rect()
-                                .is_none_or(|r| r.width() > 140 && r.height() > 140);
-                        if need_drill {
+                        if rt.session.should_request_uia_drill(h, vpt) {
                             rt.uia_worker.request_drill_at(h, wb, vpt);
                         }
-                        let vbox = detect_visual_box_at(&rt.snapshot, vpt, wb);
-                        rt.session.set_visual_box_hint(vbox);
-                    } else if let Some(mon) = rt.snapshot.desktop.monitor_at(vpt) {
-                        let vbox = detect_visual_box_at(&rt.snapshot, vpt, mon.bounds_px);
-                        rt.session.set_visual_box_hint(vbox);
                     }
                 }
                 rt.repaint_all();
@@ -3060,20 +3148,24 @@ unsafe extern "system" fn overlay_wnd_proc(
                 let lpt = PointPx::new(lx as i32, ly as i32);
 
                 if rt.translate_mode_active && rt.show_translated && rt.active_tool.is_none() {
-                    if let Some((idx, lay)) = rt
-                        .overlay_layouts
-                        .iter()
-                        .enumerate()
-                        .find(|(_, l)| l.render_rect_px.contains(lpt))
-                    {
-                        rt.selected_trans_indices = vec![idx];
-                        let _ = copy_text_to_clipboard(&lay.translated_text);
-                        rt.status_toast = Some("已复制该块译文".to_string());
+                    if let Some(g_idx) = hit_test_glyph(&rt.trans_glyphs, lpt) {
+                        let _ = SetCapture(hwnd);
+                        rt.trans_sel_anchor = Some(g_idx);
+                        rt.trans_sel_head = Some(g_idx);
+                        rt.trans_dragging = true;
+                        rt.repaint_all();
+                        return LRESULT(0);
+                    } else if sel.contains(vpt) {
+                        rt.trans_sel_anchor = None;
+                        rt.trans_sel_head = None;
+                        rt.trans_dragging = false;
                         rt.repaint_all();
                         return LRESULT(0);
                     }
                 }
-                if rt.ocr_mode_active && rt.active_tool.is_none() {
+                if (rt.ocr_mode_active || (rt.translate_mode_active && !rt.show_translated))
+                    && rt.active_tool.is_none()
+                {
                     if let Some(g_idx) = hit_test_glyph(&rt.ocr_glyphs, lpt) {
                         let _ = SetCapture(hwnd);
                         rt.ocr_sel_anchor = Some(g_idx);
@@ -3082,7 +3174,6 @@ unsafe extern "system" fn overlay_wnd_proc(
                         rt.repaint_all();
                         return LRESULT(0);
                     } else if sel.contains(vpt) {
-                        // 点击选区文字外空白：清空当前划选，方便重新框选或拖选
                         rt.ocr_sel_anchor = None;
                         rt.ocr_sel_head = None;
                         rt.ocr_dragging = false;
@@ -3200,6 +3291,16 @@ unsafe extern "system" fn overlay_wnd_proc(
             let (cx, cy) = lparam_client_px(lparam);
             let vpt = PointPx::new(mon.bounds_px.left + cx, mon.bounds_px.top + cy);
 
+            if rt.trans_dragging {
+                rt.trans_dragging = false;
+                if let Some(sel_txt) = rt.current_trans_selected_text() {
+                    let cnt = sel_txt.chars().count();
+                    rt.status_toast =
+                        Some(format!("已划选 {cnt} 字译文（按 Ctrl+C 或点上方「复制选中」即可复制）"));
+                }
+                rt.repaint_all();
+                return LRESULT(0);
+            }
             if rt.ocr_dragging {
                 rt.ocr_dragging = false;
                 if let Some(sel_txt) = rt.current_ocr_selected_text() {
@@ -3275,8 +3376,27 @@ unsafe extern "system" fn overlay_wnd_proc(
             if let Some(sel) = rt.session.selection_px {
                 let lx = (vpt.x - sel.left) as f32;
                 let ly = (vpt.y - sel.top) as f32;
-                // OCR 模式下双击某行文字 -> 快速选中该整行
-                if rt.ocr_mode_active && rt.active_tool.is_none() {
+                // 翻译模式下双击译文行 -> 快速选中并复制该整行译文
+                if rt.translate_mode_active && rt.show_translated && rt.active_tool.is_none() {
+                    if let Some(g_idx) =
+                        hit_test_glyph(&rt.trans_glyphs, PointPx::new(lx as i32, ly as i32))
+                    {
+                        if let Some((first, last)) = line_span_for_glyph(&rt.trans_glyphs, g_idx) {
+                            rt.trans_sel_anchor = Some(first);
+                            rt.trans_sel_head = Some(last);
+                            if let Some(txt) = rt.current_trans_selected_text() {
+                                let _ = copy_text_to_clipboard(&txt);
+                                rt.status_toast = Some("已双击选中并复制该行译文".to_string());
+                            }
+                            rt.repaint_all();
+                            return LRESULT(0);
+                        }
+                    }
+                }
+                // OCR 或看原图模式下双击某行文字 -> 快速选中该整行
+                if (rt.ocr_mode_active || (rt.translate_mode_active && !rt.show_translated))
+                    && rt.active_tool.is_none()
+                {
                     if let Some(g_idx) =
                         hit_test_glyph(&rt.ocr_glyphs, PointPx::new(lx as i32, ly as i32))
                     {
@@ -3316,7 +3436,11 @@ unsafe extern "system" fn overlay_wnd_proc(
                     }
                 }
                 // 选区内双击：对齐 PixPin 快速复制完成！
-                if sel.contains(vpt) && rt.active_tool.is_none() && !rt.ocr_mode_active {
+                if sel.contains(vpt)
+                    && rt.active_tool.is_none()
+                    && !rt.ocr_mode_active
+                    && !rt.translate_mode_active
+                {
                     rt.finish_copy();
                     return LRESULT(0);
                 }
@@ -3521,15 +3645,13 @@ unsafe extern "system" fn overlay_wnd_proc(
                 return LRESULT(0);
             }
             if ctrl && vk == b'C' as u32 {
-                // OCR 模式下若有自由划选的文字，Ctrl+C 优先复制选中文字而不关闭截图，方便继续选其他词！
-                if rt.ocr_mode_active {
-                    if let Some(txt) = rt.current_ocr_selected_text() {
-                        let _ = copy_text_to_clipboard(&txt);
-                        let cnt = txt.chars().count();
-                        rt.status_toast = Some(format!("已复制划选文字（{cnt} 字）"));
-                        rt.repaint_all();
-                        return LRESULT(0);
-                    }
+                // OCR 或翻译模式下若有自由划选的文字，Ctrl+C 优先复制选中文字而不关闭截图，方便继续选其他词！
+                if let Some(txt) = rt.current_active_selected_text() {
+                    let _ = copy_text_to_clipboard(&txt);
+                    let cnt = txt.chars().count();
+                    rt.status_toast = Some(format!("已复制划选文字（{cnt} 字）"));
+                    rt.repaint_all();
+                    return LRESULT(0);
                 }
                 rt.finish_copy();
                 return LRESULT(0);

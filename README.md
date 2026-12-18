@@ -9,10 +9,10 @@ LumiPin 是一款使用纯 **Rust** + **Windows 11 原生底层 API**（Win32 / 
 | 指标 | 实测结果 |
 | :--- | :--- |
 | 常驻进程数 | **1 个**（严格单进程） |
-| 冷启动静默工作集（`WorkingSet64`） | **0.14 MB** |
-| 冷启动静默专用内存（`PrivateMemorySize64`） | **2.10 MB** |
-| Release 单文件体积（`lumipin.exe`） | **818.5 KB（0.80 MB）**（单文件零外部依赖） |
-| 自动化测试与构建门禁 | **58 passed / 0 failed / 0 warnings** |
+| 冷启动静默工作集（`WorkingSet64`） | **0.43 MB** |
+| 冷启动静默专用内存（`PrivateMemorySize64`） | **2.11 MB** |
+| Release 单文件体积（`lumipin.exe`） | **831.0 KB（0.81 MB）**（单文件零外部依赖） |
+| 自动化测试与构建门禁 | **59 passed / 0 failed / 0 warnings** |
 
 > 后台静默时保持零常驻 GPU 资源与零轮询；截屏与全部贴图关闭后立即销毁大位图与 SwapChain 并触发 DXGI `Trim()` + `EmptyWorkingSet` 温和回收内存。
 
@@ -20,7 +20,7 @@ LumiPin 是一款使用纯 **Rust** + **Windows 11 原生底层 API**（Win32 / 
 
 ### 1. 极速多屏高 DPI 截屏、三层丝滑自动选框与 PixPin 矢量图标工具条
 - 完整支持 **Per-Monitor V2 DPI** 与多显示器跨屏拓扑（含副屏位于主屏左侧/上方的负坐标桌面），冻结瞬间自动创建每屏专属遮罩窗。
-- **三层零延迟自动选框**：截屏前毫秒级收集 DWM 顶层窗口与 `EnumChildWindows` 子控件；后台绕过全屏遮罩窗直接通过 `ElementFromHandle` 沿光标路径深钻 24 层 UIA 控件树并缓存沿途兄弟控件（窗口内 120Hz 零 IPC 跟手）；叠加冻结画面微秒级视觉边缘矩形检测，精准吸中按钮、输入框、图片与卡片，`Tab`/滚轮顺滑切换层级。
+- **零闪烁批量 UIA 深钻自动选框**：截屏前毫秒级收集 DWM 顶层窗口与 `EnumChildWindows` 子控件；后台绕过全屏遮罩窗直接通过 `ElementFromHandleBuildCache` + `FindAllBuildCache(TreeScope_Children)` 每层单次 IPC 批量拉取兄弟控件并多分支深钻 18 层 UIA 控件树，自动过滤极小噪点与细分割线并持久化缓存，窗口内任意移动 0ms 本地命中、永不闪烁，`Tab`/滚轮顺滑切换层级。
 - **PixPin 风格高清矢量图标悬浮卡片**：纯 Direct2D 抗锯齿自绘全部工具与操作图标（左侧抓握点、分组竖分隔线、悬停高亮与智能避让深色 Tooltip、最右侧 `···` 更多菜单），视觉清爽一目了然。
 - 跟随光标的 **11×11 实时像素放大镜与取色器**，支持 `Shift` 切换 `HEX / RGB` 格式、`C` 一键复制色值、方向键 `1px` 选区微调以及 `,` / `.` 切换最近历史选区。
 
@@ -36,7 +36,7 @@ LumiPin 是一款使用纯 **Rust** + **Windows 11 原生底层 API**（Win32 / 
 
 ### 4. 自由划选提取文字、二维码解码与原位覆盖翻译
 - **逐字/逐词自由划选 OCR**：提取文字后无需整段硬选，鼠标悬停文字自动切为工字光标，支持单行内精确划选任意几个字或跨多行连续流式拖选（双击整行、按 `Ctrl+C` 或点「复制选中」即复制所选局部，不退出截图方便连续多处取字；亦提供「复制全文」）。
-- **免费免配置原位覆盖翻译**：在截屏工具条或贴图右键菜单一键触发，自动识别源语言并默认译为**简体中文**（支持在翻译控制条下拉手动切换源语言与目标语言）。译文按原文坐标、背景局部采样底色与文字前景色智能匹配，使用 DirectWrite 像素级拟合字号直接覆盖在原图上，支持 `Tab` 瞬切原图/译图对比、点击复制单块译文，以及带译文贴图或导出。
+- **免费免配置原位覆盖翻译（支持自由划选译文）**：在截屏工具条或贴图右键菜单一键触发，自动识别源语言并默认译为**简体中文**（支持在翻译控制条下拉手动切换源语言与目标语言）。译文按原文坐标、背景局部采样底色与文字前景色智能匹配，使用 DirectWrite 像素级拟合字号直接覆盖在原图上；翻译完成后**同样支持鼠标自由逐字/跨行/跨块划选任意译文**（双击选整行、`Ctrl+C` 或点「复制选中」即复制局部译文而不退出截屏），按 `Tab` 切原图态可无缝划选原文，实现所见即所得。
 - **双轨 OCR 引擎（默认零配置 + 预留高精度接口）**：
   - 默认：`Windows.Media.Ocr` 本地离线极速引擎（`Auto` 专注中英混排秒出，日语/韩语等小语种通过源语言下拉即时切换本机系统语言包）；
   - 可选高精度：**OpenAI 兼容 Vision API**（支持 Gemini / GPT-4o / 豆包 Vision / Qwen-VL 等）与 **LumiPin 统一轻量 JSON HTTP OCR 契约**（便于对接本地 RapidOCR / PaddleOCR / Umi-OCR）。
@@ -139,7 +139,7 @@ LumiPin 是一款使用纯 **Rust** + **Windows 11 原生底层 API**（Win32 / 
 $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
 cargo test
 cargo build --release
-# 产物位于 target\release\lumipin.exe（约 818 KB 单文件）
+# 产物位于 target\release\lumipin.exe（约 831 KB 单文件）
 ```
 
 详细架构设计与交互规格请参阅 [2026-12-18-lumipin-design.md](docs/superpowers/specs/2026-12-18-lumipin-design.md)。

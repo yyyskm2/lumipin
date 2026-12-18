@@ -29,6 +29,7 @@ pub const WM_APP_TRANSLATE_READY: u32 = windows::Win32::UI::WindowsAndMessaging:
 pub const WM_APP_WAKE_EXISTING: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 5;
 pub const WM_APP_SCROLL_TICK: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 6;
 pub const WM_APP_PIN_EVENT: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 7;
+pub const WM_APP_WAKE_LOOP: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 8;
 
 /// 将 Rust UTF-8 字符串转为以空字符结尾的 UTF-16 切片。
 pub fn to_wide_null(s: &str) -> Vec<u16> {

@@ -58,10 +58,10 @@ pub struct CaptureSession {
     pub has_annotations: bool,
     pub recent_selections: Vec<RectPx>,
     pub history_cursor: Option<usize>,
-    /// 按真实窗口句柄缓存的后台 UIA 细粒度子控件树（窗口内移动鼠标零 IPC 延迟、120Hz 瞬时吸附）。
+    /// 按真实窗口句柄持久化缓存的后台批量 UIA 细粒度子控件树（窗口内任意移动 0ms 本地命中、永不闪烁）。
     pub window_uia_trees: HashMap<isize, Vec<RectPx>>,
-    /// 冻结桌面像素边缘检测给出的视觉卡片补充框。
-    pub visual_box_hint: Option<RectPx>,
+    /// 上一次向后台发起深钻的 `(hwnd, cursor_pt)`，防止微移 1px 频繁重复触发钻取。
+    last_drill_probe: Option<(isize, PointPx)>,
 }
 
 impl CaptureSession {
@@ -81,7 +81,7 @@ impl CaptureSession {
             recent_selections: Vec::new(),
             history_cursor: None,
             window_uia_trees: HashMap::new(),
-            visual_box_hint: None,
+            last_drill_probe: None,
         }
     }
 
@@ -93,6 +93,31 @@ impl CaptureSession {
     /// 返回当前光标命中的最顶层真实桌面窗口 `(hwnd_raw, rect_px)`（用于按需触发后台 UIA 树抓取）。
     pub fn current_hover_window(&self) -> Option<(isize, RectPx)> {
         hit_test_window_entry(&self.window_rects, self.cursor_px).map(|w| (w.hwnd_raw, w.rect_px))
+    }
+
+    /// 判断当前悬停位置是否需要向后台发起一次轻量 UIA 钻取（已命中精细缓存控件或移动不足 18px 时返回 false，彻底消抖）。
+    pub fn should_request_uia_drill(&mut self, hwnd_raw: isize, pt: PointPx) -> bool {
+        let has_tree = self.window_uia_trees.contains_key(&hwnd_raw);
+        if !has_tree {
+            self.last_drill_probe = Some((hwnd_raw, pt));
+            return true;
+        }
+        // 若当前光标已稳定落在较精细的缓存控件内，直接 0ms 本地命中，不再重复跨进程查询。
+        let already_fine = self
+            .current_hover_rect()
+            .is_some_and(|r| r.width() <= 240 && r.height() <= 160);
+        if already_fine {
+            return false;
+        }
+        let moved_enough = self.last_drill_probe.is_none_or(|(lh, lpt)| {
+            lh != hwnd_raw || (pt.x - lpt.x).abs().max((pt.y - lpt.y).abs()) >= 18
+        });
+        if moved_enough {
+            self.last_drill_probe = Some((hwnd_raw, pt));
+            true
+        } else {
+            false
+        }
     }
 
     fn refresh_hover_from_windows(&mut self, pt: PointPx) {
@@ -112,11 +137,6 @@ impl CaptureSession {
             }
             rects.push(win.rect_px);
         }
-        if let Some(vbox) = self.visual_box_hint {
-            if vbox.contains(pt) {
-                rects.push(vbox);
-            }
-        }
         if let Some(mon) = self.desktop.monitor_at(pt) {
             rects.push(mon.bounds_px);
         }
@@ -128,7 +148,7 @@ impl CaptureSession {
     pub fn apply_window_uia_tree(&mut self, hwnd_raw: isize, rects: Vec<RectPx>) {
         let entry = self.window_uia_trees.entry(hwnd_raw).or_default();
         for r in rects {
-            if !entry.contains(&r) && entry.len() < 1200 {
+            if !entry.contains(&r) && entry.len() < 1600 {
                 entry.push(r);
             }
         }
@@ -139,14 +159,6 @@ impl CaptureSession {
             {
                 self.refresh_hover_from_windows(self.cursor_px);
             }
-        }
-    }
-
-    /// 注入冻结图像的视觉边缘检测补充框并同步刷新悬停候选层级。
-    pub fn set_visual_box_hint(&mut self, hint: Option<RectPx>) {
-        self.visual_box_hint = hint;
-        if self.phase == CapturePhase::HoverDetect {
-            self.refresh_hover_from_windows(self.cursor_px);
         }
     }
 
@@ -487,8 +499,22 @@ mod tests {
         s.cycle_hover_depth(1);
         assert_eq!(s.current_hover_rect(), Some(RectPx::new(110, 110, 580, 180)));
 
-        // 瞬间滑动到按钮 B：零 IPC 直接从本地缓存命中按钮 B
-        s.on_mouse_move(PointPx::new(300, 140));
-        assert_eq!(s.current_hover_rect(), Some(RectPx::new(260, 120, 360, 160)));
+        // 瞬间滑动到按钮 B 内部任意多点：零 IPC、绝不闪烁消失
+        for pt in [
+            PointPx::new(265, 125),
+            PointPx::new(300, 140),
+            PointPx::new(355, 155),
+        ] {
+            s.on_mouse_move(pt);
+            assert_eq!(s.current_hover_rect(), Some(RectPx::new(260, 120, 360, 160)));
+            assert!(
+                !s.should_request_uia_drill(1, pt),
+                "已稳定命中精细控件时不应反复发后台钻取"
+            );
+        }
+        // 移出按钮到窗口大空白区超过 18px 才会按需触发一次新钻取
+        s.on_mouse_move(PointPx::new(450, 350));
+        assert!(s.should_request_uia_drill(1, PointPx::new(450, 350)));
+        assert!(!s.should_request_uia_drill(1, PointPx::new(455, 355)));
     }
 }

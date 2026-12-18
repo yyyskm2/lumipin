@@ -14,9 +14,10 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, DestroyIcon, DestroyMenu, GetCursorPos,
-    LoadImageW, PostMessageW, SetForegroundWindow, TrackPopupMenuEx, HICON, ICONINFO, IMAGE_ICON,
-    LR_DEFAULTSIZE, LR_SHARED, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, TPM_BOTTOMALIGN,
-    TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_NULL,
+    LoadImageW, PostMessageW, SetForegroundWindow, SetWindowPos, ShowWindow, TrackPopupMenuEx,
+    HICON, HWND_TOPMOST, ICONINFO, IMAGE_ICON, LR_DEFAULTSIZE, LR_SHARED, MF_CHECKED, MF_GRAYED,
+    MF_SEPARATOR, MF_STRING, SWP_SHOWWINDOW, SW_HIDE, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_NULL,
 };
 
 const TRAY_ICON_ID: u32 = 1;
@@ -284,6 +285,8 @@ pub fn show_tray_menu(
 
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
+        // Win11 下对 0x0 不可见窗直接 SetForegroundWindow 容易被拦截，先将 1x1 全透明工具宿主窗置于光标处再激活。
+        let _ = SetWindowPos(hwnd, HWND_TOPMOST, pt.x, pt.y, 1, 1, SWP_SHOWWINDOW);
         let _ = SetForegroundWindow(hwnd);
         let cmd = TrackPopupMenuEx(
             hmenu,
@@ -294,8 +297,9 @@ pub fn show_tray_menu(
             None,
         )
         .0;
-        // 遵循 Win32 托盘规范补发 WM_NULL，确保点外部自动关闭且后续多次弹窗永不失灵。
+        // 遵循 Win32 托盘规范补发 WM_NULL 并立刻隐藏 1x1 透明宿主窗。
         let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
+        let _ = ShowWindow(hwnd, SW_HIDE);
         let _ = DestroyMenu(hmenu);
         tray_cmd_to_action(cmd)
     }

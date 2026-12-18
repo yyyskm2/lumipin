@@ -1,7 +1,7 @@
 //! 原位覆盖翻译排版与渲染引擎（边缘背景采样融合、WCAG 对比度配色、自适应字号与防重叠扩框）。
 
 use crate::coords::RectPx;
-use crate::ocr::OcrBlock;
+use crate::ocr::{OcrBlock, OcrSelectableGlyph};
 use crate::win::clipboard::BgraImage;
 use crate::win::gpu::rgba;
 use crate::win::to_wide_null;
@@ -254,6 +254,93 @@ pub fn layout_translation_overlay(
     out
 }
 
+fn trans_char_visual_width(ch: char, font_size: f32) -> f32 {
+    if ch.is_ascii_whitespace() {
+        font_size * 0.32
+    } else if ch.is_ascii() {
+        font_size * 0.56
+    } else {
+        font_size * 1.02
+    }
+}
+
+/// 为原位覆盖翻译布局构建精确的逐字符可选单元（与 DirectWrite 折行与垂直居中对齐），
+/// 使翻译后的译图与提取文字一样支持鼠标自由划选任意单字、词组、跨行或跨块译文。
+pub fn build_translation_selectable_glyphs(layouts: &[OverlayBlockLayout]) -> Vec<OcrSelectableGlyph> {
+    let mut order: Vec<usize> = (0..layouts.len()).collect();
+    order.sort_by_key(|&i| {
+        let r = layouts[i].render_rect_px;
+        (((r.top + r.bottom) / 2) / 14, r.left)
+    });
+
+    let mut glyphs = Vec::new();
+    let mut global_line_idx = 0usize;
+
+    for idx in order {
+        let item = &layouts[idx];
+        let text = item.translated_text.trim();
+        if text.is_empty() || item.render_rect_px.is_empty() {
+            continue;
+        }
+        let r = item.render_rect_px;
+        let pad_x = 2.0_f32;
+        let avail_w = ((r.width() as f32) - pad_x * 2.0).max(8.0);
+        let avail_h = ((r.height() as f32) - 2.0).max(8.0);
+        let fs = item.font_size_px.max(9.5);
+        let line_h = (fs * 1.28).max(11.0);
+
+        // 按字符宽度模拟 DirectWrite 折行，生成若干视觉行
+        let mut wrapped_lines: Vec<Vec<(char, f32)>> = Vec::new();
+        for raw_para in text.split('\n') {
+            let mut cur_line: Vec<(char, f32)> = Vec::new();
+            let mut cur_w = 0.0_f32;
+            for ch in raw_para.chars() {
+                let cw = trans_char_visual_width(ch, fs);
+                if !cur_line.is_empty() && cur_w + cw > avail_w + 1.0 {
+                    wrapped_lines.push(cur_line);
+                    cur_line = Vec::new();
+                    cur_w = 0.0;
+                }
+                cur_line.push((ch, cw));
+                cur_w += cw;
+            }
+            if !cur_line.is_empty() {
+                wrapped_lines.push(cur_line);
+            }
+        }
+        if wrapped_lines.is_empty() {
+            continue;
+        }
+
+        let total_text_h = wrapped_lines.len() as f32 * line_h;
+        // 与 DWRITE_PARAGRAPH_ALIGNMENT_CENTER 对齐的起始垂直坐标
+        let start_y = (r.top as f32 + 1.0 + ((avail_h - total_text_h) * 0.5).max(0.0))
+            .max(r.top as f32);
+
+        for (li, line_chars) in wrapped_lines.into_iter().enumerate() {
+            let y0 = (start_y + li as f32 * line_h).round() as i32;
+            let y1 = ((y0 as f32 + line_h).round() as i32)
+                .min(r.bottom)
+                .max(y0 + 1);
+            let mut x_acc = r.left as f32 + pad_x;
+            for (ch, cw) in line_chars {
+                let x0 = x_acc.floor() as i32;
+                let x1 = ((x_acc + cw).ceil() as i32).min(r.right).max(x0 + 1);
+                x_acc += cw;
+                glyphs.push(OcrSelectableGlyph {
+                    rect_px: RectPx::new(x0, y0, x1, y1),
+                    ch,
+                    line_idx: global_line_idx,
+                    space_after: false,
+                });
+            }
+            global_line_idx += 1;
+        }
+    }
+
+    glyphs
+}
+
 /// 使用 Direct2D + DirectWrite 将原位覆盖翻译布局高质量矢量渲染到画布（截屏、贴图与导出共用）。
 pub fn draw_translation_overlay_d2d(
     dc: &ID2D1DeviceContext,
@@ -423,5 +510,49 @@ mod tests {
             layouts[0].render_rect_px,
             layouts[1].orig_rect_px
         );
+    }
+
+    #[test]
+    fn test_translation_glyph_drag_selection_partial_and_cross_block() {
+        use crate::coords::PointPx;
+        use crate::ocr::{extract_selected_text, hit_test_glyph, selected_line_rects};
+
+        let img = BgraImage::new_solid(400, 160, 255, 255, 255, 255);
+        let blocks = vec![
+            OcrBlock {
+                id: 0,
+                rect_px: RectPx::new(20, 20, 220, 48),
+                text: "Hello world".to_string(),
+                line_indices: vec![0],
+            },
+            OcrBlock {
+                id: 1,
+                rect_px: RectPx::new(20, 72, 220, 100),
+                text: "Settings".to_string(),
+                line_indices: vec![1],
+            },
+        ];
+        let trans = vec!["你好世界工具".to_string(), "系统设置面板".to_string()];
+        let layouts = layout_translation_overlay(&img, &blocks, &trans);
+        let glyphs = build_translation_selectable_glyphs(&layouts);
+        assert_eq!(glyphs.len(), 12);
+
+        // 块内精准划选中间两个字“世界”
+        let p_shi = PointPx::new(
+            (glyphs[2].rect_px.left + glyphs[2].rect_px.right) / 2,
+            (glyphs[2].rect_px.top + glyphs[2].rect_px.bottom) / 2,
+        );
+        let p_jie = PointPx::new(
+            (glyphs[3].rect_px.left + glyphs[3].rect_px.right) / 2,
+            (glyphs[3].rect_px.top + glyphs[3].rect_px.bottom) / 2,
+        );
+        let i0 = hit_test_glyph(&glyphs, p_shi).unwrap();
+        let i1 = hit_test_glyph(&glyphs, p_jie).unwrap();
+        assert_eq!(extract_selected_text(&glyphs, i0, i1), "世界");
+
+        // 跨块划选（从块 1“工具”拖到块 2“系统”）
+        let cross = extract_selected_text(&glyphs, 4, 7);
+        assert_eq!(cross, "工具\n系统");
+        assert_eq!(selected_line_rects(&glyphs, 4, 7).len(), 2);
     }
 }

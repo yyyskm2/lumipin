@@ -22,22 +22,23 @@ use lumipin::win::settings_dialog::{show_settings_dialog, SettingsDialogOutcome}
 use lumipin::win::tray::{create_app_icon, show_tray_menu, TrayAction, TrayIcon};
 use lumipin::win::{
     enable_per_monitor_dpi_v2, enumerate_virtual_desktop, to_wide_null, WM_APP_PIN_EVENT,
-    WM_APP_TRAY, WM_APP_WAKE_EXISTING,
+    WM_APP_TRAY, WM_APP_WAKE_EXISTING, WM_APP_WAKE_LOOP,
 };
 use std::cell::RefCell;
 use std::collections::VecDeque;
+use std::time::{Duration, Instant};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT,
-    POINT, WPARAM,
+    CloseHandle, GetLastError, COLORREF, ERROR_ALREADY_EXISTS, HANDLE, HINSTANCE, HWND, LPARAM,
+    LRESULT, POINT, WPARAM,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos,
-    GetMessageW, PostMessageW, PostQuitMessage, RegisterClassW, TranslateMessage, MSG,
-    WINDOW_EX_STYLE, WM_CONTEXTMENU, WM_DESTROY, WM_HOTKEY, WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW,
-    WS_POPUP,
+    GetMessageW, PostMessageW, PostQuitMessage, RegisterClassW, SetLayeredWindowAttributes,
+    TranslateMessage, LWA_ALPHA, MSG, WM_CONTEXTMENU, WM_DESTROY, WM_HOTKEY, WM_LBUTTONUP,
+    WM_RBUTTONUP, WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
 const HOST_CLASS_NAME: &str = "LumiPin_HostMessageWindowClass";
@@ -68,10 +69,17 @@ enum HostCommand {
 
 thread_local! {
     static HOST_CMD_QUEUE: RefCell<VecDeque<HostCommand>> = const { RefCell::new(VecDeque::new()) };
+    static LAST_TRAY_POPUP: RefCell<Option<Instant>> = const { RefCell::new(None) };
 }
 
-fn push_host_cmd(cmd: HostCommand) {
+/// 将顶层命令推入外层安全队列，并立即投递 `WM_APP_WAKE_LOOP` 唤醒沉睡中的 `GetMessageW`。
+/// 说明：explorer.exe 通过跨进程 `SendNotifyMessageW` 投递托盘消息，会在 `GetMessageW` 内部直接同步调用
+/// `host_wnd_proc` 而不让 `GetMessageW` 返回；必须主动 `PostMessageW` 唤醒外层消息循环！
+fn push_host_cmd(hwnd: HWND, cmd: HostCommand) {
     HOST_CMD_QUEUE.with(|q| q.borrow_mut().push_back(cmd));
+    unsafe {
+        let _ = PostMessageW(hwnd, WM_APP_WAKE_LOOP, WPARAM(0), LPARAM(0));
+    }
 }
 
 fn pop_host_cmd() -> Option<HostCommand> {
@@ -172,17 +180,31 @@ impl AppHost {
                     );
                 }
                 HostCommand::ShowTrayMenu => {
-                    if let Some(act) = show_tray_menu(
-                        self.hwnd,
-                        &self.config.hotkey_capture,
-                        &self.config.hotkey_pin,
-                        is_auto_start_enabled(),
-                        self.pin_mgr.active_count(),
-                        self.pin_mgr.all_visible,
-                        self.pin_mgr.closed_history.len(),
-                        self.pin_mgr.any_click_through(),
-                    ) {
-                        self.handle_tray_action(act);
+                    // 220ms 防抖避免同一点击同时收到 WM_RBUTTONUP + WM_CONTEXTMENU 连弹两次菜单。
+                    let allow = LAST_TRAY_POPUP.with(|c| {
+                        let now = Instant::now();
+                        let ok = c
+                            .borrow()
+                            .is_none_or(|prev| now.duration_since(prev) >= Duration::from_millis(220));
+                        if ok {
+                            *c.borrow_mut() = Some(now);
+                        }
+                        ok
+                    });
+                    if allow {
+                        if let Some(act) = show_tray_menu(
+                            self.hwnd,
+                            &self.config.hotkey_capture,
+                            &self.config.hotkey_pin,
+                            is_auto_start_enabled(),
+                            self.pin_mgr.active_count(),
+                            self.pin_mgr.all_visible,
+                            self.pin_mgr.closed_history.len(),
+                            self.pin_mgr.any_click_through(),
+                        ) {
+                            self.handle_tray_action(act);
+                        }
+                        LAST_TRAY_POPUP.with(|c| *c.borrow_mut() = Some(Instant::now()));
                     }
                 }
             }
@@ -511,29 +533,30 @@ unsafe extern "system" fn host_wnd_proc(
     match msg {
         WM_HOTKEY => {
             match wparam.0 as i32 {
-                HOTKEY_ID_CAPTURE => push_host_cmd(HostCommand::StartCapture),
-                HOTKEY_ID_PIN => push_host_cmd(HostCommand::PinClipboard),
-                HOTKEY_ID_TOGGLE_PINS => push_host_cmd(HostCommand::ToggleAllPins),
+                HOTKEY_ID_CAPTURE => push_host_cmd(hwnd, HostCommand::StartCapture),
+                HOTKEY_ID_PIN => push_host_cmd(hwnd, HostCommand::PinClipboard),
+                HOTKEY_ID_TOGGLE_PINS => push_host_cmd(hwnd, HostCommand::ToggleAllPins),
                 _ => {}
             }
             LRESULT(0)
         }
         WM_APP_TRAY => {
             let ev = (lparam.0 & 0xFFFF) as u32;
-            // 左键单击、右键抬起或 Win11 溢出区上下文菜单均可靠弹出托盘菜单（内含醒目退出入口）。
+            // 左键单击、右键抬起或 Win11 溢出区上下文菜单均可靠唤醒外层循环并弹出托盘菜单。
             if ev == WM_RBUTTONUP || ev == WM_LBUTTONUP || ev == WM_CONTEXTMENU {
-                push_host_cmd(HostCommand::ShowTrayMenu);
+                push_host_cmd(hwnd, HostCommand::ShowTrayMenu);
             }
             LRESULT(0)
         }
         WM_APP_PIN_EVENT => {
-            push_host_cmd(HostCommand::DrainPinEvents);
+            push_host_cmd(hwnd, HostCommand::DrainPinEvents);
             LRESULT(0)
         }
         WM_APP_WAKE_EXISTING => {
-            push_host_cmd(HostCommand::WakeExisting);
+            push_host_cmd(hwnd, HostCommand::WakeExisting);
             LRESULT(0)
         }
+        WM_APP_WAKE_LOOP => LRESULT(0),
         WM_DESTROY => {
             unregister_global_hotkey(hwnd, HOTKEY_ID_CAPTURE);
             unregister_global_hotkey(hwnd, HOTKEY_ID_PIN);
@@ -569,14 +592,14 @@ fn main() {
         };
         RegisterClassW(&wc);
         let Ok(h) = CreateWindowExW(
-            WINDOW_EX_STYLE(0),
+            WS_EX_TOOLWINDOW | WS_EX_LAYERED,
             PCWSTR(cls_w.as_ptr()),
             PCWSTR(title_w.as_ptr()),
             WS_POPUP,
             0,
             0,
-            0,
-            0,
+            1,
+            1,
             None,
             None,
             hinst,
@@ -584,6 +607,7 @@ fn main() {
         ) else {
             return;
         };
+        let _ = SetLayeredWindowAttributes(h, COLORREF(0), 0, LWA_ALPHA);
         h
     };
 
