@@ -1,0 +1,254 @@
+//! 桌面瞬时冻结快照、局部高速抓帧（供滚动长截图）与专业取色器。
+
+pub mod detect;
+pub mod session;
+
+use crate::coords::{PointPx, RectPx, VirtualDesktop};
+use crate::win::clipboard::BgraImage;
+use crate::win::enumerate_virtual_desktop;
+use std::ffi::c_void;
+use windows::core::Interface;
+use windows::Win32::Foundation::HWND;
+use windows::Win32::Graphics::Dxgi::Common::DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1, IDXGIOutput6};
+use windows::Win32::Graphics::Gdi::{
+    BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC,
+    SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CAPTUREBLT, DIB_RGB_COLORS, SRCCOPY,
+};
+
+/// 取色器色值显示格式（按 `Shift` 切换，对齐 PixPin）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ColorFormat {
+    #[default]
+    Hex,
+    Rgb,
+}
+
+impl ColorFormat {
+    pub fn toggle(self) -> Self {
+        match self {
+            ColorFormat::Hex => ColorFormat::Rgb,
+            ColorFormat::Rgb => ColorFormat::Hex,
+        }
+    }
+}
+
+/// 格式化单像素 RGB 颜色文本。
+pub fn format_color(r: u8, g: u8, b: u8, fmt: ColorFormat) -> String {
+    match fmt {
+        ColorFormat::Hex => format!("#{r:02X}{g:02X}{b:02X}"),
+        ColorFormat::Rgb => format!("rgb({r}, {g}, {b})"),
+    }
+}
+
+/// 单次截屏冻结的全虚拟桌面快照（包含所有显示器及负坐标副屏）。
+#[derive(Debug, Clone)]
+pub struct DesktopSnapshot {
+    pub desktop: VirtualDesktop,
+    pub image: BgraImage,
+    pub hdr_detected: bool,
+}
+
+impl DesktopSnapshot {
+    /// 读取虚拟桌面坐标 `p` 处的像素 `(r, g, b)`。
+    pub fn sample_pixel_rgb(&self, p: PointPx) -> Option<(u8, u8, u8)> {
+        let (sx, sy) = self.desktop.virtual_to_snapshot_offset(p)?;
+        let (r, g, b, _) = self.image.get_rgba(sx, sy)?;
+        Some((r, g, b))
+    }
+
+    /// 裁剪虚拟桌面坐标矩形为独立 `BgraImage`。
+    pub fn crop_virtual_rect(&self, rect: RectPx) -> Result<BgraImage, String> {
+        let clipped = rect.intersect(self.desktop.bounds_px);
+        if clipped.is_empty() {
+            return Err("选区为空或超出虚拟桌面范围".to_string());
+        }
+        let local = RectPx::new(
+            clipped.left - self.desktop.bounds_px.left,
+            clipped.top - self.desktop.bounds_px.top,
+            clipped.right - self.desktop.bounds_px.left,
+            clipped.bottom - self.desktop.bounds_px.top,
+        );
+        self.image.crop(local)
+    }
+}
+
+/// 轻量检测系统当前是否存在开启 HDR 高级颜色的显示器。
+pub fn detect_any_hdr_display() -> bool {
+    unsafe {
+        let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else {
+            return false;
+        };
+        let mut adapter_idx = 0u32;
+        while let Ok(adapter) = factory.EnumAdapters1(adapter_idx) {
+            let mut out_idx = 0u32;
+            while let Ok(output) = adapter.EnumOutputs(out_idx) {
+                if let Ok(out6) = output.cast::<IDXGIOutput6>() {
+                    if let Ok(desc) = out6.GetDesc1() {
+                        if desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 {
+                            return true;
+                        }
+                    }
+                }
+                out_idx += 1;
+            }
+            adapter_idx += 1;
+        }
+    }
+    false
+}
+
+/// 捕获虚拟桌面指定物理矩形为 32bpp 不透明 BGRA 位图（毫秒级零常驻句柄）。
+pub fn capture_region_px(rect: RectPx) -> Result<BgraImage, String> {
+    let width = rect.width();
+    let height = rect.height();
+    if width <= 0 || height <= 0 {
+        return Err("抓屏区域尺寸无效".to_string());
+    }
+
+    let bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: width,
+            biHeight: -height, // Top-Down 便于直接映射 D2D 与 WIC
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    unsafe {
+        let screen_dc = GetDC(HWND::default());
+        if screen_dc.is_invalid() {
+            return Err("GetDC(桌面) 失败".to_string());
+        }
+        let mem_dc = CreateCompatibleDC(screen_dc);
+        if mem_dc.is_invalid() {
+            let _ = ReleaseDC(HWND::default(), screen_dc);
+            return Err("CreateCompatibleDC 失败".to_string());
+        }
+
+        let mut bits: *mut c_void = std::ptr::null_mut();
+        let hbmp = match CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
+            Ok(b) if !bits.is_null() => b,
+            Ok(b) => {
+                let _ = DeleteObject(b);
+                let _ = DeleteDC(mem_dc);
+                let _ = ReleaseDC(HWND::default(), screen_dc);
+                return Err("CreateDIBSection 返回空像素指针".to_string());
+            }
+            Err(e) => {
+                let _ = DeleteDC(mem_dc);
+                let _ = ReleaseDC(HWND::default(), screen_dc);
+                return Err(format!("CreateDIBSection 失败: {e}"));
+            }
+        };
+
+        let old_obj = SelectObject(mem_dc, hbmp);
+        let blt = BitBlt(
+            mem_dc,
+            0,
+            0,
+            width,
+            height,
+            screen_dc,
+            rect.left,
+            rect.top,
+            SRCCOPY | CAPTUREBLT,
+        );
+        let len = (width as usize) * (height as usize) * 4;
+        let mut pixels = vec![0u8; len];
+        if blt.is_ok() {
+            std::ptr::copy_nonoverlapping(bits as *const u8, pixels.as_mut_ptr(), len);
+        }
+
+        let _ = SelectObject(mem_dc, old_obj);
+        let _ = DeleteObject(hbmp);
+        let _ = DeleteDC(mem_dc);
+        let _ = ReleaseDC(HWND::default(), screen_dc);
+
+        if let Err(e) = blt {
+            return Err(format!("BitBlt 抓屏失败: {e}"));
+        }
+
+        // GDI BitBlt 不填充第 4 字节 Alpha，强制置 255 保障 Premultiplied D2D 与 PNG 完全不透明。
+        for px in pixels.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
+        Ok(BgraImage {
+            width: width as u32,
+            height: height as u32,
+            pixels,
+        })
+    }
+}
+
+/// 捕获全虚拟桌面瞬时快照（支持多屏不同 DPI 与负坐标副屏）。
+pub fn capture_virtual_desktop() -> Result<DesktopSnapshot, String> {
+    let desktop = enumerate_virtual_desktop();
+    if desktop.bounds_px.is_empty() {
+        return Err("未枚举到有效显示器".to_string());
+    }
+    let hdr_detected = detect_any_hdr_display();
+    let image = capture_region_px(desktop.bounds_px)?;
+    Ok(DesktopSnapshot {
+        desktop,
+        image,
+        hdr_detected,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::coords::MonitorInfo;
+
+    #[test]
+    fn test_color_formatting_and_toggle() {
+        assert_eq!(format_color(37, 99, 235, ColorFormat::Hex), "#2563EB");
+        assert_eq!(
+            format_color(37, 99, 235, ColorFormat::Rgb),
+            "rgb(37, 99, 235)"
+        );
+        assert_eq!(ColorFormat::Hex.toggle(), ColorFormat::Rgb);
+        assert_eq!(ColorFormat::Rgb.toggle(), ColorFormat::Hex);
+    }
+
+    #[test]
+    fn test_snapshot_sample_and_crop_with_negative_monitor() {
+        let m_left = MonitorInfo {
+            bounds_px: RectPx::new(-100, 0, 0, 50),
+            work_area_px: RectPx::new(-100, 0, 0, 50),
+            dpi: 96,
+            is_primary: false,
+        };
+        let m_main = MonitorInfo {
+            bounds_px: RectPx::new(0, 0, 100, 50),
+            work_area_px: RectPx::new(0, 0, 100, 50),
+            dpi: 144,
+            is_primary: true,
+        };
+        let desktop = VirtualDesktop::from_monitors(vec![m_left, m_main]);
+        let mut img = BgraImage::new_solid(200, 50, 10, 20, 30, 255);
+        let idx = (10 * 200 + 10) * 4;
+        img.pixels[idx] = 235;
+        img.pixels[idx + 1] = 99;
+        img.pixels[idx + 2] = 37;
+        let snap = DesktopSnapshot {
+            desktop,
+            image: img,
+            hdr_detected: false,
+        };
+        assert_eq!(
+            snap.sample_pixel_rgb(PointPx::new(-90, 10)),
+            Some((37, 99, 235))
+        );
+        let cropped = snap
+            .crop_virtual_rect(RectPx::new(-95, 5, -85, 15))
+            .unwrap();
+        assert_eq!((cropped.width, cropped.height), (10, 10));
+        assert_eq!(cropped.get_rgba(5, 5), Some((37, 99, 235, 255)));
+    }
+}
