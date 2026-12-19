@@ -74,6 +74,38 @@ pub struct TranslateDispatcher<T: HttpTransport> {
     transport: Arc<T>,
 }
 
+fn command_blocks(blocks: &[crate::ocr::OcrBlock]) -> Vec<bool> {
+    let mut keep = vec![false; blocks.len()];
+    let mut order: Vec<_> = (0..blocks.len()).collect();
+    order.sort_by_key(|&i| blocks[i].rect_px.left);
+    for &i in &order {
+        let b = &blocks[i];
+        let text = b.text.trim();
+        if b.line_indices.len() > 1 || !(text.starts_with("$ ")
+            || text.split_whitespace().any(|w| w.strip_prefix("--")
+                .is_some_and(|s| s.starts_with(|c: char| c.is_ascii_alphabetic())))
+            || text.starts_with('-') && text.contains(' ') && text.len() > 2
+                && text.as_bytes()[1].is_ascii_alphabetic()) {
+            continue;
+        }
+        let mut row = b.rect_px;
+        let h = row.height().max(1);
+        for &j in order.iter().rev().chain(order.iter()) {
+            let other = &blocks[j];
+            let r = other.rect_px;
+            if other.line_indices.len() <= 1 && (r.top - row.top).abs() <= h / 3
+                && (r.bottom - row.bottom).abs() <= h / 3
+                && r.left <= row.right + 2 * h && r.right >= row.left - 2 * h
+            {
+                keep[j] = true;
+                row.left = row.left.min(r.left);
+                row.right = row.right.max(r.right);
+            }
+        }
+    }
+    keep
+}
+
 impl<T: HttpTransport> TranslateDispatcher<T> {
     pub fn new(transport: Arc<T>) -> Self {
         Self {
@@ -100,6 +132,32 @@ impl<T: HttpTransport> TranslateDispatcher<T> {
     /// 判断某个响应的 `request_id` 是否仍为最新有效请求。
     pub fn is_latest(&self, request_id: u64) -> bool {
         self.latest_request_id.load(Ordering::SeqCst) == request_id
+    }
+
+    /// 保留命令行的原始像素。WinRT 会把同一行参数拆成多个框，按同行相邻关系一起保护。
+    pub fn translate_ocr(
+        &mut self,
+        request_id: u64,
+        blocks: &[crate::ocr::OcrBlock],
+        source: &str,
+        target: &str,
+        cfg: &AppConfig,
+    ) -> Result<BatchTranslateOutput, String> {
+        let protected = command_blocks(blocks);
+        let texts: Vec<_> = blocks.iter().zip(&protected)
+            .filter(|(_, keep)| !**keep).map(|(b, _)| b.text.clone()).collect();
+        let mut out = self.translate_blocks(request_id, &texts, source, target, cfg)?;
+        if out.translations.len() != texts.len() {
+            return Err("译文段落数与原文不一致，请重试".into());
+        }
+        let mut translated = out.translations.into_iter();
+        out.translations = blocks.iter().zip(protected).map(|(b, keep)| {
+            if keep { b.text.clone() } else { translated.next().unwrap_or_default() }
+        }).collect();
+        if texts.is_empty() {
+            out.provider = "已保留命令行".into();
+        }
+        Ok(out)
     }
 
     /// 按当前配置执行整图批量翻译（高精度优先，失败或未配置时按开关自动回退免费多源）。
@@ -163,6 +221,22 @@ impl<T: HttpTransport> TranslateDispatcher<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preserve_split_command_without_swallowing_other_columns() {
+        let blocks = [("rust-anything selftest", 89, 292), ("-lang s", 314, 386),
+            ("-on ly hard-coded-table", 407, 610), ("一 only good 一 port", 631, 769),
+            ("Translate this", 900, 1020)]
+            .into_iter().enumerate().map(|(id, (s, x, right))| crate::ocr::OcrBlock {
+                id, text: s.into(), rect_px: crate::coords::RectPx::new(x, 414, right, 429),
+                line_indices: vec![id],
+            }).collect::<Vec<_>>();
+        assert_eq!(command_blocks(&blocks), [true, true, true, true, false]);
+        let mut disp = TranslateDispatcher::new(Arc::new(MockFallbackTransport));
+        let out = disp.translate_ocr(1, &blocks[..4], "auto", "zh-CN", &AppConfig::default()).unwrap();
+        assert_eq!(out.translations[0], blocks[0].text);
+        assert_eq!(out.translations.len(), 4);
+    }
 
     struct MockFallbackTransport;
 

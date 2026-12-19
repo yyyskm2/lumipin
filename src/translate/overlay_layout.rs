@@ -12,7 +12,7 @@ use windows::Win32::Graphics::Direct2D::{
 };
 use windows::Win32::Graphics::DirectWrite::{
     IDWriteFactory, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-    DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
+    DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_LINE_SPACING_METHOD_UNIFORM, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
     DWRITE_TEXT_METRICS, DWRITE_WORD_WRAPPING_WRAP,
 };
 
@@ -164,6 +164,8 @@ pub fn layout_translation_overlay(
     let img_w = image.width as i32;
     let img_h = image.height as i32;
     let mut out = Vec::with_capacity(blocks.len());
+    use windows::Win32::Graphics::DirectWrite::{DWriteCreateFactory, DWRITE_FACTORY_TYPE_SHARED};
+    let factory = unsafe { DWriteCreateFactory::<IDWriteFactory>(DWRITE_FACTORY_TYPE_SHARED) }.ok();
 
     for (i, blk) in blocks.iter().enumerate() {
         let translated = translations
@@ -180,66 +182,46 @@ pub fn layout_translation_overlay(
         };
         let text_rgb = contrast_text_color(br, bg_g, bb);
 
-        let orig_h = blk.rect_px.height().max(12) as f32;
-        let est_line_count = blk.line_indices.len().max(1) as f32;
-        let orig_line_h = (orig_h / est_line_count).clamp(11.0, 44.0);
-        let max_font = (orig_line_h * 0.88).clamp(11.0, 36.0);
-        let min_font = 10.5_f32;
-
-        // 计算下方紧邻不重叠的安全底界。
-        let mut safe_bottom = img_h - 2;
+        // OCR 框包围字形，首尾没有完整行距。以行数还原行高，避免单行正文被二次缩小。
+        let r = blk.rect_px;
+        let lines = blk.line_indices.len().max(1) as f32;
+        let em = (r.height() as f32 / (1.36 * lines - 0.43)).clamp(10.5, 64.0);
+        let pad = (em * 0.24).ceil() as i32;
+        let mut top = (r.top - pad).max(0);
+        let mut bottom = (r.bottom + pad).min(img_h);
+        let mut limit_bottom = (bottom + (em * 1.35) as i32).min(img_h);
+        let left = (r.left - 2).max(0);
+        let mut right = (r.right + 4).min(img_w);
+        // 短标题可借用右侧同色留白，遇到图标、栏线或异色立即停止。
+        if lines == 1.0 && r.width() < (em * 8.0) as i32
+            && matches!(bg, BackgroundStyle::SolidSeamless { .. })
+        {
+            let limit = (right + (em * 2.0) as i32).min(img_w);
+            while right < limit && (top..bottom).all(|y| {
+                image.get_rgba(right as u32, y as u32).is_some_and(|(a,b,c,_)| {
+                    a.abs_diff(br).max(b.abs_diff(bg_g)).max(c.abs_diff(bb)) <= 12
+                })
+            }) {
+                right += 1;
+            }
+        }
         for (j, other) in blocks.iter().enumerate() {
-            if j == i {
+            if i == j {
                 continue;
             }
-            let h_overlap =
-                other.rect_px.right > blk.rect_px.left && other.rect_px.left < blk.rect_px.right;
-            if h_overlap && other.rect_px.top >= blk.rect_px.bottom {
-                safe_bottom = safe_bottom.min(other.rect_px.top - 2);
+            let o = other.rect_px;
+            if o.bottom <= r.top && o.left < right && o.right > left {
+                top = top.max(o.bottom + (r.top - o.bottom + 1) / 2);
+            } else if o.top >= r.bottom && o.left < right && o.right > left {
+                bottom = bottom.min(r.bottom + (o.top - r.bottom) / 2);
+                limit_bottom = limit_bottom.min(o.top - pad - 1);
+            } else if o.left >= r.right && o.top < limit_bottom && o.bottom > top {
+                right = right.min((o.left - 2).max(r.right));
             }
         }
-        safe_bottom = safe_bottom.max(blk.rect_px.bottom);
+        let render_rect_px = RectPx::new(left, top, right, bottom);
 
-        let box_w = (blk.rect_px.width().max(24) as f32 - 4.0).max(16.0);
-        let visual_units: f32 = translated
-            .chars()
-            .map(|c| if c.is_ascii() { 0.56 } else { 1.02 })
-            .sum::<f32>()
-            .max(1.0);
-
-        // 在 [min_font, max_font] 间二分搜寻恰好能塞入原框高度的最大字号。
-        let mut chosen_font = min_font;
-        let mut lo = min_font;
-        let mut hi = max_font;
-        for _ in 0..8 {
-            let mid = (lo + hi) * 0.5;
-            let chars_per_line = (box_w / mid).max(1.0);
-            let needed_lines = (visual_units / chars_per_line).ceil().max(1.0);
-            let needed_h = needed_lines * mid * 1.28 + 4.0;
-            if needed_h <= orig_h + 2.0 {
-                chosen_font = mid;
-                lo = mid;
-            } else {
-                hi = mid;
-            }
-        }
-
-        // 若即使按最小字号仍高于原框，则在安全防重叠空间内适度扩展底部高度。
-        let chars_per_line = (box_w / chosen_font).max(1.0);
-        let needed_lines = (visual_units / chars_per_line).ceil().max(1.0);
-        let needed_h = (needed_lines * chosen_font * 1.30 + 6.0).ceil() as i32;
-        let expanded_bottom = (blk.rect_px.top + needed_h)
-            .max(blk.rect_px.bottom)
-            .min(safe_bottom);
-
-        let render_rect_px = RectPx::new(
-            (blk.rect_px.left - 2).max(0),
-            (blk.rect_px.top - 1).max(0),
-            (blk.rect_px.right + 2).min(img_w),
-            expanded_bottom.min(img_h),
-        );
-
-        out.push(OverlayBlockLayout {
+        let mut item = OverlayBlockLayout {
             block_id: blk.id,
             orig_rect_px: blk.rect_px,
             render_rect_px,
@@ -247,11 +229,52 @@ pub fn layout_translation_overlay(
             translated_text: translated,
             background: bg,
             text_rgb,
-            font_size_px: chosen_font,
-        });
+            font_size_px: em,
+        };
+        if let Some(ref factory) = factory {
+            if item.original_text != item.translated_text && !fits_box(factory, &item) {
+                // 只有实际放不下时才借用下方纯色空行，不能覆盖分隔线或下一段。
+                if matches!(bg, BackgroundStyle::SolidSeamless { .. }) {
+                    while bottom < limit_bottom && (left..right).all(|x| {
+                        image.get_rgba(x as u32, bottom as u32).is_some_and(|(a,b,c,_)| {
+                            a.abs_diff(br).max(b.abs_diff(bg_g)).max(c.abs_diff(bb)) <= 12
+                        })
+                    }) {
+                        bottom += 1;
+                    }
+                    item.render_rect_px.bottom = bottom;
+                }
+                fit_font(factory, &mut item);
+            }
+        }
+        out.push(item);
     }
 
     out
+}
+
+fn fits_box(factory: &IDWriteFactory, item: &OverlayBlockLayout) -> bool {
+    let Some(layout) = fitted_layout(factory, item) else { return false };
+    let mut m = DWRITE_TEXT_METRICS::default();
+    unsafe { layout.GetMetrics(&mut m) }.is_ok()
+        && m.height <= m.layoutHeight + 0.1 && m.width <= m.layoutWidth + 0.1
+}
+
+// 后台测量，绘制、导出和命中测试复用相同的最终字号。
+fn fit_font(factory: &IDWriteFactory, item: &mut OverlayBlockLayout) {
+    if fits_box(factory, item) {
+        return;
+    }
+    let (mut low, mut high) = (10.5, item.font_size_px);
+    for _ in 0..7 {
+        item.font_size_px = (low + high) * 0.5;
+        if fits_box(factory, item) {
+            low = item.font_size_px;
+        } else {
+            high = item.font_size_px;
+        }
+    }
+    item.font_size_px = low;
 }
 
 fn fitted_layout(
@@ -267,37 +290,21 @@ fn fitted_layout(
         let avail_h = (r.height() as f32 - 2.0).max(8.0);
         let wide: Vec<u16> = item.translated_text.encode_utf16().collect();
 
-        // 通过 DirectWrite 实测微调字号，确保真实汉字排版高度完全落入底块内。
-        let mut font_sz = item.font_size_px;
-        let mut chosen_layout = None;
-        for _ in 0..4 {
-            if let Ok(fmt) = dwrite.CreateTextFormat(
-                PCWSTR(family.as_ptr()),
-                None,
-                DWRITE_FONT_WEIGHT_MEDIUM,
-                DWRITE_FONT_STYLE_NORMAL,
-                DWRITE_FONT_STRETCH_NORMAL,
-                font_sz.max(9.5),
-                PCWSTR(locale.as_ptr()),
-            ) {
-                let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
-                let _ = fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
-                let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-                if let Ok(layout) = dwrite.CreateTextLayout(&wide, &fmt, avail_w, avail_h) {
-                    let mut metrics = DWRITE_TEXT_METRICS::default();
-                    let fits = layout
-                        .GetMetrics(&mut metrics)
-                        .is_ok_and(|()| metrics.height <= avail_h + 1.5);
-                    chosen_layout = Some(layout);
-                    if fits || font_sz <= 10.0 {
-                        break;
-                    }
-                    font_sz = (font_sz * 0.86).max(9.5);
-                }
-            }
-        }
-
-        chosen_layout
+        let size = item.font_size_px;
+        let weight = if item.orig_rect_px.height() >= 24 && size >= 24.0 {
+            DWRITE_FONT_WEIGHT_SEMI_BOLD
+        } else {
+            DWRITE_FONT_WEIGHT_MEDIUM
+        };
+        let fmt = dwrite.CreateTextFormat(
+            PCWSTR(family.as_ptr()), None, weight, DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL, size, PCWSTR(locale.as_ptr()),
+        ).ok()?;
+        fmt.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, size * 1.27, size * 0.99).ok()?;
+        fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP).ok()?;
+        fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING).ok()?;
+        fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER).ok()?;
+        dwrite.CreateTextLayout(&wide, &fmt, avail_w, avail_h).ok()
     }
 }
 
@@ -374,6 +381,9 @@ pub fn draw_translation_overlay_d2d(
 ) {
     unsafe {
         for (idx, item) in layouts.iter().enumerate() {
+            if item.translated_text.trim() == item.original_text.trim() {
+                continue;
+            }
             let r = item.render_rect_px;
             let d2d_rc = D2D_RECT_F {
                 left: r.left as f32,
@@ -389,9 +399,9 @@ pub fn draw_translation_overlay_d2d(
 
             match item.background {
                 BackgroundStyle::SolidSeamless { r, g, b } => {
-                    let c = rgba(r, g, b, 0.98);
+                    let c = rgba(r, g, b, 1.0);
                     if let Ok(brush) = dc.CreateSolidColorBrush(&c, None) {
-                        dc.FillRoundedRectangle(&rr, &brush);
+                        dc.FillRectangle(&d2d_rc, &brush);
                     }
                 }
                 BackgroundStyle::SoftCard { r, g, b, alpha } => {
@@ -467,6 +477,23 @@ mod tests {
         }
         let bg2 = sample_block_background(&noisy, RectPx::new(30, 30, 150, 60));
         assert!(matches!(bg2, BackgroundStyle::SoftCard { .. }));
+    }
+
+    #[test]
+    fn github_article_preserves_hierarchy_and_wraps_at_readable_sizes() {
+        let img = BgraImage::new_solid(1200, 360, 255, 255, 255, 255);
+        let blocks = [(18, 68, 1061, 2), (98, 178, 1115, 3), (218, 247, 136, 1), (294, 319, 646, 1)]
+            .into_iter().enumerate().map(|(id, (top, bottom, right, count))| OcrBlock {
+                id, rect_px: RectPx::new(68, top, right, bottom),
+                text: "Source".into(), line_indices: (0..count).collect(),
+            }).collect::<Vec<_>>();
+        let trans = ["正文".repeat(38), "正文".repeat(60), "试试看".into(), "这是小标题".into()];
+        let items = layout_translation_overlay(&img, &blocks, &trans);
+        assert!((items[0].font_size_px - items[1].font_size_px).abs() < 1.0);
+        assert!(items[0].font_size_px >= 20.0);
+        assert!(items[2].font_size_px > items[3].font_size_px && items[3].font_size_px > 24.0);
+        let glyphs = build_translation_selectable_glyphs(&items);
+        assert_eq!(glyphs.len(), trans.iter().map(|t| t.chars().count()).sum::<usize>());
     }
 
     #[test]

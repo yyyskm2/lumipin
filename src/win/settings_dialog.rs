@@ -32,6 +32,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 const SETTINGS_CLASS: &str = "LumiPin_SettingsDialogClass";
 
+const ID_EDIT_HK_TRANSLATE: i32 = 1099;
 const ID_EDIT_HK_CAP: i32 = 1001;
 const ID_EDIT_HK_PIN: i32 = 1002;
 const ID_EDIT_HK_TOGGLE: i32 = 1003;
@@ -301,9 +302,15 @@ unsafe fn build_settings_controls(
     label(
         y,
         20,
-        560,
-        "【常规与全局热键（默认对齐 PixPin）】",
+        285,
+        "【常规与全局热键】",
         controls,
+    );
+    label(y, 315, 100, "框选翻译热键：", controls);
+    add_ctrl(
+        hwnd, hinst, hfont, dpi_scale, "EDIT", &cfg.hotkey_translate,
+        WS_BORDER | WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+        425, y, 165, 24, ID_EDIT_HK_TRANSLATE, controls,
     );
     y += 28;
     label(y, 20, 88, "截屏热键：", controls);
@@ -949,7 +956,17 @@ unsafe extern "system" fn settings_wnd_proc(
                             });
                             return;
                         }
+                        let hk_translate = get_ctrl_text(&st.controls, ID_EDIT_HK_TRANSLATE);
+                        if let Err(e) = parse_hotkey(&hk_translate) {
+                            st.pending_box = Some(PendingBox {
+                                title: "配置校验失败".to_string(),
+                                body: format!("框选翻译热键无效：{e}"),
+                                is_err: true,
+                            });
+                            return;
+                        }
                         let mut cfg = st.initial.clone();
+                        cfg.hotkey_translate = hk_translate;
                         cfg.hotkey_capture = hk_cap;
                         cfg.hotkey_pin = hk_pin;
                         cfg.hotkey_toggle_pins = hk_tog;

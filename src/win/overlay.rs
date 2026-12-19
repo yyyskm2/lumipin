@@ -135,6 +135,8 @@ enum ToolbarBtn {
     PickSourceLang,
     PickTargetLang,
     ToggleOrigTrans,
+    CopyTranslationImage,
+    SaveTranslationImage,
     CopySelectedText,
     CopyAllText,
     CopyQr(usize),
@@ -258,6 +260,7 @@ struct OverlayRuntime<'a> {
     ocr_sel_head: Option<usize>,
     ocr_dragging: bool,
     qr_codes: Vec<QrDetection>,
+    quick_translate: bool,
     translate_mode_active: bool,
     show_translated: bool,
     overlay_layouts: Vec<OverlayBlockLayout>,
@@ -429,6 +432,7 @@ fn prepare_overlay<'a>(
         ocr_sel_head: None,
         ocr_dragging: false,
         qr_codes: Vec::new(),
+        quick_translate: false,
         translate_mode_active: false,
         show_translated: false,
         overlay_layouts: Vec::new(),
@@ -458,6 +462,7 @@ pub fn run_capture_overlay(
     snapshot: DesktopSnapshot,
     window_rects: Vec<WindowRect>,
     recent_selections: Vec<RectPx>,
+    quick_translate: bool,
 ) -> Result<OverlayOutcome, String> {
     let mut rt = match prepare_overlay(gpu, cfg, snapshot, window_rects, recent_selections) {
         Ok(rt) => rt,
@@ -466,6 +471,10 @@ pub fn run_capture_overlay(
             return Err(e);
         }
     };
+    rt.quick_translate = quick_translate;
+    if quick_translate {
+        rt.status_toast = Some("框选翻译 · 拖动选择区域，松开即翻译 · Esc 取消".into());
+    }
     rt.repaint_all();
     if let Some(e) = rt.render_error.take() {
         drop(rt);
@@ -846,6 +855,9 @@ impl<'a> OverlayRuntime<'a> {
     }
 
     fn bake_final_selection_image(&self) -> Result<(RectPx, BgraImage), String> {
+        if self.translate_mode_active && self.overlay_layouts.is_empty() {
+            return Err("暂无可导出的译图，请等待翻译完成或按 Esc 返回原图".into());
+        }
         let (sel, base) = self.selection_base_image()?;
         let show_trans =
             self.translate_mode_active && self.show_translated && !self.overlay_layouts.is_empty();
@@ -1024,12 +1036,10 @@ impl<'a> OverlayRuntime<'a> {
                     if !ticket.valid() {
                         return;
                     }
-                    let texts: Vec<String> =
-                        ocr_doc.blocks.iter().map(|b| b.text.clone()).collect();
                     let mut disp =
                         TranslateDispatcher::new_shared(Arc::new(CurrentTransport(ticket.clone())));
                     let tr_id = disp.next_request_id();
-                    match disp.translate_blocks(tr_id, &texts, &src_lang, &dst_lang, &cfg) {
+                    match disp.translate_ocr(tr_id, &ocr_doc.blocks, &src_lang, &dst_lang, &cfg) {
                         Ok(out) => {
                             let layouts = layout_translation_overlay(
                                 &img,
@@ -1137,7 +1147,7 @@ impl<'a> OverlayRuntime<'a> {
                     self.overlay_layouts = layouts;
                     self.show_translated = true;
                     self.status_toast = Some(format!(
-                        "原位翻译完成 [{provider}]（直接拖动自由划选译文 · Tab 对比原图）"
+                        "已翻译 [{provider}] · Enter 复制图片 · Ctrl+S 保存 · Tab 对比"
                     ));
                     dirty = true;
                 }
@@ -1208,7 +1218,8 @@ impl<'a> OverlayRuntime<'a> {
 
     fn finish_save_modal(&mut self) {
         self.commit_active_text_edit();
-        if let Ok((sel, baked)) = self.bake_final_selection_image() {
+        let result = self.bake_final_selection_image();
+        if let Ok((sel, baked)) = result {
             let def_dir = resolve_default_save_dir(&self.cfg.last_save_dir);
             let _ = std::fs::create_dir_all(&def_dir);
             if let Some(path) =
@@ -1227,6 +1238,9 @@ impl<'a> OverlayRuntime<'a> {
                     self.done = true;
                 }
             }
+        } else if let Err(error) = result {
+            self.status_toast = Some(error);
+            self.repaint_all();
         }
     }
 
@@ -1471,6 +1485,8 @@ impl<'a> OverlayRuntime<'a> {
                     self.repaint_all();
                 }
             }
+            ToolbarBtn::CopyTranslationImage => self.finish_copy(),
+            ToolbarBtn::SaveTranslationImage => self.request_save_as(),
             ToolbarBtn::CopySelectedText => {
                 if let Some(txt) = self.current_active_selected_text() {
                     let cnt = txt.chars().count();
@@ -2070,10 +2086,17 @@ fn render_single_monitor_overlay(
                 let tw = (toast.chars().count() as f32 * 11.0 + 28.0)
                     .clamp(160.0, (w_dip - 40.0).max(160.0));
                 let left = (w_dip - tw) * 0.5;
+                let top = if translate_mode_active && session.selection_px.is_some_and(|r|
+                    mon.virtual_rect_to_local_dip(r).top < 50.0)
+                {
+                    (h_dip - 40.0).max(0.0)
+                } else {
+                    18.0
+                };
                 draw_frosted_pill(
                     dc,
                     &gpu.dwrite_factory,
-                    RectDip::new(left, 18.0, left + tw, 46.0),
+                    RectDip::new(left, top, left + tw, top + 28.0),
                     toast,
                     true,
                 );
@@ -2810,15 +2833,22 @@ unsafe fn draw_toolbar_and_subbars(
     if translate_mode_active || ocr_mode_active {
         let sel_dip = mon.virtual_rect_to_local_dip(sel_px);
         let ctrl_h = 34.0_f32;
-        let ctrl_y = if sel_dip.top >= ctrl_h + 34.0 {
-            sel_dip.top - ctrl_h - 6.0
+        // 靠近屏幕顶部时把译图操作放到主工具条下方，避免遮住正文第一行。
+        let above = sel_dip.top.min(bar_dip.top);
+        let below = sel_dip.bottom.max(bar_dip.bottom);
+        let ctrl_y = if above >= ctrl_h + 52.0 {
+            above - ctrl_h - 6.0
+        } else if below + ctrl_h + 12.0 <= mon.bounds_px.height() as f32 / scale {
+            below + 6.0
         } else {
-            (sel_dip.top + 8.0)
-                .max(8.0)
-                .min((mon.bounds_px.height() as f32 / scale - ctrl_h - 8.0).max(8.0))
+            (bar_dip.top - ctrl_h - 6.0).max(8.0)
         };
         let mut items: Vec<(ToolbarBtn, String, bool)> = Vec::new();
         if translate_mode_active {
+            if show_translated {
+                items.push((ToolbarBtn::CopyTranslationImage, "复制译图".into(), true));
+                items.push((ToolbarBtn::SaveTranslationImage, "保存译图".into(), false));
+            }
             items.push((
                 ToolbarBtn::PickSourceLang,
                 format!("{} ▾", lang_display_label(source_lang)),
@@ -3828,8 +3858,15 @@ unsafe extern "system" fn overlay_wnd_proc(
                 return LRESULT(0);
             }
 
+            let new_selection = rt.session.phase == CapturePhase::DraggingNew;
             rt.session.on_left_up(vpt);
-            rt.repaint_all();
+            if rt.quick_translate && new_selection && rt.session.phase == CapturePhase::Selected {
+                rt.quick_translate = false;
+                rt.refresh_mosaic_cache_if_needed();
+                rt.trigger_in_place_translate();
+            } else {
+                rt.repaint_all();
+            }
             LRESULT(0)
         }
         WM_LBUTTONDBLCLK => {
@@ -4210,7 +4247,11 @@ fn native_overlay_grip_and_cancellation() {
         desktop: crate::coords::VirtualDesktop::from_monitors(vec![mon]),
         image: BgraImage::new_solid(1400, 800, 100, 150, 200, 255),
     };
-    let cfg = AppConfig::default();
+    let cfg = AppConfig {
+        translate_engine: crate::config::TranslateEngineKind::OpenAiCompat,
+        translate_fallback_to_free: false,
+        ..AppConfig::default()
+    };
     let gpu = SharedGpu::new().unwrap();
     let mut rt = prepare_overlay(&gpu, &cfg, snap, vec![], vec![]).unwrap();
     let selection = RectPx::new(-1150, 50, -450, 470);
@@ -4226,6 +4267,32 @@ fn native_overlay_grip_and_cancellation() {
             .unwrap()
             .0
     };
+    // 导出仅包含选区像素，切换原图后应逐字节恢复。
+    rt.translate_mode_active = true;
+    assert!(rt.bake_final_selection_image().is_err());
+    let (_, original) = rt.selection_base_image().unwrap();
+    let block = crate::ocr::OcrBlock {
+        id: 0,
+        rect_px: RectPx::new(30, 50, 300, 74),
+        text: "Source".into(),
+        line_indices: vec![0],
+    };
+    rt.overlay_layouts = layout_translation_overlay(&original, &[block], &["导出测试".into()]);
+    rt.show_translated = true;
+    rt.repaint_all();
+    for btn in [ToolbarBtn::CopyTranslationImage, ToolbarBtn::SaveTranslationImage] {
+        assert!(rt.windows[0].hit_buttons.iter().any(|(_, b)| *b == btn));
+    }
+    let (_, baked) = rt.bake_final_selection_image().unwrap();
+    assert_eq!((baked.width, baked.height), (700, 420));
+    assert!(baked.pixels != original.pixels);
+    let png = crate::win::clipboard::encode_png_wic(&baked).unwrap();
+    let decoded = crate::win::clipboard::decode_image_wic(&png).unwrap();
+    assert!(decoded.pixels == baked.pixels);
+    rt.show_translated = false;
+    assert!(rt.bake_final_selection_image().unwrap().1.pixels == original.pixels);
+    rt.reset_recognition();
+    rt.repaint_all();
     let start = grip(&rt);
     let x = (start.left * 1.25).round() as i32 + 7;
     let y = (start.top * 1.25).round() as i32 + 8;
@@ -4244,6 +4311,16 @@ fn native_overlay_grip_and_cancellation() {
     assert!(rt.grip_offset.is_none());
     assert_eq!(rt.session.selection_px, Some(selection));
     assert!((grip(&rt).top - start.top + 100.).abs() < 1.);
+    // 从空白合成图触发一次快捷翻译，禁用网络回退，并验证选区刷新不会取消翻译状态。
+    rt.session.phase = CapturePhase::HoverDetect;
+    rt.session.selection_px = None;
+    rt.quick_translate = true;
+    rt.repaint_all();
+    event(&mut rt, WM_LBUTTONDOWN, 250, 50);
+    event(&mut rt, WM_LBUTTONUP, 950, 470);
+    assert_eq!(rt.session.selection_px, Some(selection));
+    assert!(rt.translate_mode_active && !rt.quick_translate);
+    rt.reset_recognition();
     rt.active_style.mosaic_mode = MosaicMode::Solid;
     rt.active_style.mosaic_brush = true;
     rt.active_tool = Some(AnnotationTool::Mosaic);

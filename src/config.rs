@@ -68,6 +68,7 @@ impl Default for CustomApiConfig {
 pub struct AppConfig {
     pub hotkey_capture: String,
     pub hotkey_pin: String,
+    pub hotkey_translate: String,
     pub hotkey_toggle_pins: String,
     pub source_lang: String,
     pub target_lang: String,
@@ -90,6 +91,7 @@ impl Default for AppConfig {
         Self {
             hotkey_capture: "Ctrl+1".to_string(),
             hotkey_pin: "Ctrl+2".to_string(),
+            hotkey_translate: "Ctrl+Alt+D".to_string(),
             hotkey_toggle_pins: "Shift+Ctrl+2".to_string(),
             source_lang: "auto".to_string(),
             target_lang: "zh-CN".to_string(),
@@ -459,6 +461,14 @@ pub fn load_config(paths: &DataPaths) -> AppConfig {
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn translation_key_defaults_for_old_configs_and_respects_custom_bindings() {
+        let old: AppConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(old.hotkey_translate, "Ctrl+Alt+D");
+        let custom: AppConfig = serde_json::from_str(r#"{"hotkey_translate":"Alt+F8"}"#).unwrap();
+        assert_eq!(custom.hotkey_translate, "Alt+F8");
+    }
 
     fn make_temp_dir(tag: &str) -> PathBuf {
         let nanos = SystemTime::now()

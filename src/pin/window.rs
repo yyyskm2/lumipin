@@ -805,7 +805,6 @@ impl PinWindowManager {
                         wd.rect_px = back(wd.rect_px);
                     }
                 }
-                let texts: Vec<_> = doc.blocks.iter().map(|b| b.text.clone()).collect();
                 let target_lang = match action {
                     PinOcrAction::Translate(lang) => lang,
                     PinOcrAction::OcrAndCopy | PinOcrAction::OcrForSelect => {
@@ -823,14 +822,14 @@ impl PinWindowManager {
                         });
                     }
                 };
-                if texts.is_empty() {
+                if doc.blocks.is_empty() {
                     return Err("未检测到文字".into());
                 }
                 let mut disp =
                     TranslateDispatcher::new_shared(Arc::new(CurrentTransport(ticket.clone())));
                 let rid = disp.next_request_id();
                 let out =
-                    disp.translate_blocks(rid, &texts, &cfg.source_lang, &target_lang, &cfg)?;
+                    disp.translate_ocr(rid, &doc.blocks, &cfg.source_lang, &target_lang, &cfg)?;
                 let layouts = layout_translation_overlay(&base, &doc.blocks, &out.translations);
                 for b in &mut doc.blocks {
                     b.rect_px = back(b.rect_px);

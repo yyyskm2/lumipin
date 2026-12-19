@@ -19,6 +19,7 @@ const RUN_VALUE_NAME: &str = "LumiPin";
 
 pub const HOTKEY_ID_CAPTURE: i32 = 1;
 pub const HOTKEY_ID_PIN: i32 = 2;
+pub const HOTKEY_ID_TRANSLATE: i32 = 4;
 pub const HOTKEY_ID_TOGGLE_PINS: i32 = 3;
 
 /// 将可读热键文本（如 `"Ctrl+1"`、`"Shift+Ctrl+2"`）解析为 `(modifiers, vk)`。
@@ -155,20 +156,21 @@ where
     }
 }
 
-/// 先校验整组并释放所有变更项，允许两项或三项互换。
+/// 先校验整组并释放所有变更项，允许多项互换。
 pub fn apply_hotkeys(
-    old: [&str; 3],
-    new: [&str; 3],
+    old: [&str; 4],
+    new: [&str; 4],
     mut apply: impl FnMut(i32, Option<&str>) -> Result<(), String>,
 ) -> Result<(), String> {
-    let ids = [HOTKEY_ID_CAPTURE, HOTKEY_ID_PIN, HOTKEY_ID_TOGGLE_PINS];
+    let ids = [HOTKEY_ID_CAPTURE, HOTKEY_ID_PIN, HOTKEY_ID_TOGGLE_PINS, HOTKEY_ID_TRANSLATE];
     let parsed = [
         parse_hotkey(new[0])?,
         parse_hotkey(new[1])?,
         parse_hotkey(new[2])?,
+        parse_hotkey(new[3])?,
     ];
     let mut changed = Vec::new();
-    for i in 0..3 {
+    for i in 0..ids.len() {
         if parsed[..i].contains(&parsed[i]) {
             return Err(format!("热键重复 {}", new[i]));
         }
@@ -196,13 +198,14 @@ pub fn apply_hotkeys(
 }
 #[test]
 fn swap_hotkeys_and_rollback() {
-    let old = ["Ctrl+1", "Ctrl+2", "Ctrl+3"];
+    let old = ["Ctrl+1", "Ctrl+2", "Ctrl+3", "Ctrl+Alt+D"];
     let mut slots = std::collections::HashMap::from([
         (HOTKEY_ID_CAPTURE, old[0].to_owned()),
         (HOTKEY_ID_PIN, old[1].to_owned()),
         (HOTKEY_ID_TOGGLE_PINS, old[2].to_owned()),
+        (HOTKEY_ID_TRANSLATE, old[3].to_owned()),
     ]);
-    let swapped = [old[1], old[0], old[2]];
+    let swapped = [old[1], old[0], old[2], old[3]];
     let mut apply = |id, spec: Option<&str>| {
         if let Some(s) = spec {
             if s == "Ctrl+9" || slots.values().any(|v| v == s) {
@@ -215,8 +218,10 @@ fn swap_hotkeys_and_rollback() {
         Ok(())
     };
     apply_hotkeys(old, swapped, &mut apply).unwrap();
-    assert!(apply_hotkeys(swapped, ["Ctrl+5", "Ctrl+9", old[2]], &mut apply).is_err());
-    assert!(apply_hotkeys(swapped, ["Ctrl+5", "ctrl+5", old[2]], &mut apply).is_err());
+    assert!(apply_hotkeys(swapped, ["Ctrl+5", "Ctrl+9", old[2], old[3]], &mut apply).is_err());
+    assert!(apply_hotkeys(swapped, ["Ctrl+5", "ctrl+5", old[2], old[3]], &mut apply).is_err());
+    assert!(apply_hotkeys(swapped, [old[1], old[0], old[2], "Ctrl+9"], &mut apply).is_err());
+    assert_eq!(slots[&HOTKEY_ID_TRANSLATE], old[3]);
     assert_eq!(slots[&HOTKEY_ID_CAPTURE], swapped[0]);
     assert_eq!(slots[&HOTKEY_ID_PIN], swapped[1]);
 }

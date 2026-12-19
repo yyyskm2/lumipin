@@ -14,7 +14,7 @@ use lumipin::win::clipboard::{read_clipboard_content, ClipboardContent};
 use lumipin::win::gpu::{reclaim_idle_memory, trim_working_set_only, SharedGpu};
 use lumipin::win::hotkey::{
     apply_hotkeys, is_auto_start_enabled, register_global_hotkey, set_auto_start,
-    unregister_global_hotkey, HOTKEY_ID_CAPTURE, HOTKEY_ID_PIN, HOTKEY_ID_TOGGLE_PINS,
+    unregister_global_hotkey, HOTKEY_ID_CAPTURE, HOTKEY_ID_PIN, HOTKEY_ID_TOGGLE_PINS, HOTKEY_ID_TRANSLATE,
 };
 use lumipin::win::overlay::{run_capture_overlay, OverlayOutcome};
 use lumipin::win::scroll_ui::{run_scroll_capture_session, ScrollSessionResult};
@@ -79,6 +79,7 @@ enum HostCommand {
     PruneHistory,
     ReleaseIdleGpu,
     StartCapture,
+    StartTranslate,
     PinClipboard,
     ToggleAllPins,
     ShowTrayMenu,
@@ -100,6 +101,7 @@ fn push_host_cmd(hwnd: HWND, cmd: HostCommand) {
         && matches!(
             cmd,
             HostCommand::StartCapture
+                | HostCommand::StartTranslate
                 | HostCommand::PinClipboard
                 | HostCommand::ToggleAllPins
                 | HostCommand::ShowTrayMenu
@@ -198,6 +200,7 @@ impl AppHost {
         if let Some(gpu) = self.gpu.take() {
             gpu.release_and_reclaim();
         }
+        unregister_global_hotkey(self.hwnd, HOTKEY_ID_TRANSLATE);
         unregister_global_hotkey(self.hwnd, HOTKEY_ID_CAPTURE);
         unregister_global_hotkey(self.hwnd, HOTKEY_ID_PIN);
         unregister_global_hotkey(self.hwnd, HOTKEY_ID_TOGGLE_PINS);
@@ -235,6 +238,9 @@ impl AppHost {
         ) {
             conflicts.push(e);
         }
+        if let Err(e) = register_global_hotkey(self.hwnd, HOTKEY_ID_TRANSLATE, &self.config.hotkey_translate) {
+            conflicts.push(format!("框选翻译：{e}"));
+        }
         if !conflicts.is_empty() {
             self.tray
                 .show_balloon("LumiPin 热键提醒", &conflicts.join("\n"));
@@ -268,7 +274,8 @@ impl AppHost {
         }
         while let Some(cmd) = pop_host_cmd() {
             match cmd {
-                HostCommand::StartCapture => self.start_capture(),
+                HostCommand::StartTranslate => self.start_capture(true),
+                HostCommand::StartCapture => self.start_capture(false),
                 HostCommand::PinClipboard => self.pin_from_clipboard(),
                 HostCommand::ToggleAllPins => self.pin_mgr.toggle_all_visible(),
                 HostCommand::PruneHistory => {
@@ -342,7 +349,7 @@ impl AppHost {
         }
     }
 
-    fn start_capture(&mut self) {
+    fn start_capture(&mut self, quick_translate: bool) {
         if self.capturing || self.settings_open {
             return;
         }
@@ -372,6 +379,7 @@ impl AppHost {
             snap,
             win_rects,
             self.recent_selections.clone(),
+            quick_translate,
         );
         self.capturing = false;
 
@@ -589,11 +597,13 @@ impl AppHost {
                     old_cfg.hotkey_capture.as_str(),
                     &old_cfg.hotkey_pin,
                     &old_cfg.hotkey_toggle_pins,
+                    &old_cfg.hotkey_translate,
                 ];
                 let new = [
                     new_cfg.hotkey_capture.as_str(),
                     &new_cfg.hotkey_pin,
                     &new_cfg.hotkey_toggle_pins,
+                    &new_cfg.hotkey_translate,
                 ];
                 if let Err(e) = apply_hotkeys(old, new, |id, spec| match spec {
                     Some(s) => register_global_hotkey(self.hwnd, id, s),
@@ -602,6 +612,7 @@ impl AppHost {
                         Ok(())
                     }
                 }) {
+                    new_cfg.hotkey_translate = old_cfg.hotkey_translate;
                     new_cfg.hotkey_capture = old_cfg.hotkey_capture;
                     new_cfg.hotkey_pin = old_cfg.hotkey_pin;
                     new_cfg.hotkey_toggle_pins = old_cfg.hotkey_toggle_pins;
@@ -622,7 +633,7 @@ impl AppHost {
 
     fn handle_tray_action(&mut self, action: TrayAction) {
         match action {
-            TrayAction::StartCapture => self.start_capture(),
+            TrayAction::StartCapture => self.start_capture(false),
             TrayAction::PinClipboard => self.pin_from_clipboard(),
             TrayAction::ToggleAllPinsVisible => self.pin_mgr.toggle_all_visible(),
             TrayAction::RestoreLastClosedPin => {
@@ -690,6 +701,7 @@ unsafe extern "system" fn host_wnd_proc(
         }
         WM_HOTKEY => {
             match wparam.0 as i32 {
+                HOTKEY_ID_TRANSLATE => push_host_cmd(hwnd, HostCommand::StartTranslate),
                 HOTKEY_ID_CAPTURE => push_host_cmd(hwnd, HostCommand::StartCapture),
                 HOTKEY_ID_PIN => push_host_cmd(hwnd, HostCommand::PinClipboard),
                 HOTKEY_ID_TOGGLE_PINS => push_host_cmd(hwnd, HostCommand::ToggleAllPins),
@@ -715,6 +727,7 @@ unsafe extern "system" fn host_wnd_proc(
         }
         WM_APP_WAKE_LOOP => LRESULT(0),
         WM_DESTROY => {
+            unregister_global_hotkey(hwnd, HOTKEY_ID_TRANSLATE);
             unregister_global_hotkey(hwnd, HOTKEY_ID_CAPTURE);
             unregister_global_hotkey(hwnd, HOTKEY_ID_PIN);
             unregister_global_hotkey(hwnd, HOTKEY_ID_TOGGLE_PINS);
