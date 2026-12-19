@@ -32,6 +32,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 const SETTINGS_CLASS: &str = "LumiPin_SettingsDialogClass";
 
+const ID_RECORD: i32 = 1101;
+const ID_PAUSE: i32 = 1102;
+const ID_REC_SAVE: i32 = 1103;
 const ID_EDIT_HK_TRANSLATE: i32 = 1099;
 const ID_EDIT_HK_CAP: i32 = 1001;
 const ID_EDIT_HK_PIN: i32 = 1002;
@@ -112,11 +115,11 @@ pub fn show_settings_dialog(
     let dpi_scale = mon.map_or(1.0, |m| {
         m.scale_factor()
             .min(m.work_area_px.width() as f32 / 624.)
-            .min(m.work_area_px.height() as f32 / 684.)
+            .min(m.work_area_px.height() as f32 / 718.)
     });
     let s = |v: i32| ((v as f32) * dpi_scale).round() as i32;
     let win_w = s(624);
-    let win_h = s(684);
+    let win_h = s(718);
     let (win_x, win_y) = if let Some(m) = mon {
         let wa = m.work_area_px;
         (
@@ -299,18 +302,22 @@ unsafe fn build_settings_controls(
         );
     };
 
-    label(
-        y,
-        20,
-        285,
-        "【常规与全局热键】",
-        controls,
-    );
+    label(y, 20, 285, "【常规与全局热键】", controls);
     label(y, 315, 100, "框选翻译热键：", controls);
     add_ctrl(
-        hwnd, hinst, hfont, dpi_scale, "EDIT", &cfg.hotkey_translate,
+        hwnd,
+        hinst,
+        hfont,
+        dpi_scale,
+        "EDIT",
+        &cfg.hotkey_translate,
         WS_BORDER | WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
-        425, y, 165, 24, ID_EDIT_HK_TRANSLATE, controls,
+        425,
+        y,
+        165,
+        24,
+        ID_EDIT_HK_TRANSLATE,
+        controls,
     );
     y += 28;
     label(y, 20, 88, "截屏热键：", controls);
@@ -362,6 +369,50 @@ unsafe fn build_settings_controls(
         controls,
     );
 
+    y += 32;
+    label(y, 20, 90, "录屏/停止", controls);
+    label(y, 246, 86, "暂停/继续", controls);
+    for (x, key, id) in [
+        (108, &cfg.hotkey_record, ID_RECORD),
+        (330, &cfg.hotkey_record_pause, ID_PAUSE),
+    ] {
+        add_ctrl(
+            hwnd,
+            hinst,
+            hfont,
+            dpi_scale,
+            "EDIT",
+            key,
+            WS_BORDER | WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+            x,
+            y,
+            126,
+            24,
+            id,
+            controls,
+        );
+    }
+    let auto_video = add_ctrl(
+        hwnd,
+        hinst,
+        hfont,
+        dpi_scale,
+        "BUTTON",
+        "录完自动保存",
+        WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
+        468,
+        y,
+        132,
+        24,
+        ID_REC_SAVE,
+        controls,
+    );
+    let _ = SendMessageW(
+        auto_video,
+        BM_SETCHECK,
+        WPARAM(usize::from(cfg.record_auto_save)),
+        LPARAM(0),
+    );
     y += 32;
     let chk_auto = add_ctrl(
         hwnd,
@@ -966,6 +1017,11 @@ unsafe extern "system" fn settings_wnd_proc(
                             return;
                         }
                         let mut cfg = st.initial.clone();
+                        cfg.hotkey_record =
+                            get_ctrl_text(&st.controls, ID_RECORD).trim().to_string();
+                        cfg.hotkey_record_pause =
+                            get_ctrl_text(&st.controls, ID_PAUSE).trim().to_string();
+                        cfg.record_auto_save = get_checkbox(&st.controls, ID_REC_SAVE);
                         cfg.hotkey_translate = hk_translate;
                         cfg.hotkey_capture = hk_cap;
                         cfg.hotkey_pin = hk_pin;

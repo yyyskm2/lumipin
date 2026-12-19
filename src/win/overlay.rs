@@ -100,6 +100,9 @@ pub enum OverlayOutcome {
         show_translated: bool,
         ocr_doc: Option<OcrDocument>,
     },
+    StartRecording {
+        region_px: RectPx,
+    },
     StartScrollCapture {
         region_px: RectPx,
     },
@@ -112,6 +115,7 @@ pub enum OverlayOutcome {
 enum ToolbarBtn {
     Grip,
     Tool(AnnotationTool),
+    Record,
     ScrollCapture,
     ExtractOcr,
     TranslateInPlace,
@@ -158,6 +162,7 @@ impl ToolbarBtn {
             Self::Tool(AnnotationTool::Eraser) => Some("局部橡皮擦 · 滚轮调大小 (9)"),
             Self::Undo => Some("撤销 (Ctrl+Z)"),
             Self::Redo => Some("重做 (Ctrl+Y)"),
+            Self::Record => Some("录制屏幕 · 仅使用选区范围"),
             Self::ScrollCapture => Some("滚动长截图"),
             Self::ExtractOcr => Some("提取文字 · 支持自由划选"),
             Self::TranslateInPlace => Some("免费原位翻译 (Tab 对比)"),
@@ -261,6 +266,7 @@ struct OverlayRuntime<'a> {
     ocr_dragging: bool,
     qr_codes: Vec<QrDetection>,
     quick_translate: bool,
+    record_mode: bool,
     translate_mode_active: bool,
     show_translated: bool,
     overlay_layouts: Vec<OverlayBlockLayout>,
@@ -433,6 +439,7 @@ fn prepare_overlay<'a>(
         ocr_dragging: false,
         qr_codes: Vec::new(),
         quick_translate: false,
+        record_mode: false,
         translate_mode_active: false,
         show_translated: false,
         overlay_layouts: Vec::new(),
@@ -463,6 +470,7 @@ pub fn run_capture_overlay(
     window_rects: Vec<WindowRect>,
     recent_selections: Vec<RectPx>,
     quick_translate: bool,
+    record_mode: bool,
 ) -> Result<OverlayOutcome, String> {
     let mut rt = match prepare_overlay(gpu, cfg, snapshot, window_rects, recent_selections) {
         Ok(rt) => rt,
@@ -472,6 +480,11 @@ pub fn run_capture_overlay(
         }
     };
     rt.quick_translate = quick_translate;
+    rt.record_mode = record_mode;
+    if record_mode {
+        rt.status_toast =
+            Some("录屏 · 选择单屏范围，按 Enter 或点击摄像机确认 · Ctrl+A 全屏".into());
+    }
     if quick_translate {
         rt.status_toast = Some("框选翻译 · 拖动选择区域，松开即翻译 · Esc 取消".into());
     }
@@ -1341,6 +1354,22 @@ impl<'a> OverlayRuntime<'a> {
                 }
                 self.repaint_all();
             }
+            ToolbarBtn::Record => {
+                if self.annotations.has_masks() {
+                    self.status_toast =
+                        Some("截图遮盖不会跟随录屏，请先处理敏感信息并重新框选".into());
+                } else if let Some(sel) = self.session.selection_px {
+                    match crate::record::region(sel, &self.session.desktop.monitors) {
+                        Ok((region_px, _)) => {
+                            self.outcome = OverlayOutcome::StartRecording { region_px };
+                            self.done = true;
+                            return;
+                        }
+                        Err(e) => self.status_toast = Some(e),
+                    }
+                }
+                self.repaint_all();
+            }
             ToolbarBtn::ScrollCapture => {
                 if self.annotations.has_masks() {
                     self.status_toast =
@@ -2085,8 +2114,10 @@ fn render_single_monitor_overlay(
                 let tw = (toast.chars().count() as f32 * 11.0 + 28.0)
                     .clamp(160.0, (w_dip - 40.0).max(160.0));
                 let left = (w_dip - tw) * 0.5;
-                let top = if translate_mode_active && session.selection_px.is_some_and(|r|
-                    mon.virtual_rect_to_local_dip(r).top < 50.0)
+                let top = if translate_mode_active
+                    && session
+                        .selection_px
+                        .is_some_and(|r| mon.virtual_rect_to_local_dip(r).top < 50.0)
                 {
                     (h_dip - 40.0).max(0.0)
                 } else {
@@ -2415,6 +2446,7 @@ unsafe fn draw_toolbar_and_subbars(
         BarSlot::Btn(ToolbarBtn::Undo, ToolbarIcon::Undo, false),
         BarSlot::Btn(ToolbarBtn::Redo, ToolbarIcon::Redo, false),
         BarSlot::Sep,
+        BarSlot::Btn(ToolbarBtn::Record, ToolbarIcon::Record, false),
         BarSlot::Btn(ToolbarBtn::ScrollCapture, ToolbarIcon::ScrollCapture, false),
         BarSlot::Btn(
             ToolbarBtn::ExtractOcr,
@@ -3950,7 +3982,11 @@ unsafe extern "system" fn overlay_wnd_proc(
                     && !rt.ocr_mode_active
                     && !rt.translate_mode_active
                 {
-                    rt.finish_copy();
+                    if rt.record_mode {
+                        rt.handle_toolbar_button(ToolbarBtn::Record, hwnd);
+                    } else {
+                        rt.finish_copy();
+                    }
                     return LRESULT(0);
                 }
             }
@@ -4156,7 +4192,11 @@ unsafe extern "system" fn overlay_wnd_proc(
                 return LRESULT(0);
             }
             if vk == VK_RETURN.0 as u32 {
-                rt.finish_copy();
+                if rt.record_mode {
+                    rt.handle_toolbar_button(ToolbarBtn::Record, hwnd);
+                } else {
+                    rt.finish_copy();
+                }
                 return LRESULT(0);
             }
             if ctrl && vk == b'T' as u32 {
@@ -4279,7 +4319,10 @@ fn native_overlay_grip_and_cancellation() {
     rt.overlay_layouts = layout_translation_overlay(&original, &[block], &["导出测试".into()]);
     rt.show_translated = true;
     rt.repaint_all();
-    for btn in [ToolbarBtn::CopyTranslationImage, ToolbarBtn::SaveTranslationImage] {
+    for btn in [
+        ToolbarBtn::CopyTranslationImage,
+        ToolbarBtn::SaveTranslationImage,
+    ] {
         assert!(rt.windows[0].hit_buttons.iter().any(|(_, b)| *b == btn));
     }
     let (_, baked) = rt.bake_final_selection_image().unwrap();

@@ -17,6 +17,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 const RUN_KEY_PATH: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const RUN_VALUE_NAME: &str = "LumiPin";
 
+pub const HOTKEY_ID_RECORD: i32 = 5;
+pub const HOTKEY_ID_PAUSE: i32 = 6;
 pub const HOTKEY_ID_CAPTURE: i32 = 1;
 pub const HOTKEY_ID_PIN: i32 = 2;
 pub const HOTKEY_ID_TRANSLATE: i32 = 4;
@@ -162,16 +164,39 @@ pub fn apply_hotkeys(
     new: [&str; 4],
     mut apply: impl FnMut(i32, Option<&str>) -> Result<(), String>,
 ) -> Result<(), String> {
-    let ids = [HOTKEY_ID_CAPTURE, HOTKEY_ID_PIN, HOTKEY_ID_TOGGLE_PINS, HOTKEY_ID_TRANSLATE];
-    let parsed = [
-        parse_hotkey(new[0])?,
-        parse_hotkey(new[1])?,
-        parse_hotkey(new[2])?,
-        parse_hotkey(new[3])?,
+    change_keys(&old, &new, &mut apply)
+}
+
+pub fn change_keys(
+    old: &[&str],
+    new: &[&str],
+    mut apply: impl FnMut(i32, Option<&str>) -> Result<(), String>,
+) -> Result<(), String> {
+    let all = [
+        HOTKEY_ID_CAPTURE,
+        HOTKEY_ID_PIN,
+        HOTKEY_ID_TOGGLE_PINS,
+        HOTKEY_ID_TRANSLATE,
+        HOTKEY_ID_RECORD,
+        HOTKEY_ID_PAUSE,
     ];
+    if old.len() != new.len() || new.len() > all.len() {
+        return Err("热键配置项数量不符".into());
+    }
+    let ids = &all[..new.len()];
+    let parsed = new
+        .iter()
+        .map(|s| {
+            if s.is_empty() {
+                Ok(None)
+            } else {
+                parse_hotkey(s).map(Some)
+            }
+        })
+        .collect::<Result<Vec<_>, String>>()?;
     let mut changed = Vec::new();
     for i in 0..ids.len() {
-        if parsed[..i].contains(&parsed[i]) {
+        if parsed[i].is_some() && parsed[..i].contains(&parsed[i]) {
             return Err(format!("热键重复 {}", new[i]));
         }
         if old[i] != new[i] {
@@ -182,11 +207,17 @@ pub fn apply_hotkeys(
         apply(ids[i], None)?;
     }
     for &i in &changed {
+        if new[i].is_empty() {
+            continue;
+        }
         if let Err(mut err) = apply(ids[i], Some(new[i])) {
             for &j in &changed {
                 let _ = apply(ids[j], None);
             }
             for &j in &changed {
+                if old[j].is_empty() || ids[j] == HOTKEY_ID_PAUSE {
+                    continue;
+                }
                 if let Err(e) = apply(ids[j], Some(old[j])) {
                     err.push_str(&format!("，恢复失败 {e}"))
                 }
@@ -194,8 +225,43 @@ pub fn apply_hotkeys(
             return Err(err);
         }
     }
+    if ids.contains(&HOTKEY_ID_PAUSE) {
+        apply(HOTKEY_ID_PAUSE, None)?;
+    }
     Ok(())
 }
+#[test]
+fn optional_record_keys_validate_before_registration() {
+    let old = [
+        "Ctrl+1",
+        "Ctrl+2",
+        "Ctrl+3",
+        "Ctrl+Alt+D",
+        "Ctrl+Alt+R",
+        "Ctrl+Alt+P",
+    ];
+    let mut new = old;
+    new[5] = "Alt+Ctrl+R";
+    assert!(change_keys(&old, &new, |_, _| panic!("冲突前不应注销现有键")).is_err());
+    new[5] = "Ctrl+Alt+F9";
+    new[4] = "";
+    let mut calls = Vec::new();
+    change_keys(&old, &new, |id, spec| {
+        calls.push((id, spec.is_some()));
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(
+        calls,
+        vec![
+            (HOTKEY_ID_RECORD, false),
+            (HOTKEY_ID_PAUSE, false),
+            (HOTKEY_ID_PAUSE, true),
+            (HOTKEY_ID_PAUSE, false)
+        ]
+    );
+}
+
 #[test]
 fn swap_hotkeys_and_rollback() {
     let old = ["Ctrl+1", "Ctrl+2", "Ctrl+3", "Ctrl+Alt+D"];

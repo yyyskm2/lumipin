@@ -33,6 +33,7 @@ pub enum ToolbarIcon {
     Eraser,
     Undo,
     Redo,
+    Record,
     ScrollCapture,
     ExtractOcr,
     Translate,
@@ -437,6 +438,33 @@ pub unsafe fn draw_toolbar_icon(
                 ],
                 (false, false),
                 1.55,
+                &brush,
+                style,
+            );
+        }
+        ToolbarIcon::Record => {
+            let lens = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: cx - 8.,
+                    top: cy - 5.5,
+                    right: cx + 2.,
+                    bottom: cy + 5.5,
+                },
+                radiusX: 2.,
+                radiusY: 2.,
+            };
+            dc.DrawRoundedRectangle(&lens, &brush, 1.6, style);
+            draw_poly(
+                dc,
+                factory,
+                &[
+                    (cx + 2., cy - 2.),
+                    (cx + 7., cy - 5.),
+                    (cx + 7., cy + 5.),
+                    (cx + 2., cy + 2.),
+                ],
+                (false, false),
+                1.6,
                 &brush,
                 style,
             );

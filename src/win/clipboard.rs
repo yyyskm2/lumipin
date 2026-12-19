@@ -464,6 +464,25 @@ fn begin_write(owner: HWND) -> Result<ClipboardGuard, String> {
         Ok(guard)
     }
 }
+/// CF_HDROP 使用 UTF-16 绝对路径，接收端可能在预览关闭后才打开文件。
+pub fn copy_video_file(owner: HWND, path: &Path) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    if !path.is_absolute() || !path.is_file() {
+        return Err("视频文件不存在".into());
+    }
+    let wide: Vec<_> = path.as_os_str().encode_wide().chain([0, 0]).collect();
+    let header = std::mem::size_of::<windows::Win32::UI::Shell::DROPFILES>();
+    let mem = OwnedGlobal::fill(header + 2 * wide.len(), |dst| {
+        dst[..header].fill(0);
+        dst[..4].copy_from_slice(&(header as u32).to_le_bytes());
+        dst[header - 4..header].copy_from_slice(&1u32.to_le_bytes());
+        for (chunk, v) in dst[header..].as_chunks_mut::<2>().0.iter_mut().zip(wide) {
+            chunk.copy_from_slice(&v.to_le_bytes())
+        }
+    })?;
+    let _guard = begin_write(owner)?;
+    mem.publish(CF_HDROP.0 as u32)
+}
 pub fn copy_text_to_clipboard(owner: HWND, text: &str) -> Result<(), String> {
     if text.is_empty() {
         return Err("没有可复制的文字".into());
@@ -733,14 +752,35 @@ pub fn show_save_image_dialog(
     default_dir: Option<&Path>,
     default_name: &str,
 ) -> Option<PathBuf> {
+    show_save_dialog(owner, default_dir, default_name, false)
+}
+pub fn show_save_dialog(
+    owner: HWND,
+    default_dir: Option<&Path>,
+    default_name: &str,
+    video: bool,
+) -> Option<PathBuf> {
     unsafe {
         let _com = crate::win::ComGuard::enter(COINIT_APARTMENTTHREADED).ok()?;
         let dialog: IFileSaveDialog =
             CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER).ok()?;
         let _ = dialog.SetOptions(FOS_OVERWRITEPROMPT | FOS_FORCEFILESYSTEM);
 
-        let png_n = to_wide_null("PNG 图像 (*.png)");
-        let png_p = to_wide_null("*.png");
+        let gif = video && default_name.ends_with(".gif");
+        let png_n = to_wide_null(if gif {
+            "GIF 动图 (*.gif)"
+        } else if video {
+            "MP4 视频 (*.mp4)"
+        } else {
+            "PNG 图像 (*.png)"
+        });
+        let png_p = to_wide_null(if gif {
+            "*.gif"
+        } else if video {
+            "*.mp4"
+        } else {
+            "*.png"
+        });
         let jpg_n = to_wide_null("JPEG 图像 (*.jpg)");
         let jpg_p = to_wide_null("*.jpg;*.jpeg");
         let bmp_n = to_wide_null("BMP 位图 (*.bmp)");
@@ -759,9 +799,15 @@ pub fn show_save_image_dialog(
                 pszSpec: PCWSTR(bmp_p.as_ptr()),
             },
         ];
-        let _ = dialog.SetFileTypes(&specs);
+        let _ = dialog.SetFileTypes(if video { &specs[..1] } else { &specs });
         let _ = dialog.SetFileTypeIndex(1);
-        let def_ext = to_wide_null("png");
+        let def_ext = to_wide_null(if gif {
+            "gif"
+        } else if video {
+            "mp4"
+        } else {
+            "png"
+        });
         let _ = dialog.SetDefaultExtension(PCWSTR(def_ext.as_ptr()));
         let fname = to_wide_null(default_name);
         let _ = dialog.SetFileName(PCWSTR(fname.as_ptr()));

@@ -10,11 +10,13 @@ use lumipin::pin::window::PinWindowManager;
 use lumipin::pin::{
     render_color_card_image, render_text_card_image, PinDocument, PinId, PinTranslatedBlock,
 };
+use lumipin::record::{Action as RecordAction, Recorder};
 use lumipin::win::clipboard::{read_clipboard_content, ClipboardContent};
 use lumipin::win::gpu::{reclaim_idle_memory, trim_working_set_only, SharedGpu};
 use lumipin::win::hotkey::{
-    apply_hotkeys, is_auto_start_enabled, register_global_hotkey, set_auto_start,
-    unregister_global_hotkey, HOTKEY_ID_CAPTURE, HOTKEY_ID_PIN, HOTKEY_ID_TOGGLE_PINS, HOTKEY_ID_TRANSLATE,
+    change_keys, is_auto_start_enabled, register_global_hotkey, set_auto_start,
+    unregister_global_hotkey, HOTKEY_ID_CAPTURE, HOTKEY_ID_PAUSE, HOTKEY_ID_PIN, HOTKEY_ID_RECORD,
+    HOTKEY_ID_TOGGLE_PINS, HOTKEY_ID_TRANSLATE,
 };
 use lumipin::win::overlay::{run_capture_overlay, OverlayOutcome};
 use lumipin::win::scroll_ui::{run_scroll_capture_session, ScrollSessionResult};
@@ -80,6 +82,9 @@ enum HostCommand {
     ReleaseIdleGpu,
     StartCapture,
     StartTranslate,
+    Record,
+    PauseRecord,
+    Exit,
     PinClipboard,
     ToggleAllPins,
     ShowTrayMenu,
@@ -101,6 +106,7 @@ fn push_host_cmd(hwnd: HWND, cmd: HostCommand) {
         && matches!(
             cmd,
             HostCommand::StartCapture
+                | HostCommand::Record
                 | HostCommand::StartTranslate
                 | HostCommand::PinClipboard
                 | HostCommand::ToggleAllPins
@@ -138,6 +144,8 @@ struct AppHost {
     pin_mgr: PinWindowManager,
     recent_selections: Vec<RectPx>,
     capturing: bool,
+    recorder: Option<Recorder>,
+    exit_after_recording: bool,
     settings_open: bool,
     exiting: bool,
     gpu_idle_timer_armed: bool,
@@ -149,7 +157,7 @@ impl AppHost {
         should_release_idle_gpu(
             self.gpu.is_some(),
             self.pin_mgr.active_count(),
-            self.capturing,
+            self.capturing || self.recorder.is_some(),
             self.settings_open,
             self.clipboard_rx.is_some(),
             self.exiting,
@@ -193,6 +201,15 @@ impl AppHost {
         if self.exiting {
             return;
         }
+        if let Some(rec) = &self.recorder {
+            self.exit_after_recording = true;
+            rec.action(if rec.previewing() {
+                RecordAction::Close
+            } else {
+                RecordAction::Interrupted
+            });
+            return;
+        }
         self.exiting = true;
         self.disarm_gpu_idle_timer();
         self.pin_mgr.close_all_pins();
@@ -200,6 +217,7 @@ impl AppHost {
         if let Some(gpu) = self.gpu.take() {
             gpu.release_and_reclaim();
         }
+        unregister_global_hotkey(self.hwnd, HOTKEY_ID_RECORD);
         unregister_global_hotkey(self.hwnd, HOTKEY_ID_TRANSLATE);
         unregister_global_hotkey(self.hwnd, HOTKEY_ID_CAPTURE);
         unregister_global_hotkey(self.hwnd, HOTKEY_ID_PIN);
@@ -238,8 +256,19 @@ impl AppHost {
         ) {
             conflicts.push(e);
         }
-        if let Err(e) = register_global_hotkey(self.hwnd, HOTKEY_ID_TRANSLATE, &self.config.hotkey_translate) {
+        if let Err(e) = register_global_hotkey(
+            self.hwnd,
+            HOTKEY_ID_TRANSLATE,
+            &self.config.hotkey_translate,
+        ) {
             conflicts.push(format!("框选翻译：{e}"));
+        }
+        if !self.config.hotkey_record.is_empty() {
+            if let Err(e) =
+                register_global_hotkey(self.hwnd, HOTKEY_ID_RECORD, &self.config.hotkey_record)
+            {
+                conflicts.push(e)
+            }
         }
         if !conflicts.is_empty() {
             self.tray
@@ -269,18 +298,21 @@ impl AppHost {
         }
     }
     fn process_pending_commands(&mut self) {
-        if self.pin_mgr.take_repair_request() {
+        if self.recorder.is_none() && self.pin_mgr.take_repair_request() {
             self.repair_graphics();
         }
         while let Some(cmd) = pop_host_cmd() {
             match cmd {
-                HostCommand::StartTranslate => self.start_capture(true),
-                HostCommand::StartCapture => self.start_capture(false),
+                HostCommand::Exit => self.exit_application(),
+                HostCommand::Record => self.record(),
+                HostCommand::PauseRecord => self.pause_record(),
+                HostCommand::StartTranslate => self.start_capture(true, false),
+                HostCommand::StartCapture => self.start_capture(false, false),
                 HostCommand::PinClipboard => self.pin_from_clipboard(),
                 HostCommand::ToggleAllPins => self.pin_mgr.toggle_all_visible(),
                 HostCommand::PruneHistory => {
                     self.pin_mgr.prune_history();
-                    if self.pin_mgr.active_count() == 0 {
+                    if self.pin_mgr.active_count() == 0 && self.recorder.is_none() {
                         if let Some(ref gpu) = self.gpu {
                             gpu.trim_memory();
                         } else {
@@ -331,9 +363,22 @@ impl AppHost {
                     });
                     if allow {
                         self.pin_mgr.prune_history();
+                        let label = format!("录制屏幕\t{}", self.config.hotkey_record);
+                        let (rec_label, pause) = match &self.recorder {
+                            Some(r) => r.menu(),
+                            None => (label.as_str(), None),
+                        };
+                        let recover =
+                            self.recorder.is_none() && !lumipin::record::pending().is_empty();
                         if let Some(act) = show_tray_menu(
                             self.hwnd,
-                            (&self.config.hotkey_capture, &self.config.hotkey_pin),
+                            (
+                                &self.config.hotkey_capture,
+                                &self.config.hotkey_pin,
+                                rec_label,
+                                pause,
+                                recover,
+                            ),
                             is_auto_start_enabled(),
                             self.pin_mgr.active_count(),
                             self.pin_mgr.all_visible,
@@ -360,11 +405,56 @@ impl AppHost {
                 title,
                 "已改用默认免费多源。模型配置已保留，可在设置中测试并重新启用。",
             ),
-            Err(e) => self.tray.show_balloon(title, &format!("本次运行改用免费源，保存失败：{e}")),
+            Err(e) => self
+                .tray
+                .show_balloon(title, &format!("本次运行改用免费源，保存失败：{e}")),
         }
     }
 
-    fn start_capture(&mut self, quick_translate: bool) {
+    fn record(&mut self) {
+        if let Some(r) = &self.recorder {
+            r.action(RecordAction::Primary)
+        } else {
+            self.start_capture(false, true)
+        }
+    }
+    fn pause_record(&self) {
+        if let Some(r) = &self.recorder {
+            r.action(RecordAction::Pause);
+        }
+    }
+    fn update_recorder(&mut self) {
+        if let Some(rec) = self.recorder.as_mut() {
+            let was_preview = rec.previewing();
+            let was_saving = rec.saving();
+            let done = rec.pump(&mut self.config, &self.paths, &self.tray);
+            if rec.previewing()
+                && self.exit_after_recording
+                && !rec.saving()
+                && (!was_preview || was_saving)
+            {
+                rec.action(RecordAction::Close);
+            } else if was_preview && !done && !rec.saving() {
+                self.exit_after_recording = false;
+            }
+            if done {
+                self.recorder.take();
+                if let Some(gpu) = &self.gpu {
+                    gpu.trim_memory()
+                }
+                if self.exit_after_recording {
+                    self.exit_after_recording = false;
+                    self.exit_application()
+                }
+            }
+        }
+    }
+    fn start_capture(&mut self, quick_translate: bool, record_mode: bool) {
+        if self.recorder.as_ref().is_some_and(|r| !r.previewing()) {
+            self.tray
+                .show_balloon("正在录屏", "请先结束录屏，再打开截图或翻译。");
+            return;
+        }
         if self.capturing || self.settings_open {
             return;
         }
@@ -395,6 +485,7 @@ impl AppHost {
             win_rects,
             self.recent_selections.clone(),
             quick_translate,
+            record_mode,
         );
         self.capturing = false;
 
@@ -454,6 +545,22 @@ impl AppHost {
                     }
                 }
             }
+            Ok(OverlayOutcome::StartRecording { region_px }) => {
+                if let Some(r) = &self.recorder {
+                    r.action(RecordAction::Primary);
+                    self.tray
+                        .show_balloon("请先处理上段录屏", "保存或关闭预览后再录制。");
+                } else if let Some(gpu) = &self.gpu {
+                    match Recorder::new(self.hwnd, gpu.d3d_device.clone(), region_px, &self.config)
+                    {
+                        Ok(rec) => {
+                            self.push_recent_selection(region_px);
+                            self.recorder = Some(rec)
+                        }
+                        Err(e) => self.tray.show_balloon("录屏准备失败", &e),
+                    }
+                }
+            }
             Ok(OverlayOutcome::StartScrollCapture { region_px }) => {
                 self.push_recent_selection(region_px);
                 let cfg_scroll = self.config.clone();
@@ -505,7 +612,7 @@ impl AppHost {
             }
         }
 
-        if self.pin_mgr.active_count() == 0 {
+        if self.pin_mgr.active_count() == 0 && self.recorder.is_none() {
             // 每次截屏结束后重置闲置休眠倒计时，保持连续操作期间热态 <20ms 呼出。
             self.disarm_gpu_idle_timer();
             if let Some(ref gpu) = self.gpu {
@@ -588,7 +695,10 @@ impl AppHost {
     }
 
     fn open_settings(&mut self) {
-        if self.settings_open || self.capturing {
+        if self.settings_open
+            || self.capturing
+            || self.recorder.as_ref().is_some_and(|r| !r.previewing())
+        {
             return;
         }
         self.settings_open = true;
@@ -613,20 +723,26 @@ impl AppHost {
                     &old_cfg.hotkey_pin,
                     &old_cfg.hotkey_toggle_pins,
                     &old_cfg.hotkey_translate,
+                    &old_cfg.hotkey_record,
+                    &old_cfg.hotkey_record_pause,
                 ];
                 let new = [
                     new_cfg.hotkey_capture.as_str(),
                     &new_cfg.hotkey_pin,
                     &new_cfg.hotkey_toggle_pins,
                     &new_cfg.hotkey_translate,
+                    &new_cfg.hotkey_record,
+                    &new_cfg.hotkey_record_pause,
                 ];
-                if let Err(e) = apply_hotkeys(old, new, |id, spec| match spec {
+                if let Err(e) = change_keys(&old, &new, |id, spec| match spec {
                     Some(s) => register_global_hotkey(self.hwnd, id, s),
                     None => {
                         unregister_global_hotkey(self.hwnd, id);
                         Ok(())
                     }
                 }) {
+                    new_cfg.hotkey_record = old_cfg.hotkey_record;
+                    new_cfg.hotkey_record_pause = old_cfg.hotkey_record_pause;
                     new_cfg.hotkey_translate = old_cfg.hotkey_translate;
                     new_cfg.hotkey_capture = old_cfg.hotkey_capture;
                     new_cfg.hotkey_pin = old_cfg.hotkey_pin;
@@ -654,7 +770,33 @@ impl AppHost {
 
     fn handle_tray_action(&mut self, action: TrayAction) {
         match action {
-            TrayAction::StartCapture => self.start_capture(false),
+            TrayAction::Record => self.record(),
+            TrayAction::PauseRecording => self.pause_record(),
+            TrayAction::RecoverRecording => {
+                if self.recorder.is_none() {
+                    let hwnd = self.hwnd;
+                    let dev = match self.ensure_gpu() {
+                        Ok(g) => g.d3d_device.clone(),
+                        Err(e) => return self.tray.show_balloon("无法恢复录屏", &e),
+                    };
+                    let mut error = None;
+                    for path in lumipin::record::pending() {
+                        match Recorder::recover(hwnd, dev.clone(), path) {
+                            Ok(r) => {
+                                self.recorder = Some(r);
+                                break;
+                            }
+                            Err(e) => {
+                                error.get_or_insert(e);
+                            }
+                        }
+                    }
+                    if let Some(e) = error {
+                        self.tray.show_balloon("已跳过无法读取的录屏", &e);
+                    }
+                }
+            }
+            TrayAction::StartCapture => self.start_capture(false, false),
             TrayAction::PinClipboard => self.pin_from_clipboard(),
             TrayAction::ToggleAllPinsVisible => self.pin_mgr.toggle_all_visible(),
             TrayAction::RestoreLastClosedPin => {
@@ -722,6 +864,8 @@ unsafe extern "system" fn host_wnd_proc(
         }
         WM_HOTKEY => {
             match wparam.0 as i32 {
+                HOTKEY_ID_RECORD => push_host_cmd(hwnd, HostCommand::Record),
+                HOTKEY_ID_PAUSE => push_host_cmd(hwnd, HostCommand::PauseRecord),
                 HOTKEY_ID_TRANSLATE => push_host_cmd(hwnd, HostCommand::StartTranslate),
                 HOTKEY_ID_CAPTURE => push_host_cmd(hwnd, HostCommand::StartCapture),
                 HOTKEY_ID_PIN => push_host_cmd(hwnd, HostCommand::PinClipboard),
@@ -747,7 +891,13 @@ unsafe extern "system" fn host_wnd_proc(
             LRESULT(0)
         }
         WM_APP_WAKE_LOOP => LRESULT(0),
+        windows::Win32::UI::WindowsAndMessaging::WM_CLOSE => {
+            push_host_cmd(hwnd, HostCommand::Exit);
+            LRESULT(0)
+        }
         WM_DESTROY => {
+            unregister_global_hotkey(hwnd, HOTKEY_ID_RECORD);
+            unregister_global_hotkey(hwnd, HOTKEY_ID_PAUSE);
             unregister_global_hotkey(hwnd, HOTKEY_ID_TRANSLATE);
             unregister_global_hotkey(hwnd, HOTKEY_ID_CAPTURE);
             unregister_global_hotkey(hwnd, HOTKEY_ID_PIN);
@@ -818,6 +968,8 @@ fn main() {
         pin_mgr: PinWindowManager::new(hwnd),
         recent_selections: Vec::new(),
         capturing: false,
+        recorder: None,
+        exit_after_recording: false,
         settings_open: false,
         exiting: false,
         gpu_idle_timer_armed: false,
@@ -831,6 +983,11 @@ fn main() {
         host.tray.show_balloon(
             "无法解密 API 密钥",
             "已保留原密文。请使用原 Windows 账户或在设置中重新输入密钥。",
+        );
+    } else if !lumipin::record::pending().is_empty() {
+        host.tray.show_balloon(
+            "有未保存的录屏",
+            "可从托盘菜单恢复上次未保存的录屏，未正常封尾的文件可能无法播放。",
         );
     } else {
         host.tray.show_balloon(
@@ -856,6 +1013,7 @@ fn main() {
             PinWindowManager::unbind_thread_context();
             HOST_BUSY.with(|b| b.set(true));
             host.process_pending_commands();
+            host.update_recorder();
             host.apply_translation_fallback();
             HOST_BUSY.with(|b| b.set(false));
             host.sync_gpu_idle_timer();

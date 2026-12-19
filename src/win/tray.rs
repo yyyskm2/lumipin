@@ -26,6 +26,9 @@ const TRAY_ICON_ID: u32 = 1;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayAction {
     StartCapture,
+    Record,
+    PauseRecording,
+    RecoverRecording,
     PinClipboard,
     ToggleAllPinsVisible,
     RestoreLastClosedPin,
@@ -37,6 +40,9 @@ pub enum TrayAction {
 
 pub(crate) fn tray_cmd_to_action(cmd: i32) -> Option<TrayAction> {
     match cmd {
+        109 => Some(TrayAction::Record),
+        110 => Some(TrayAction::PauseRecording),
+        111 => Some(TrayAction::RecoverRecording),
         101 => Some(TrayAction::StartCapture),
         102 => Some(TrayAction::PinClipboard),
         103 => Some(TrayAction::ToggleAllPinsVisible),
@@ -224,7 +230,13 @@ fn write_wide_fixed(dst: &mut [u16], text: &str) {
 /// 弹出托盘右键菜单并返回选中的命令。
 pub fn show_tray_menu(
     hwnd: HWND,
-    (capture_hotkey, pin_hotkey): (&str, &str),
+    (capture_hotkey, pin_hotkey, record_label, pause_label, recover): (
+        &str,
+        &str,
+        &str,
+        Option<&str>,
+        bool,
+    ),
     auto_start: bool,
     pins_count: usize,
     pins_visible: bool,
@@ -247,6 +259,23 @@ pub fn show_tray_menu(
         let exit_label = to_wide_null("退出 LumiPin");
 
         let _ = AppendMenuW(hmenu, MF_STRING, 101, PCWSTR(cap_label.as_ptr()));
+        let _ = AppendMenuW(
+            hmenu,
+            MF_STRING,
+            109,
+            PCWSTR(to_wide_null(record_label).as_ptr()),
+        );
+        if let Some(label) = pause_label {
+            let _ = AppendMenuW(hmenu, MF_STRING, 110, PCWSTR(to_wide_null(label).as_ptr()));
+        }
+        if recover {
+            let _ = AppendMenuW(
+                hmenu,
+                MF_STRING,
+                111,
+                PCWSTR(to_wide_null("恢复未保存录屏").as_ptr()),
+            );
+        }
         let _ = AppendMenuW(hmenu, MF_STRING, 102, PCWSTR(pin_label.as_ptr()));
         let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
 
