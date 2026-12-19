@@ -1027,6 +1027,7 @@ impl<'a> OverlayRuntime<'a> {
         let src_lang = self.source_lang.clone();
         let dst_lang = self.target_lang.clone();
 
+        let mut disp = TranslateDispatcher::new_shared(Arc::new(CurrentTransport(ticket.clone())));
         if let Err(e) = TRANSLATE.latest(&ticket.clone(), move || {
             if !ticket.valid() {
                 return;
@@ -1036,8 +1037,6 @@ impl<'a> OverlayRuntime<'a> {
                     if !ticket.valid() {
                         return;
                     }
-                    let mut disp =
-                        TranslateDispatcher::new_shared(Arc::new(CurrentTransport(ticket.clone())));
                     let tr_id = disp.next_request_id();
                     match disp.translate_ocr(tr_id, &ocr_doc.blocks, &src_lang, &dst_lang, &cfg) {
                         Ok(out) => {

@@ -349,6 +349,21 @@ impl AppHost {
         }
     }
 
+    fn apply_translation_fallback(&mut self) {
+        if !lumipin::translate::should_use_free_default(&self.config) {
+            return;
+        }
+        self.config.translate_engine = lumipin::config::TranslateEngineKind::FreeMulti;
+        let title = &format!("翻译模型连续失败 {} 次", lumipin::translate::FALLBACK_LIMIT);
+        match save_config(&self.paths, &self.config) {
+            Ok(()) => self.tray.show_balloon(
+                title,
+                "已改用默认免费多源。模型配置已保留，可在设置中测试并重新启用。",
+            ),
+            Err(e) => self.tray.show_balloon(title, &format!("本次运行改用免费源，保存失败：{e}")),
+        }
+    }
+
     fn start_capture(&mut self, quick_translate: bool) {
         if self.capturing || self.settings_open {
             return;
@@ -618,6 +633,12 @@ impl AppHost {
                     new_cfg.hotkey_toggle_pins = old_cfg.hotkey_toggle_pins;
                     self.tray.show_balloon("未更改热键", &e);
                 }
+                if new_cfg.translate_engine != old_cfg.translate_engine
+                    || new_cfg.translate_api != old_cfg.translate_api
+                    || new_cfg.translate_fallback_to_free != old_cfg.translate_fallback_to_free
+                {
+                    lumipin::translate::reset_model_failures();
+                }
                 self.config = new_cfg;
                 if let Err(e) = save_config(&self.paths, &self.config) {
                     self.tray.show_balloon("配置保存失败", &e);
@@ -835,6 +856,7 @@ fn main() {
             PinWindowManager::unbind_thread_context();
             HOST_BUSY.with(|b| b.set(true));
             host.process_pending_commands();
+            host.apply_translation_fallback();
             HOST_BUSY.with(|b| b.set(false));
             host.sync_gpu_idle_timer();
         }

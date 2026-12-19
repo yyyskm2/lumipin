@@ -16,6 +16,10 @@ const DEFAULT_USER_AGENT: &str =
 
 /// 可 Mock 单元测试的轻量 HTTP 传输层抽象。
 pub trait HttpTransport: Send + Sync + 'static {
+    fn is_cancelled(&self) -> bool {
+        false
+    }
+
     fn request(
         &self,
         method: &str,
@@ -66,18 +70,19 @@ pub(crate) fn parse_url(url: &str) -> Result<(bool, String, u16, String), String
         Some((h, p)) if !authority.ends_with(']') => (h, p.parse::<u16>().map_err(|_| "无效端口")?),
         _ => (authority, if secure { 443 } else { 80 }),
     };
-    let local = host.eq_ignore_ascii_case("localhost")
-        || host == "[::1]"
-        || host
-            .parse::<std::net::Ipv4Addr>()
-            .is_ok_and(|ip| ip.is_loopback());
-    if !secure && !local {
+    if !secure && !is_loopback(host) {
         return Err("非本机接口必须使用 HTTPS，请检查接口地址".into());
     }
     if host.is_empty() || port == 0 {
         return Err("接口地址或端口无效".into());
     }
     Ok((secure, host.to_string(), port, path.to_string()))
+}
+
+fn is_loopback(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost")
+        || host == "[::1]"
+        || host.parse::<std::net::Ipv4Addr>().is_ok_and(|ip| ip.is_loopback())
 }
 
 pub(crate) fn url_encode(input: &str) -> String {
@@ -95,6 +100,10 @@ pub(crate) fn url_encode(input: &str) -> String {
 /// 每次发送前检查版本，阻止已取消的请求继续分批或切换免费源。
 pub struct CurrentTransport(pub crate::win::jobs::Ticket);
 impl HttpTransport for CurrentTransport {
+    fn is_cancelled(&self) -> bool {
+        !self.0.valid()
+    }
+
     fn request(
         &self,
         method: &str,
@@ -127,7 +136,11 @@ impl HttpTransport for WinHttpTransport {
         unsafe {
             let session = WinHttpHandle(WinHttpOpen(
                 PCWSTR(ua.as_ptr()),
-                WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                if is_loopback(&host) {
+                    windows::Win32::Networking::WinHttp::WINHTTP_ACCESS_TYPE_NO_PROXY
+                } else {
+                    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY
+                },
                 PCWSTR::null(),
                 PCWSTR::null(),
                 0,

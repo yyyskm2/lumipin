@@ -100,6 +100,7 @@ pub enum PinAsyncEvent {
         ocr_doc: OcrDocument,
         layouts: Vec<OverlayBlockLayout>,
         blocks: Vec<PinTranslatedBlock>,
+        provider: String,
     },
     TranslateFailed {
         pin_id: PinId,
@@ -586,6 +587,7 @@ impl PinWindowManager {
                     ocr_doc,
                     layouts,
                     blocks,
+                    provider,
                 } => {
                     if let Some(pin) = self.pins.values_mut().find(|p| p.doc.id == pin_id) {
                         if request_id != pin.requests.current() {
@@ -612,7 +614,7 @@ impl PinWindowManager {
                             .filter(|b| !pin.doc.annotations.overlaps_mask(b.rect_px))
                             .collect();
                         pin.doc.show_translated = true;
-                        pin.status_badge = Some("译图 · 拖拽自由划选译文 (Tab 对比)".to_string());
+                        pin.status_badge = Some(format!("译图 · {provider} · Tab 对比"));
                         if let Some(gpu) = gpu {
                             render_pin_window(pin, gpu);
                         }
@@ -770,6 +772,9 @@ impl PinWindowManager {
         let tx = self.async_tx.clone();
         let host = self.host_hwnd.0 as isize;
         let queue = if is_ocr_only { &OCR } else { &TRANSLATE };
+        let dispatcher = (!is_ocr_only).then(|| {
+            TranslateDispatcher::new_shared(Arc::new(CurrentTransport(ticket.clone())))
+        });
         pin.status_badge = Some(
             match action {
                 PinOcrAction::OcrAndCopy => "正在取字…",
@@ -825,8 +830,7 @@ impl PinWindowManager {
                 if doc.blocks.is_empty() {
                     return Err("未检测到文字".into());
                 }
-                let mut disp =
-                    TranslateDispatcher::new_shared(Arc::new(CurrentTransport(ticket.clone())));
+                let mut disp = dispatcher.ok_or("未初始化翻译引擎")?;
                 let rid = disp.next_request_id();
                 let out =
                     disp.translate_ocr(rid, &doc.blocks, &cfg.source_lang, &target_lang, &cfg)?;
@@ -851,6 +855,7 @@ impl PinWindowManager {
                     ocr_doc: doc,
                     layouts,
                     blocks,
+                    provider: out.provider,
                 })
             })();
             if ticket.valid() {

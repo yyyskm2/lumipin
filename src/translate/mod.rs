@@ -9,8 +9,24 @@ use crate::config::{AppConfig, TranslateEngineKind};
 use crate::translate::free_multi::FreeMultiTranslateBackend;
 use crate::translate::http::HttpTransport;
 use crate::translate::openai_compat::OpenAiCompatTranslateBackend;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
+
+pub const FALLBACK_LIMIT: u8 = 3;
+
+// 截图和贴图都在同一翻译队列中执行。每次换配置时换一个计数器，旧请求不会影响新配置。
+static MODEL_FAILURES: LazyLock<Mutex<Arc<AtomicU8>>> =
+    LazyLock::new(|| Mutex::new(Arc::default()));
+
+pub fn reset_model_failures() {
+    *MODEL_FAILURES.lock().unwrap() = Arc::default();
+}
+
+pub fn should_use_free_default(config: &AppConfig) -> bool {
+    config.translate_engine == TranslateEngineKind::OpenAiCompat
+        && config.translate_fallback_to_free
+        && MODEL_FAILURES.lock().unwrap().load(Ordering::Acquire) >= FALLBACK_LIMIT
+}
 
 /// 内置常用语言条目 `(code, display_label)`。
 pub const SOURCE_LANGUAGES: &[(&str, &str)] = &[
@@ -70,6 +86,7 @@ pub trait TranslateBackend: Send + Sync {
 /// 带单调 `request_id` 防并发乱序与双轨回退的翻译调度器。
 pub struct TranslateDispatcher<T: HttpTransport> {
     latest_request_id: Arc<AtomicU64>,
+    failures: Arc<AtomicU8>,
     free: FreeMultiTranslateBackend<T>,
     transport: Arc<T>,
 }
@@ -110,6 +127,7 @@ impl<T: HttpTransport> TranslateDispatcher<T> {
     pub fn new(transport: Arc<T>) -> Self {
         Self {
             latest_request_id: Arc::new(AtomicU64::new(0)),
+            failures: Arc::default(),
             free: FreeMultiTranslateBackend::new(Arc::clone(&transport)),
             transport,
         }
@@ -119,6 +137,7 @@ impl<T: HttpTransport> TranslateDispatcher<T> {
     pub fn new_shared(transport: Arc<T>) -> Self {
         Self {
             latest_request_id: Arc::new(AtomicU64::new(0)),
+            failures: MODEL_FAILURES.lock().unwrap().clone(),
             free: FreeMultiTranslateBackend::new_shared(Arc::clone(&transport)),
             transport,
         }
@@ -178,42 +197,50 @@ impl<T: HttpTransport> TranslateDispatcher<T> {
             });
         }
 
-        if config.translate_engine == TranslateEngineKind::OpenAiCompat {
+        let model = config.translate_engine == TranslateEngineKind::OpenAiCompat;
+        if self.transport.is_cancelled() {
+            return Err("任务已取消".into());
+        }
+        if model && (!config.translate_fallback_to_free
+            || self.failures.load(Ordering::Acquire) < FALLBACK_LIMIT)
+        {
             let mut ai = OpenAiCompatTranslateBackend::new(
                 config.translate_api.clone(),
                 Arc::clone(&self.transport),
             );
-            match ai.translate_batch(texts, source_lang, target_lang) {
+            let result = ai.translate_batch(texts, source_lang, target_lang);
+            if self.transport.is_cancelled() {
+                return Err("任务已取消".into());
+            }
+            match result {
                 Ok(translations) => {
+                    self.failures.store(0, Ordering::Release);
                     return Ok(BatchTranslateOutput {
                         request_id,
                         translations,
-                        provider: ai.name().to_string(),
+                        provider: config.translate_api.model.clone(),
                         used_fallback: false,
                     });
                 }
-                Err(ai_err) => {
-                    if !config.translate_fallback_to_free {
-                        return Err(ai_err);
-                    }
-                    let translations =
-                        self.free.translate_batch(texts, source_lang, target_lang)?;
-                    return Ok(BatchTranslateOutput {
-                        request_id,
-                        translations,
-                        provider: format!("{} (自动回退)", self.free.name()),
-                        used_fallback: true,
-                    });
+                Err(error) if !config.translate_fallback_to_free => return Err(error),
+                Err(_) => {
+                    self.failures.fetch_add(1, Ordering::AcqRel);
                 }
             }
         }
 
         let translations = self.free.translate_batch(texts, source_lang, target_lang)?;
+        let provider = if model {
+            let count = self.failures.load(Ordering::Acquire);
+            format!("免费源 · 自动回退 {count}/{FALLBACK_LIMIT}")
+        } else {
+            self.free.name().to_string()
+        };
         Ok(BatchTranslateOutput {
             request_id,
             translations,
-            provider: self.free.name().to_string(),
-            used_fallback: false,
+            provider,
+            used_fallback: model,
         })
     }
 }
@@ -239,6 +266,78 @@ mod tests {
     }
 
     struct MockFallbackTransport;
+
+    #[derive(Default)]
+    struct ModelSequence {
+        calls: AtomicU8,
+        cancelled: std::sync::atomic::AtomicBool,
+    }
+
+    impl HttpTransport for ModelSequence {
+        fn is_cancelled(&self) -> bool {
+            self.cancelled.load(Ordering::Acquire)
+        }
+
+        fn request(
+            &self,
+            method: &str,
+            url: &str,
+            headers: &[(&str, &str)],
+            body: Option<&[u8]>,
+            timeout: u32,
+        ) -> Result<(u16, Vec<u8>), String> {
+            if !url.ends_with("/chat/completions") {
+                assert!(!headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("authorization")));
+                return MockFallbackTransport.request(method, url, headers, body, timeout);
+            }
+            match self.calls.fetch_add(1, Ordering::AcqRel) {
+                0 => Ok((429, Vec::new())),
+                1 => Ok((200, serde_json::to_vec(&serde_json::json!({
+                    "choices": [{"message": {"content": r#"[{"id":0,"text":"模型译文"}]"#}}]
+                })).unwrap())),
+                2 => Ok((200, b"{}".to_vec())),
+                3 => Err("超时".into()),
+                _ => Ok((503, Vec::new())),
+            }
+        }
+    }
+
+    #[test]
+    fn consecutive_failures_switch_to_free_across_jobs_until_reconfigured() {
+        reset_model_failures();
+        let transport = Arc::new(ModelSequence::default());
+        let mut cfg = AppConfig {
+            translate_engine: TranslateEngineKind::OpenAiCompat,
+            ..AppConfig::default()
+        };
+        cfg.translate_api.api_key = "test".into();
+        let run = |cfg: &AppConfig| {
+            let mut job = TranslateDispatcher::new_shared(transport.clone());
+            job.translate_blocks(1, &["Fallback sequence".into()], "en", "zh-CN", cfg)
+        };
+        assert!(run(&cfg).unwrap().used_fallback);
+        assert_eq!(run(&cfg).unwrap().translations, ["模型译文"]);
+        for _ in 0..2 {
+            assert!(run(&cfg).unwrap().used_fallback);
+            assert!(!should_use_free_default(&cfg));
+        }
+        transport.cancelled.store(true, Ordering::Release);
+        assert!(run(&cfg).is_err());
+        assert!(!should_use_free_default(&cfg));
+        transport.cancelled.store(false, Ordering::Release);
+        assert!(run(&cfg).unwrap().used_fallback);
+        assert!(should_use_free_default(&cfg));
+        assert_eq!(run(&cfg).unwrap().translations, ["回退译文"]);
+        assert_eq!(transport.calls.load(Ordering::Acquire), 5);
+
+        cfg.translate_fallback_to_free = false;
+        assert!(!should_use_free_default(&cfg));
+        assert!(run(&cfg).is_err());
+        assert_eq!(transport.calls.load(Ordering::Acquire), 6);
+        reset_model_failures();
+        cfg.translate_fallback_to_free = true;
+        assert!(!should_use_free_default(&cfg));
+    }
 
     #[test]
     fn disabled_fallback_never_sends_missing_key_to_free_provider() {

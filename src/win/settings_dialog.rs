@@ -633,7 +633,7 @@ unsafe fn build_settings_controls(
         hfont,
         dpi_scale,
         "BUTTON",
-        "失败自动回退免费源",
+        "失败回退，连续3次改用免费源",
         WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
         392,
         y,
