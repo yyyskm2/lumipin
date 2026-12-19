@@ -2,7 +2,7 @@
 
 use crate::capture::capture_region_px;
 use crate::capture::scroll::{
-    long_image_chunks, merge_chunked_ocr_text, send_wheel_scroll_at, ScrollStitchConfig,
+    long_image_chunks, merge_chunked_ocr_text, ScrollStitchConfig,
     ScrollStitcher, StitchFrameOutcome,
 };
 use crate::config::{AppConfig, OcrEngineKind};
@@ -22,17 +22,17 @@ use std::ffi::c_void;
 use std::path::PathBuf;
 use std::sync::{mpsc, Arc};
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     CreateFontW, DeleteObject, GetStockObject, HBRUSH, HFONT, HGDIOBJ, WHITE_BRUSH,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, VK_ESCAPE, VK_SPACE};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
-    GetWindowRect, KillTimer, LoadCursorW, MessageBoxW, PostMessageW, RegisterClassW, SendMessageW,
-    SetCursorPos, SetTimer, SetWindowDisplayAffinity, SetWindowTextW, ShowWindow, TranslateMessage,
-    BS_PUSHBUTTON, HMENU, IDC_ARROW, MB_ICONINFORMATION, MB_OK, MSG, SW_SHOW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetAncestor, GetMessageW,
+    KillTimer, LoadCursorW, MessageBoxW, PostMessageW, RegisterClassW, SendMessageW, SetTimer,
+    SetWindowDisplayAffinity, SetWindowTextW, ShowWindow, TranslateMessage, WindowFromPoint,
+    BS_PUSHBUTTON, GA_ROOT, HMENU, IDC_ARROW, MB_ICONINFORMATION, MB_OK, MSG, SW_SHOW, WM_MOUSEWHEEL,
     WDA_EXCLUDEFROMCAPTURE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_KEYDOWN,
     WM_SETFONT, WM_TIMER, WNDCLASSW, WS_CAPTION, WS_CHILD, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
@@ -475,28 +475,39 @@ unsafe fn finish_recording(hwnd: HWND, st: &mut ScrollSessionState) {
     }
 }
 
+fn wheel_params(pt: POINT) -> (WPARAM, LPARAM) {
+    let xy = pt.x as u16 as u32 | ((pt.y as u16 as u32) << 16);
+    (WPARAM((-120i16 as u16 as usize) << 16), LPARAM(xy as isize))
+}
+
+#[test]
+fn wheel_coordinates_preserve_negative_monitor_offsets() {
+    let (w, l) = wheel_params(POINT { x: -1234, y: -55 });
+    assert_eq!((w.0 >> 16) as i16, -120);
+    assert_eq!(w.0 as u16, 0);
+    assert_eq!(l.0 as i16, -1234);
+    assert_eq!((l.0 >> 16) as i16, -55);
+}
+
 unsafe fn send_non_hijacking_auto_scroll(ctrl_hwnd: HWND, region_px: RectPx) {
-    let mut orig_cur = POINT::default();
-    if GetCursorPos(&mut orig_cur).is_err() {
+    // 直接投递给选区下的窗口，不移动系统光标，也不把滚轮发给控制窗或其子控件。
+    let center = POINT {
+        x: (region_px.left + region_px.right) / 2,
+        y: (region_px.top + region_px.bottom) / 2,
+    };
+    let target = WindowFromPoint(center);
+    if target.is_invalid() || GetAncestor(target, GA_ROOT) == ctrl_hwnd {
         return;
     }
-    // 若用户光标正悬停在控制窗上准备点暂停/停止，绝不强行抢夺鼠标！
-    let mut ctrl_rc = RECT::default();
-    if GetWindowRect(ctrl_hwnd, &mut ctrl_rc).is_ok()
-        && orig_cur.x >= ctrl_rc.left
-        && orig_cur.x <= ctrl_rc.right
-        && orig_cur.y >= ctrl_rc.top
-        && orig_cur.y <= ctrl_rc.bottom
-    {
-        return;
-    }
-    let center = PointPx::new(
-        (region_px.left + region_px.right) / 2,
-        (region_px.top + region_px.bottom) / 2,
-    );
-    send_wheel_scroll_at(center, -240);
-    // 发送完滚轮脉冲立即归还光标位置，彻底消除鼠标劫持感。
-    let _ = SetCursorPos(orig_cur.x, orig_cur.y);
+    let (w, l) = wheel_params(center);
+    let _ = PostMessageW(target, WM_MOUSEWHEEL, w, l);
+}
+
+unsafe fn pause_auto_scroll(st: &mut ScrollSessionState) {
+    st.auto_scroll = false;
+    let btn = find_scroll_ctrl(&st.ctrls, ID_BTN_AUTO);
+    let label = to_wide_null("开启自动滚动");
+    let _ = SetWindowTextW(btn, PCWSTR(label.as_ptr()));
 }
 
 fn ocr_button(cfg: &AppConfig) -> &'static str {
@@ -566,10 +577,7 @@ unsafe extern "system" fn scroll_ctrl_wnd_proc(
                             if st.auto_scroll {
                                 st.no_change_streak += 1;
                                 if st.no_change_streak >= 4 {
-                                    st.auto_scroll = false;
-                                    let btn = find_scroll_ctrl(&st.ctrls, ID_BTN_AUTO);
-                                    let w = to_wide_null("开启自动滚动");
-                                    let _ = SetWindowTextW(btn, PCWSTR(w.as_ptr()));
+                                    pause_auto_scroll(st);
                                     update_status_label(
                                         st,
                                         &format!(
@@ -581,6 +589,9 @@ unsafe extern "system" fn scroll_ctrl_wnd_proc(
                             }
                         }
                         StitchFrameOutcome::ScrolledTooFast => {
+                            if st.auto_scroll {
+                                pause_auto_scroll(st);
+                            }
                             update_status_label(
                                 st,
                                 &format!(
@@ -599,6 +610,12 @@ unsafe extern "system" fn scroll_ctrl_wnd_proc(
                         }
                         StitchFrameOutcome::Initialized => {}
                     }
+                } else {
+                    if st.auto_scroll {
+                        pause_auto_scroll(st);
+                    }
+                    update_status_label(st, "抓取失败，已保留上次结果，请手动重试");
+                    return;
                 }
                 if st.recording && st.auto_scroll {
                     send_non_hijacking_auto_scroll(hwnd, st.region_px);

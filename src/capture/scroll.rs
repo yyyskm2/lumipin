@@ -1,12 +1,7 @@
 //! 滚动长截图纯 Rust 高速图像拼接引擎（固定顶栏/底栏剔除 + 特征行 SAD/NCC 匹配 + 超长图分块 OCR 去重）。
 
-use crate::coords::{PointPx, RectPx};
+use crate::coords::RectPx;
 use crate::win::clipboard::BgraImage;
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_WHEEL, MOUSEINPUT,
-};
-use windows::Win32::UI::WindowsAndMessaging::SetCursorPos;
-
 /// 滚动长截图拼接配置。
 #[derive(Debug, Clone, Copy)]
 pub struct ScrollStitchConfig {
@@ -214,6 +209,13 @@ impl ScrollStitcher {
                     total_height: self.total_height(),
                 };
             }
+            // 接缝留出顶部缓冲，用后续帧露出的正文覆盖旧帧中下部的悬浮控件。
+            // 预留新增行成功后再原地改写重叠区，无需额外图像缓冲。
+            let overlap = match_bottom - dyn_top - delta_y;
+            let seam = dyn_top + overlap / 6;
+            let replace_bytes = (src_start_y - seam) * row_bytes;
+            let dst = self.body_pixels.len() - replace_bytes;
+            self.body_pixels[dst..].copy_from_slice(&frame.pixels[seam * row_bytes..src_byte_start]);
             self.body_pixels
                 .extend_from_slice(&frame.pixels[src_byte_start..src_byte_end]);
             self.body_height += append_rows as u32;
@@ -513,27 +515,6 @@ pub fn merge_chunked_ocr_text(chunk_texts: &[String]) -> String {
     merged.join("\n")
 }
 
-/// 向屏幕物理坐标 `pt` 发送一次平滑垂直滚轮脉冲（自动滚动模式，免管理员权限）。
-pub fn send_wheel_scroll_at(pt: PointPx, wheel_delta: i32) {
-    unsafe {
-        let _ = SetCursorPos(pt.x, pt.y);
-        let input = INPUT {
-            r#type: INPUT_MOUSE,
-            Anonymous: INPUT_0 {
-                mi: MOUSEINPUT {
-                    dx: 0,
-                    dy: 0,
-                    mouseData: wheel_delta as u32,
-                    dwFlags: MOUSEEVENTF_WHEEL,
-                    time: 0,
-                    dwExtraInfo: 0,
-                },
-            },
-        };
-        let _ = SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -592,6 +573,34 @@ mod tests {
             }
         }
         frame
+    }
+
+    fn draw_arrow(img: &mut BgraImage, x: usize, y: usize) {
+        for dy in 0..12 {
+            for dx in 0..=dy {
+                let i = ((y + dy) * img.width as usize + x + dx) * 4;
+                img.pixels[i..i + 4].copy_from_slice(&[0, 0, 255, 255]);
+            }
+        }
+    }
+
+    #[test]
+    fn fixed_arrows_only_remain_in_last_view_and_content_arrow_survives() {
+        let mut page = make_synthetic_long_page(320, 600);
+        draw_arrow(&mut page, 150, 220);
+        let mut stitcher = ScrollStitcher::new(ScrollStitchConfig::default());
+        for offset in [0, 54, 115, 164, 220] {
+            let mut frame = slice_frame_with_fixed_bars(&page, offset, 300, 20, 16);
+            draw_arrow(&mut frame, 150, 150);
+            draw_arrow(&mut frame, 280, 260);
+            stitcher.push_frame(frame);
+        }
+        let mut expected = slice_frame_with_fixed_bars(&page, 0, 520, 20, 16);
+        draw_arrow(&mut expected, 150, 370);
+        draw_arrow(&mut expected, 280, 480);
+        let actual = stitcher.take_final().unwrap();
+        assert_eq!(actual.height, expected.height);
+        assert_eq!(actual.pixels.iter().zip(&expected.pixels).position(|(a,b)| a != b), None);
     }
 
     #[test]
