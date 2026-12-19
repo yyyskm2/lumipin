@@ -4,6 +4,8 @@ LumiPin 是一款使用纯 **Rust** + **Windows 11 原生底层 API**（Win32 / 
 
 项目在快捷键与操作手势上深度对齐 **PixPin**，视觉风格承袭通透浅色磨砂质感，**将截图原位覆盖翻译、多屏高 DPI 截屏、全套矢量标注二次编辑、贴图划词与滚动长截图完全免费开放**，且零外部运行时依赖。
 
+**[下载 LumiPin v1.2.0 正式版（Windows 11 x64）](https://github.com/yyyskm2/lumipin/releases/download/v1.2.0/lumipin.exe)** · [更新日志](CHANGELOG.md) · [原位翻译与导出](docs/translation.md)
+
 ## 资源与回归验证
 
 LumiPin 使用单进程和按需创建的共享图形设备。关闭截图或贴图会立即释放对应窗口资源并调用 DXGI `Trim()` 与 `K32EmptyWorkingSet`；当无存活贴图且无操作闲置 3 分钟后，自动冲刷并释放整套共享 GPU 设备并执行 `CoFreeUnusedLibrariesEx` 深度回收（使闲置独立显存归零，下次呼出自动重建）。编码、识别、翻译使用有界队列，工作线程空闲 15 秒后自动退出。具体改动、测量方法与测试范围见 [48 项修复清单](docs/repair-checklist.md)。

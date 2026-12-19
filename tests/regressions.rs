@@ -1,4 +1,24 @@
 #![cfg(test)]
+
+#[test]
+fn release_version_matches_windows_resources_and_changelog() {
+    let version = env!("CARGO_PKG_VERSION");
+    let numeric = version.replace('.', ",");
+    let resource = include_str!("../assets/lumipin.rc");
+    for directive in ["FILEVERSION", "PRODUCTVERSION"] {
+        let expected = format!("{directive} {numeric},0");
+        assert!(resource.lines().any(|line| line.trim() == expected), "{expected}");
+    }
+    assert!(resource.contains(&format!(r#"VALUE "FileVersion", "{version}.0""#)));
+    assert!(resource.contains(&format!(r#"VALUE "ProductVersion", "{version}""#)));
+    assert!(include_str!("../assets/app.manifest")
+        .contains(&format!(r#"<assemblyIdentity version="{version}.0""#)));
+    assert!(include_str!("../CHANGELOG.md")
+        .lines()
+        .find(|line| line.starts_with("## "))
+        .is_some_and(|heading| heading.starts_with(&format!("## v{version} "))));
+}
+
 use lumipin::{
     annotate::{
         render::bake_document_to_bgra, AnnotationDoc, AnnotationKind, AnnotationStyle, MosaicMode,
