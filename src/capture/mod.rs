@@ -14,7 +14,8 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1, IDXGIOutput6};
 use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC,
-    SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CAPTUREBLT, DIB_RGB_COLORS, SRCCOPY,
+    SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CAPTUREBLT, DIB_RGB_COLORS, HBITMAP, HDC,
+    HGDIOBJ, SRCCOPY,
 };
 
 /// 取色器色值显示格式（按 `Shift` 切换，对齐 PixPin）。
@@ -98,99 +99,172 @@ pub fn detect_any_hdr_display() -> bool {
     false
 }
 
-/// 捕获虚拟桌面指定物理矩形为 32bpp 不透明 BGRA 位图（毫秒级零常驻句柄）。
-pub fn capture_region_px(rect: RectPx) -> Result<BgraImage, String> {
-    let width = rect.width();
-    let height = rect.height();
-    if width <= 0 || height <= 0 {
-        return Err("抓屏区域尺寸无效".to_string());
-    }
+/// 面向滚动长截图的高频复用区域抓帧器（跨帧复用 DC 与 DIBSection，零重复句柄分配）。
+pub struct RegionCapturer {
+    rect: RectPx,
+    width: i32,
+    height: i32,
+    screen_dc: HDC,
+    mem_dc: HDC,
+    hbmp: HBITMAP,
+    old_obj: HGDIOBJ,
+    bits: *const u32,
+}
 
-    let bmi = BITMAPINFO {
-        bmiHeader: BITMAPINFOHEADER {
-            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: width,
-            biHeight: -height, // Top-Down 便于直接映射 D2D 与 WIC
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB.0,
+impl RegionCapturer {
+    pub fn new(rect: RectPx) -> Result<Self, String> {
+        let width = rect.width();
+        let height = rect.height();
+        if width <= 0 || height <= 0 {
+            return Err("抓屏区域尺寸无效".to_string());
+        }
+
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width,
+                biHeight: -height, // Top-Down 便于直接映射 D2D 与 WIC
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
             ..Default::default()
-        },
-        ..Default::default()
-    };
-
-    unsafe {
-        let screen_dc = GetDC(HWND::default());
-        if screen_dc.is_invalid() {
-            return Err("GetDC(桌面) 失败".to_string());
-        }
-        let mem_dc = CreateCompatibleDC(screen_dc);
-        if mem_dc.is_invalid() {
-            let _ = ReleaseDC(HWND::default(), screen_dc);
-            return Err("CreateCompatibleDC 失败".to_string());
-        }
-
-        let mut bits: *mut c_void = std::ptr::null_mut();
-        let hbmp = match CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
-            Ok(b) if !bits.is_null() => b,
-            Ok(b) => {
-                let _ = DeleteObject(b);
-                let _ = DeleteDC(mem_dc);
-                let _ = ReleaseDC(HWND::default(), screen_dc);
-                return Err("CreateDIBSection 返回空像素指针".to_string());
-            }
-            Err(e) => {
-                let _ = DeleteDC(mem_dc);
-                let _ = ReleaseDC(HWND::default(), screen_dc);
-                return Err(format!("CreateDIBSection 失败: {e}"));
-            }
         };
 
-        let old_obj = SelectObject(mem_dc, hbmp);
-        if old_obj.is_invalid() {
-            let _ = DeleteObject(hbmp);
-            let _ = DeleteDC(mem_dc);
-            let _ = ReleaseDC(HWND::default(), screen_dc);
-            return Err("无法绑定截图位图".into());
+        unsafe {
+            let screen_dc = GetDC(HWND::default());
+            if screen_dc.is_invalid() {
+                return Err("GetDC(桌面) 失败".to_string());
+            }
+            let mem_dc = CreateCompatibleDC(screen_dc);
+            if mem_dc.is_invalid() {
+                let _ = ReleaseDC(HWND::default(), screen_dc);
+                return Err("CreateCompatibleDC 失败".to_string());
+            }
+
+            let mut bits: *mut c_void = std::ptr::null_mut();
+            let hbmp = match CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
+                Ok(b) if !bits.is_null() => b,
+                Ok(b) => {
+                    let _ = DeleteObject(b);
+                    let _ = DeleteDC(mem_dc);
+                    let _ = ReleaseDC(HWND::default(), screen_dc);
+                    return Err("CreateDIBSection 返回空像素指针".to_string());
+                }
+                Err(e) => {
+                    let _ = DeleteDC(mem_dc);
+                    let _ = ReleaseDC(HWND::default(), screen_dc);
+                    return Err(format!("CreateDIBSection 失败: {e}"));
+                }
+            };
+
+            let old_obj = SelectObject(mem_dc, hbmp);
+            if old_obj.is_invalid() {
+                let _ = DeleteObject(hbmp);
+                let _ = DeleteDC(mem_dc);
+                let _ = ReleaseDC(HWND::default(), screen_dc);
+                return Err("无法绑定截图位图".into());
+            }
+
+            Ok(Self {
+                rect,
+                width,
+                height,
+                screen_dc,
+                mem_dc,
+                hbmp,
+                old_obj,
+                bits: bits.cast::<u32>(),
+            })
         }
-        let blt = BitBlt(
-            mem_dc,
-            0,
-            0,
-            width,
-            height,
-            screen_dc,
-            rect.left,
-            rect.top,
-            SRCCOPY | CAPTUREBLT,
-        )
-        .and_then(|_| windows::Win32::Graphics::Gdi::GdiFlush().ok());
-        let mut pixels = Vec::new();
-        if blt.is_ok() {
-            let len = width as usize * height as usize;
-            let src = std::slice::from_raw_parts(bits.cast::<u32>(), len);
-            pixels.resize(len * 4, 0);
-            // 一次线性遍历完成复制及不透明度归一化，DIB 本身不提供有效 Alpha。
-            for (dst, p) in pixels.as_chunks_mut::<4>().0.iter_mut().zip(src) {
+    }
+
+    /// 抓取当前选区画面；若稀疏内容指纹与 `last_fp` 完全相同（排除右侧 `ignore_right_px`），直接返回 `Ok(None)` 跳过像素拷贝。
+    pub fn capture_if_changed(
+        &mut self,
+        last_fp: &mut Option<u64>,
+        ignore_right_px: u32,
+    ) -> Result<Option<BgraImage>, String> {
+        unsafe {
+            BitBlt(
+                self.mem_dc,
+                0,
+                0,
+                self.width,
+                self.height,
+                self.screen_dc,
+                self.rect.left,
+                self.rect.top,
+                SRCCOPY | CAPTUREBLT,
+            )
+            .and_then(|_| windows::Win32::Graphics::Gdi::GdiFlush().ok())
+            .map_err(|e| format!("BitBlt 抓屏失败: {e}"))?;
+
+            let w = self.width as usize;
+            let h = self.height as usize;
+            let src = std::slice::from_raw_parts(self.bits, w * h);
+            let fp = compute_sparse_bgra_fingerprint(src, w, h, ignore_right_px as usize);
+            if *last_fp == Some(fp) {
+                return Ok(None);
+            }
+            *last_fp = Some(fp);
+
+            let mut pixels = vec![0u8; w * h * 4];
+            for (dst, &p) in pixels.as_chunks_mut::<4>().0.iter_mut().zip(src) {
                 *dst = (p | 0xff00_0000).to_ne_bytes();
             }
+            Ok(Some(BgraImage {
+                width: w as u32,
+                height: h as u32,
+                pixels,
+            }))
         }
-
-        let _ = SelectObject(mem_dc, old_obj);
-        let _ = DeleteObject(hbmp);
-        let _ = DeleteDC(mem_dc);
-        let _ = ReleaseDC(HWND::default(), screen_dc);
-
-        if let Err(e) = blt {
-            return Err(format!("BitBlt 抓屏失败: {e}"));
-        }
-
-        Ok(BgraImage {
-            width: width as u32,
-            height: height as u32,
-            pixels,
-        })
     }
+
+    /// 立即抓取选区帧（无指纹跳过）。
+    pub fn capture(&mut self) -> Result<BgraImage, String> {
+        let mut none = None;
+        self.capture_if_changed(&mut none, 0)?
+            .ok_or_else(|| "抓屏结果为空".to_string())
+    }
+}
+
+impl Drop for RegionCapturer {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = SelectObject(self.mem_dc, self.old_obj);
+            let _ = DeleteObject(self.hbmp);
+            let _ = DeleteDC(self.mem_dc);
+            let _ = ReleaseDC(HWND::default(), self.screen_dc);
+        }
+    }
+}
+
+/// 在有效区域内做轻量稀疏采样指纹（FNV-1a 64 位，忽略右侧滚动条区域与高位 Alpha）。
+fn compute_sparse_bgra_fingerprint(src: &[u32], w: usize, h: usize, ignore_right: usize) -> u64 {
+    let active_w = w.saturating_sub(ignore_right).max(w / 2).max(1);
+    let step_x = (active_w / 32).max(1);
+    let step_y = (h / 32).max(1);
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut y = 0usize;
+    while y < h {
+        let row = y * w;
+        let mut x = 0usize;
+        while x < active_w {
+            let rgb = (src[row + x] & 0x00ff_ffff) as u64;
+            hash ^= rgb;
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            x += step_x;
+        }
+        y += step_y;
+    }
+    hash
+}
+
+/// 捕获虚拟桌面指定物理矩形为 32bpp 不透明 BGRA 位图（毫秒级零常驻句柄）。
+pub fn capture_region_px(rect: RectPx) -> Result<BgraImage, String> {
+    RegionCapturer::new(rect)?.capture()
 }
 
 /// 捕获全虚拟桌面瞬时快照（支持多屏不同 DPI 与负坐标副屏）。

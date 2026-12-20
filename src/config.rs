@@ -224,6 +224,15 @@ fn capture_paths(dir: &Path) -> Result<impl Iterator<Item = PathBuf> + '_, Strin
     }))
 }
 
+/// 生成带本地时间戳的默认长截图文件名（避免连续保存覆盖同名文件）。
+pub fn default_long_capture_filename() -> String {
+    let st = unsafe { GetLocalTime() };
+    format!(
+        "LumiPin_Long_{:04}{:02}{:02}_{:02}{:02}{:02}.png",
+        st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond
+    )
+}
+
 /// 生成候选名供显示。写入新文件必须使用独占创建。
 pub fn next_capture_file_path(dir: &Path) -> Result<PathBuf, String> {
     capture_paths(dir)?

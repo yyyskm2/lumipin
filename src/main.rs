@@ -19,7 +19,7 @@ use lumipin::win::hotkey::{
     HOTKEY_ID_TOGGLE_PINS, HOTKEY_ID_TRANSLATE,
 };
 use lumipin::win::overlay::{run_capture_overlay, OverlayMode, OverlayOutcome};
-use lumipin::win::scroll_ui::{run_scroll_capture_session, ScrollSessionResult};
+use lumipin::win::scroll_ui::{ScrollSession, ScrollSessionEnd};
 use lumipin::win::settings_dialog::{show_settings_dialog, SettingsDialogOutcome};
 use lumipin::win::tray::{create_app_icon, show_tray_menu, TrayAction, TrayIcon};
 use lumipin::win::{
@@ -145,6 +145,7 @@ struct AppHost {
     recent_selections: Vec<RectPx>,
     capturing: bool,
     recorder: Option<Recorder>,
+    scroll_session: Option<ScrollSession>,
     exit_after_recording: bool,
     settings_open: bool,
     exiting: bool,
@@ -157,7 +158,7 @@ impl AppHost {
         should_release_idle_gpu(
             self.gpu.is_some(),
             self.pin_mgr.active_count(),
-            self.capturing || self.recorder.is_some(),
+            self.capturing || self.recorder.is_some() || self.scroll_session.is_some(),
             self.settings_open,
             self.clipboard_rx.is_some(),
             self.exiting,
@@ -207,6 +208,7 @@ impl AppHost {
             return;
         }
         self.exiting = true;
+        self.scroll_session = None;
         self.disarm_gpu_idle_timer();
         self.pin_mgr.close_all_pins();
         PinWindowManager::unbind_thread_context();
@@ -294,7 +296,10 @@ impl AppHost {
         }
     }
     fn process_pending_commands(&mut self) {
-        if self.recorder.is_none() && self.pin_mgr.take_repair_request() {
+        if self.recorder.is_none()
+            && self.scroll_session.is_none()
+            && self.pin_mgr.take_repair_request()
+        {
             self.repair_graphics();
         }
         while let Some(cmd) = pop_host_cmd() {
@@ -308,7 +313,10 @@ impl AppHost {
                 HostCommand::ToggleAllPins => self.pin_mgr.toggle_all_visible(),
                 HostCommand::PruneHistory => {
                     self.pin_mgr.prune_history();
-                    if self.pin_mgr.active_count() == 0 && self.recorder.is_none() {
+                    if self.pin_mgr.active_count() == 0
+                        && self.recorder.is_none()
+                        && self.scroll_session.is_none()
+                    {
                         if let Some(ref gpu) = self.gpu {
                             gpu.trim_memory();
                         } else {
@@ -440,7 +448,53 @@ impl AppHost {
             }
         }
     }
+    fn update_scroll(&mut self) {
+        let end = if let Some(sess) = self.scroll_session.as_mut() {
+            sess.pump(&mut self.config, &self.paths, &self.tray)
+        } else {
+            return;
+        };
+        if let Some(end) = end {
+            self.scroll_session.take();
+            if let ScrollSessionEnd::PinLongImage { image, pos } = end {
+                let fallback_img = image.clone();
+                let doc = PinDocument::from_shared(PinId(0), image, pos);
+                let pin_res = if let Some(ref gpu) = self.gpu {
+                    self.pin_mgr.spawn_pin(gpu, &self.config, doc, Vec::new())
+                } else {
+                    Err("图形设备不可用".to_string())
+                };
+                if let Err(e) = pin_res {
+                    let dir =
+                        lumipin::config::resolve_default_save_dir(&self.config.last_save_dir);
+                    match lumipin::win::clipboard::encode_png_wic(&fallback_img)
+                        .and_then(|bytes| lumipin::config::save_new_png(&dir, &bytes))
+                    {
+                        Ok(saved) => self.tray.show_balloon(
+                            "贴图创建失败，已自动保存长图",
+                            &format!("{e}\n长图已兜底保存至 {}", saved.display()),
+                        ),
+                        Err(se) => self.tray.show_balloon(
+                            "贴图创建失败",
+                            &format!("{e}（兜底保存失败：{se}）"),
+                        ),
+                    }
+                }
+            }
+            if let Some(ref gpu) = self.gpu {
+                gpu.trim_memory();
+            }
+            trim_working_set_only();
+        }
+    }
     fn start_capture(&mut self, quick_translate: bool, record_mode: bool) {
+        if self.scroll_session.is_some() {
+            self.tray.show_balloon(
+                "长截图会话进行中",
+                "请先完成或关闭当前滚动长截图窗口。",
+            );
+            return;
+        }
         let mode = match self.recorder.as_ref() {
             Some(r) if r.allows_snapshot() && !quick_translate && !record_mode => {
                 OverlayMode::DuringRecording
@@ -573,45 +627,13 @@ impl AppHost {
             }
             Ok(OverlayOutcome::StartScrollCapture { region_px }) => {
                 self.push_recent_selection(region_px);
-                let cfg_scroll = self.config.clone();
-                match run_scroll_capture_session(region_px, &cfg_scroll) {
-                    ScrollSessionResult::Cancelled => {}
-                    ScrollSessionResult::CompletedCopied => {
-                        self.tray.show_balloon("滚动长截图", "长图已复制到剪贴板");
+                if let Some(gpu) = self.gpu.clone() {
+                    match ScrollSession::start(self.hwnd, gpu, region_px, &self.config) {
+                        Ok(sess) => self.scroll_session = Some(sess),
+                        Err(e) => self.tray.show_balloon("滚动长截图启动失败", &e),
                     }
-                    ScrollSessionResult::CompletedSaved(path) => {
-                        if let Some(dir) = path.parent() {
-                            self.config.last_save_dir = dir.to_string_lossy().to_string();
-                            let _ = save_config(&self.paths, &self.config);
-                        }
-                        self.tray.show_balloon("滚动长截图", "长图已保存");
-                    }
-                    ScrollSessionResult::PinLongImage { image, pos } => {
-                        let fallback_img = image.clone();
-                        let doc = PinDocument::from_shared(PinId(0), image, pos);
-                        let pin_res = if let Some(ref gpu) = self.gpu {
-                            self.pin_mgr.spawn_pin(gpu, &self.config, doc, Vec::new())
-                        } else {
-                            Err("图形设备不可用".to_string())
-                        };
-                        if let Err(e) = pin_res {
-                            let dir = lumipin::config::resolve_default_save_dir(
-                                &self.config.last_save_dir,
-                            );
-                            match lumipin::win::clipboard::encode_png_wic(&fallback_img)
-                                .and_then(|bytes| lumipin::config::save_new_png(&dir, &bytes))
-                            {
-                                Ok(saved) => self.tray.show_balloon(
-                                    "贴图创建失败，已自动保存长图",
-                                    &format!("{e}\n长图已兜底保存至 {}", saved.display()),
-                                ),
-                                Err(se) => self.tray.show_balloon(
-                                    "贴图创建失败",
-                                    &format!("{e}（兜底保存失败：{se}）"),
-                                ),
-                            }
-                        }
-                    }
+                } else {
+                    self.tray.show_balloon("滚动长截图启动失败", "图形设备不可用");
                 }
             }
             Err(e) => {
@@ -623,7 +645,10 @@ impl AppHost {
             }
         }
 
-        if self.pin_mgr.active_count() == 0 && self.recorder.is_none() {
+        if self.pin_mgr.active_count() == 0
+                        && self.recorder.is_none()
+                        && self.scroll_session.is_none()
+                    {
             // 每次截屏结束后重置闲置休眠倒计时，保持连续操作期间热态 <20ms 呼出。
             self.disarm_gpu_idle_timer();
             if let Some(ref gpu) = self.gpu {
@@ -1002,6 +1027,7 @@ fn main() {
         recent_selections: Vec::new(),
         capturing: false,
         recorder: None,
+        scroll_session: None,
         exit_after_recording: false,
         settings_open: false,
         exiting: false,
@@ -1047,6 +1073,7 @@ fn main() {
             HOST_BUSY.with(|b| b.set(true));
             host.process_pending_commands();
             host.update_recorder();
+            host.update_scroll();
             host.apply_translation_fallback();
             HOST_BUSY.with(|b| b.set(false));
             host.sync_gpu_idle_timer();

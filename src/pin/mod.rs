@@ -185,6 +185,10 @@ pub struct PinDocument {
     pub trans_sel_range: Option<(usize, usize)>,
     pub selected_ocr_lines: Vec<usize>,
     pub selected_translated_blocks: Vec<usize>,
+    /// 超长图定宽滚动阅读模式的视口像素高度（None 表示常规全图适配模式）。
+    pub scroll_viewport_h: Option<u32>,
+    /// 超长图滚动阅读模式下当前纵向滚动偏移（物理像素）。
+    pub scroll_offset_y: f32,
 }
 
 impl PinDocument {
@@ -221,6 +225,8 @@ impl PinDocument {
             trans_sel_range: None,
             selected_ocr_lines: Vec::new(),
             selected_translated_blocks: Vec::new(),
+            scroll_viewport_h: None,
+            scroll_offset_y: 0.0,
         }
     }
 
@@ -272,17 +278,23 @@ impl PinDocument {
         }
     }
 
+    /// 将当前窗口视图坐标 `(vx, vy)` 映射到底图原始物理像素（自动计入超长图滚动偏移）。
+    pub fn doc_view_to_base_px(&self, vx: f32, vy: f32) -> (f32, f32) {
+        self.transform.view_to_base_px(
+            vx,
+            vy + self.scroll_offset_y,
+            self.base_image.width,
+            self.base_image.height,
+        )
+    }
+
     fn view_to_ocr_point(&self, vx: f32, vy: f32) -> PointPx {
-        let (bx, by) =
-            self.transform
-                .view_to_base_px(vx, vy, self.base_image.width, self.base_image.height);
+        let (bx, by) = self.doc_view_to_base_px(vx, vy);
         PointPx::new(bx.round() as i32, by.round() as i32)
     }
 
     fn view_to_trans_point(&self, vx: f32, vy: f32) -> PointPx {
-        let (bx, by) =
-            self.transform
-                .view_to_base_px(vx, vy, self.base_image.width, self.base_image.height);
+        let (bx, by) = self.doc_view_to_base_px(vx, vy);
         let (ox, oy) = self.trans_orientation.base_to_oriented_px(
             bx,
             by,
@@ -305,16 +317,66 @@ impl PinDocument {
         let min = MIN_PIN_SCALE
             .min(320. / self.base_image.width.max(self.base_image.height).max(1) as f32);
         self.transform.scale = self.transform.scale.clamp(min, limit);
+        self.clamp_scroll_offset();
     }
+
+    /// 完整缩放后的文档内容像素尺寸（不含视口高度裁剪）。
+    pub fn content_pixel_size(&self) -> (u32, u32) {
+        let (ow, oh) = self
+            .transform
+            .oriented_size(self.base_image.width, self.base_image.height);
+        let s = self
+            .transform
+            .scale
+            .min(Self::scale_limit(&self.base_image));
+        let w = ((ow as f32) * s).round().max(32.0) as u32;
+        let h = ((oh as f32) * s).round().max(32.0) as u32;
+        (w, h)
+    }
+
+    pub fn max_scroll_y(&self) -> f32 {
+        let Some(vh) = self.scroll_viewport_h else {
+            return 0.0;
+        };
+        let (_, ch) = self.content_pixel_size();
+        (ch as f32 - vh as f32).max(0.0)
+    }
+
+    pub fn is_scroll_reading(&self) -> bool {
+        !self.transform.collapsed && self.max_scroll_y() > 1.0
+    }
+
+    pub fn clamp_scroll_offset(&mut self) {
+        self.scroll_offset_y = self.scroll_offset_y.clamp(0.0, self.max_scroll_y());
+    }
+
+    pub fn scroll_by(&mut self, dy_px: f32) {
+        self.scroll_offset_y = (self.scroll_offset_y + dy_px).clamp(0.0, self.max_scroll_y());
+    }
+
     pub fn fit_work_area(&mut self, wa: RectPx) {
         let (w, h) = self
             .transform
             .oriented_size(self.base_image.width, self.base_image.height);
-        self.transform.scale = self
-            .transform
-            .scale
-            .min(wa.width() as f32 / w.max(1) as f32)
-            .min(wa.height() as f32 / h.max(1) as f32);
+        // 真实超长图（宽度可读且竖向显著超屏）启用定宽滚轮阅读模式，避免被压成极细长条。
+        let is_tall_long_img = w >= 120
+            && (h as i32) > wa.height()
+            && (h as f32) >= (w as f32) * 1.8;
+        if is_tall_long_img {
+            let max_w_scale = (wa.width() as f32 * 0.85) / w.max(1) as f32;
+            self.transform.scale = self.transform.scale.min(max_w_scale).min(1.0);
+            self.scroll_viewport_h =
+                Some(((wa.height() as f32) * 0.84).round().clamp(240.0, wa.height() as f32) as u32);
+            self.scroll_offset_y = 0.0;
+        } else {
+            self.scroll_viewport_h = None;
+            self.scroll_offset_y = 0.0;
+            self.transform.scale = self
+                .transform
+                .scale
+                .min(wa.width() as f32 / w.max(1) as f32)
+                .min(wa.height() as f32 / h.max(1) as f32);
+        }
         self.constrain_scale();
         let (w, h) = self.window_pixel_size();
         let p = self.screen_pos_px;
@@ -326,16 +388,12 @@ impl PinDocument {
         if self.transform.collapsed {
             return (76, 76);
         }
-        let (ow, oh) = self
-            .transform
-            .oriented_size(self.base_image.width, self.base_image.height);
-        let s = self
-            .transform
-            .scale
-            .min(Self::scale_limit(&self.base_image));
-        let w = ((ow as f32) * s).round().max(32.0) as u32;
-        let h = ((oh as f32) * s).round().max(32.0) as u32;
-        (w, h)
+        let (w, h) = self.content_pixel_size();
+        if let Some(vh) = self.scroll_viewport_h {
+            (w, h.min(vh.max(64)))
+        } else {
+            (w, h)
+        }
     }
 
     /// 判定在贴图视图坐标 `(vx, vy)` 按下左键时的行为（`alt_down` 强制拖动窗口）。
@@ -500,12 +558,8 @@ impl PinDocument {
     pub fn select_text_in_view_rect(&mut self, vx0: f32, vy0: f32, vx1: f32, vy1: f32) -> usize {
         self.clear_text_selection();
 
-        let (bx0, by0) =
-            self.transform
-                .view_to_base_px(vx0, vy0, self.base_image.width, self.base_image.height);
-        let (bx1, by1) =
-            self.transform
-                .view_to_base_px(vx1, vy1, self.base_image.width, self.base_image.height);
+        let (bx0, by0) = self.doc_view_to_base_px(vx0, vy0);
+        let (bx1, by1) = self.doc_view_to_base_px(vx1, vy1);
         let sel = RectPx::new(
             bx0.min(bx1).floor() as i32,
             by0.min(by1).floor() as i32,
@@ -1130,6 +1184,25 @@ mod tests {
             PointPx::new(0, 0),
         );
         assert!(Arc::ptr_eq(&small.base_image, &small.display_image));
+    }
+
+    #[test]
+    fn tall_readable_long_pin_uses_fixed_width_scroll_reading_mode() {
+        let mut doc = PinDocument::new(
+            PinId(4),
+            BgraImage::new_solid(600, 4800, 255, 255, 255, 255),
+            PointPx::new(100, 100),
+        );
+        doc.fit_work_area(RectPx::new(0, 0, 1920, 1040));
+        assert!(doc.is_scroll_reading());
+        let (w, h) = doc.window_pixel_size();
+        assert_eq!(w, 600, "长图贴图应保持清晰可读宽度，不压成细长条");
+        assert!(h <= 1040 && h >= 800);
+        assert_eq!(doc.scroll_offset_y, 0.0);
+        doc.scroll_by(300.0);
+        assert_eq!(doc.scroll_offset_y, 300.0);
+        let (_, by) = doc.doc_view_to_base_px(50.0, 20.0);
+        assert!((by - 320.0).abs() < 1.5);
     }
     #[test]
     fn test_downscaled_pin_uses_unified_base_coordinate_space() {

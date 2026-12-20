@@ -65,7 +65,8 @@ use windows::Win32::Graphics::Gdi::ValidateRect;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, VK_CONTROL, VK_ESCAPE, VK_F3, VK_MENU, VK_TAB,
+    GetKeyState, ReleaseCapture, SetCapture, VK_CONTROL, VK_ESCAPE, VK_F3, VK_MENU, VK_SHIFT,
+    VK_TAB,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
@@ -1275,6 +1276,8 @@ fn render_pin_window(pin: &LivePinWindow, gpu: &SharedGpu) {
         if tf.collapsed {
             m.M31 += (w_dip - ow as f32 * eff_scale) * 0.5;
             m.M32 += (h_dip - oh as f32 * eff_scale) * 0.5;
+        } else if pin.doc.scroll_offset_y > 0.0 {
+            m.M32 -= pin.doc.scroll_offset_y / scale_dpi;
         }
         dc.SetTransform(&m);
 
@@ -1419,6 +1422,47 @@ fn render_pin_window(pin: &LivePinWindow, gpu: &SharedGpu) {
                         None,
                     );
                 }
+            }
+        }
+
+        if pin.doc.is_scroll_reading() && w_dip > 24.0 && h_dip > 40.0 {
+            let max_s = pin.doc.max_scroll_y().max(1.0);
+            let content_h = pin.doc.content_pixel_size().1.max(1) as f32;
+            let view_h = pin.doc.window_pixel_size().1.max(1) as f32;
+            let track_top = 8.0_f32;
+            let track_h = (h_dip - 16.0).max(20.0);
+            let thumb_h = ((view_h / content_h) * track_h).clamp(24.0, track_h);
+            let thumb_y = track_top + (pin.doc.scroll_offset_y / max_s) * (track_h - thumb_h);
+            if let (Ok(tr), Ok(th)) = (
+                dc.CreateSolidColorBrush(&rgba(15, 23, 42, 0.14), None),
+                dc.CreateSolidColorBrush(&rgba(37, 99, 235, 0.62), None),
+            ) {
+                dc.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: w_dip - 7.5,
+                            top: track_top,
+                            right: w_dip - 3.5,
+                            bottom: track_top + track_h,
+                        },
+                        radiusX: 2.0,
+                        radiusY: 2.0,
+                    },
+                    &tr,
+                );
+                dc.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: w_dip - 7.5,
+                            top: thumb_y,
+                            right: w_dip - 3.5,
+                            bottom: thumb_y + thumb_h,
+                        },
+                        radiusX: 2.0,
+                        radiusY: 2.0,
+                    },
+                    &th,
+                );
             }
         }
 
@@ -2138,12 +2182,7 @@ unsafe extern "system" fn pin_wnd_proc(
                     }
                     PinHitZone::EditAnnotation => {
                         render_pin_window(pin, gpu);
-                        let (bx, by) = pin.doc.transform.view_to_base_px(
-                            vx,
-                            vy,
-                            pin.doc.base_image.width,
-                            pin.doc.base_image.height,
-                        );
+                        let (bx, by) = pin.doc.doc_view_to_base_px(vx, vy);
                         if pin.active_tool == AnnotationTool::Text {
                             pin.draw_start_base = (bx, by);
                             pin.doc.annotations.selected_id = None;
@@ -2216,12 +2255,7 @@ unsafe extern "system" fn pin_wnd_proc(
                         render_pin_window(pin, gpu);
                     }
                 } else if pin.drawing_annotation {
-                    let (bx, by) = pin.doc.transform.view_to_base_px(
-                        vx,
-                        vy,
-                        pin.doc.base_image.width,
-                        pin.doc.base_image.height,
-                    );
+                    let (bx, by) = pin.doc.doc_view_to_base_px(vx, vy);
                     pin.draw_curr_base = (bx, by);
                     pin.draw_points.push((bx, by));
                     render_pin_window(pin, gpu);
@@ -2256,12 +2290,7 @@ unsafe extern "system" fn pin_wnd_proc(
                     render_pin_window(pin, gpu);
                 }
                 if pin.drawing_annotation {
-                    let (bx, by) = pin.doc.transform.view_to_base_px(
-                        vx,
-                        vy,
-                        pin.doc.base_image.width,
-                        pin.doc.base_image.height,
-                    );
+                    let (bx, by) = pin.doc.doc_view_to_base_px(vx, vy);
                     pin.draw_curr_base = (bx, by);
                     let moved_enough =
                         (bx - pin.draw_start_base.0).hypot(by - pin.draw_start_base.1) >= 3.0
@@ -2312,16 +2341,26 @@ unsafe extern "system" fn pin_wnd_proc(
                         render_pin_window(pin, gpu);
                     }
                 } else if !pin.doc.transform.collapsed {
-                    let factor = if delta > 0.0 { 1.1 } else { 1.0 / 1.1 };
-                    pin.doc.transform.scale *= factor;
-                    let mut cur = POINT::default();
-                    let _ = GetCursorPos(&mut cur);
-                    sync_pin_window_geometry(pin, Some(cur));
-                    pin.status_badge = Some(format!(
-                        "{}%",
-                        (pin.doc.transform.scale * 100.0).round() as i32
-                    ));
-                    render_pin_window(pin, gpu);
+                    if pin.doc.is_scroll_reading() && !is_key_down(VK_SHIFT.0) {
+                        let vh = pin.doc.window_pixel_size().1.max(1) as f32;
+                        let step = (vh * 0.18).max(96.0);
+                        pin.doc.scroll_by(-delta * step);
+                        let max_s = pin.doc.max_scroll_y().max(1.0);
+                        let pct = ((pin.doc.scroll_offset_y / max_s) * 100.0).round() as i32;
+                        pin.status_badge = Some(format!("浏览 {pct}% · Shift+滚轮缩放"));
+                        render_pin_window(pin, gpu);
+                    } else {
+                        let factor = if delta > 0.0 { 1.1 } else { 1.0 / 1.1 };
+                        pin.doc.transform.scale *= factor;
+                        let mut cur = POINT::default();
+                        let _ = GetCursorPos(&mut cur);
+                        sync_pin_window_geometry(pin, Some(cur));
+                        pin.status_badge = Some(format!(
+                            "{}%",
+                            (pin.doc.transform.scale * 100.0).round() as i32
+                        ));
+                        render_pin_window(pin, gpu);
+                    }
                 }
             }
             LRESULT(0)
