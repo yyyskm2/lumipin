@@ -1,7 +1,8 @@
 //! 轻量非模态控制条。窗口过程只提交操作，所有生命周期变更回到宿主外层。
-use super::Action;
+use super::{Action, TRACK};
 use crate::coords::{PointPx, RectPx};
 use std::{cell::RefCell, collections::VecDeque};
+use windows::Win32::UI::Input::KeyboardAndMouse::GetCapture;
 use windows::{
     core::{w, Result},
     Win32::{
@@ -12,19 +13,19 @@ use windows::{
     },
 };
 
-#[derive(Clone, Default, PartialEq)]
-pub(super) struct View {
-    pub title: String,
-    pub buttons: Vec<(Action, String)>,
-    pub video: Option<(u32, u32)>,
-    pub progress: u16,
-    pub marks: Option<(u16, u16)>,
-    pub compact: bool,
-    pub small: bool,
-}
+use super::bar::{Canvas, Fonts, Layout, View, PREVIEW_HEIGHT, TRACK_MARGIN, TRACK_Y};
+use crate::coords::RectDip;
+use crate::win::{
+    gpu::{rgba, SharedGpu, WindowRenderSurface},
+    toolbar,
+};
+use std::time::{Duration, Instant};
 #[derive(Default)]
 struct State {
     view: View,
+    layout: Layout,
+    offset: i32,
+    scale: f32,
     commands: VecDeque<Action>,
     seek: bool,
     mark: Option<bool>,
@@ -58,14 +59,7 @@ fn client(hwnd: HWND) -> RECT {
 fn px(hwnd: HWND, n: i32) -> i32 {
     unsafe { (GetDpiForWindow(hwnd).max(96) as i32 * n + 48) / 96 }
 }
-fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
-    RECT {
-        left,
-        top,
-        right,
-        bottom,
-    }
-}
+
 fn point(lp: LPARAM) -> POINT {
     POINT {
         x: lp.0 as i16 as i32,
@@ -76,178 +70,192 @@ fn inside(r: RECT, p: POINT) -> bool {
     r.left <= p.x && r.right > p.x && r.top <= p.y && r.bottom > p.y
 }
 
-fn buttons(hwnd: HWND, v: &View) -> Vec<(RECT, Action)> {
-    let r = client(hwnd);
-    let count = v.buttons.len().max(1) as i32;
-    let left = if v.small { px(hwnd, 105) } else { px(hwnd, 7) };
-    let width = (r.right - left - px(hwnd, 7)).max(1);
-    v.buttons
-        .iter()
-        .enumerate()
-        .map(|(i, (a, _))| {
-            let i = i as i32;
-            (
-                rect(
-                    left + width * i / count + px(hwnd, 2),
-                    r.bottom - px(hwnd, 38),
-                    left + width * (i + 1) / count - px(hwnd, 2),
-                    r.bottom - px(hwnd, 6),
-                ),
-                *a,
-            )
-        })
-        .collect()
+fn hit(p: POINT) -> Option<Action> {
+    STATE.with(|s| {
+        let s = s.borrow();
+        let i = s
+            .layout
+            .hit(p.x as f32 / s.scale, (p.y - s.offset) as f32 / s.scale)?;
+        s.layout.items[i].action
+    })
 }
-
-unsafe fn fill(dc: HDC, r: RECT, color: u32, radius: i32) {
-    let b = CreateSolidBrush(COLORREF(color));
-    if radius > 0 {
-        let old = SelectObject(dc, b);
-        let pen = SelectObject(dc, GetStockObject(NULL_PEN));
-        let _ = RoundRect(dc, r.left, r.top, r.right, r.bottom, radius, radius);
-        SelectObject(dc, pen);
-        SelectObject(dc, old);
+fn track_pos(x: i32, width: i32, margin: i32) -> u32 {
+    (((x - margin) as i64 * TRACK as i64) / (width - 2 * margin).max(1) as i64)
+        .clamp(0, TRACK as i64) as u32
+}
+fn track_x(pos: u32, width: i32, margin: i32) -> i32 {
+    margin
+        + (((width - 2 * margin).max(1) as i64 * pos as i64 + TRACK as i64 / 2) / TRACK as i64)
+            as i32
+}
+fn preview_bounds(
+    proposed: RECT,
+    corner: u32,
+    video: (u32, u32),
+    work: RectPx,
+    min_width: i32,
+    bar: i32,
+) -> RectPx {
+    let (w, h) = video;
+    let max_w = ((work.height() - bar).max(1) as i64 * w as i64 / h.max(1) as i64)
+        .min(work.width() as i64) as i32;
+    let width = (proposed.right - proposed.left)
+        .clamp(min_width, max_w.max(min_width))
+        .min(work.width());
+    let height = ((width as i64 * h as i64 / w.max(1) as i64).max(1) + bar as i64)
+        .min(work.height() as i64) as i32;
+    let x = if matches!(corner, WMSZ_TOPLEFT | WMSZ_BOTTOMLEFT) {
+        proposed.right - width
     } else {
-        FillRect(dc, &r, b);
-    }
-    let _ = DeleteObject(b);
-}
-
-unsafe fn label(dc: HDC, mut r: RECT, s: &str, color: u32, center: bool) {
-    if s.is_empty() {
-        return;
-    }
-    SetTextColor(dc, COLORREF(color));
-    let flags = DT_SINGLELINE
-        | DT_VCENTER
-        | DT_NOPREFIX
-        | DT_END_ELLIPSIS
-        | if center { DT_CENTER } else { DT_LEFT };
-    DrawTextW(dc, &mut s.encode_utf16().collect::<Vec<_>>(), &mut r, flags);
-}
-
-unsafe fn paint(hwnd: HWND) {
-    let mut ps = PAINTSTRUCT::default();
-    let paint = BeginPaint(hwnd, &mut ps);
-    let v = STATE.with(|s| s.borrow().view.clone());
-    let r = client(hwnd);
-    let mut pt = POINT::default();
-    let _ = GetCursorPos(&mut pt);
-    let _ = ScreenToClient(hwnd, &mut pt);
-    // 仅为控制区域创建短位图，视频由 Media Engine 绘制。
-    let offset = if v.video.is_some() {
-        (r.bottom - px(hwnd, 82)).max(0)
-    } else {
-        0
+        proposed.left
     };
-    let dc = CreateCompatibleDC(paint);
-    let bitmap = CreateCompatibleBitmap(paint, r.right.max(1), (r.bottom - offset).max(1));
-    let old = SelectObject(dc, bitmap);
-    let _ = SetViewportOrgEx(dc, 0, -offset, None);
-    fill(dc, r, 0x00fffaf7, 0);
-    let font = CreateFontW(
-        -px(hwnd, 13),
-        0,
-        0,
-        0,
-        500,
-        0,
-        0,
-        0,
-        1,
-        0,
-        0,
-        5,
-        0,
-        w!("Microsoft YaHei UI"),
-    );
-    let prev = SelectObject(dc, font);
-    SetBkMode(dc, TRANSPARENT);
-    let title_rect = if v.small {
-        rect(px(hwnd, 12), 0, px(hwnd, 105), r.bottom)
+    let y = if matches!(corner, WMSZ_TOPLEFT | WMSZ_TOPRIGHT) {
+        proposed.bottom - height
     } else {
-        rect(
-            px(hwnd, 14),
-            offset + if v.video.is_some() { px(hwnd, 9) } else { 0 },
-            r.right - px(hwnd, 8),
-            r.bottom - px(hwnd, 40),
+        proposed.top
+    };
+    RectPx::new(x, y, x + width, y + height).clamp_within(work)
+}
+
+struct Tip {
+    hwnd: HWND,
+    surface: WindowRenderSurface,
+}
+impl Tip {
+    unsafe fn new(gpu: &SharedGpu, owner: HWND) -> Option<Self> {
+        let hwnd = CreateWindowExW(
+            WS_EX_TOPMOST
+                | WS_EX_NOACTIVATE
+                | WS_EX_TOOLWINDOW
+                | WS_EX_TRANSPARENT
+                | WS_EX_NOREDIRECTIONBITMAP,
+            w!("STATIC"),
+            None,
+            WS_POPUP,
+            0,
+            0,
+            1,
+            1,
+            owner,
+            None,
+            GetModuleHandleW(None).ok()?,
+            None,
         )
-    };
-    let red = v.title.starts_with('●');
-    label(
-        dc,
-        title_rect,
-        &v.title,
-        if red { 0x003838d9 } else { 0x00503620 },
-        false,
-    );
-    if v.video.is_some() {
-        let line = rect(0, offset + px(hwnd, 2), r.right, offset + px(hwnd, 7));
-        fill(dc, line, 0x00e9e1d8, 0);
-        fill(
-            dc,
-            rect(0, line.top, r.right * v.progress as i32 / 1000, line.bottom),
-            0x00dd7223,
-            0,
-        );
+        .ok()?;
+        if SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE).is_ok() {
+            if let Ok(surface) = gpu.create_surface(hwnd, 1, 1, 96.) {
+                return Some(Self { hwnd, surface });
+            }
+        }
+        let _ = DestroyWindow(hwnd);
+        None
     }
-    if let Some((a, b)) = v.marks {
-        let l = r.right * a as i32 / 1000;
-        let h = r.right * b as i32 / 1000;
-        fill(
+    unsafe fn show(&mut self, gpu: &SharedGpu, owner: HWND, x: i32, top: i32, tip: &str) {
+        let mut parent = RECT::default();
+        if GetWindowRect(owner, &mut parent).is_err() {
+            return;
+        }
+        let dpi = GetDpiForWindow(owner).max(96) as f32;
+        let scale = dpi / 96.;
+        let units = tip
+            .chars()
+            .map(|c| if c.is_ascii() { 6.7 } else { 11.5 })
+            .sum::<f32>();
+        let w = ((units + 23.).clamp(68., 430.) * scale).ceil() as i32;
+        let h = (26. * scale).round() as i32;
+        let x = parent.left + x;
+        let work = crate::win::enumerate_virtual_desktop()
+            .monitor_at(PointPx::new(x, parent.top + top))
+            .map(|m| m.work_area_px);
+        let Some(work) = work else { return };
+        let y = if parent.top + top - h - px(owner, 6) >= work.top {
+            parent.top + top - h - px(owner, 6)
+        } else {
+            parent.bottom + px(owner, 6)
+        };
+        let area = RectPx::new(x - w / 2, y, x - w / 2 + w, y + h).clamp_within(work);
+        if self.surface.resize(w as u32, h as u32, dpi).is_err() {
+            return;
+        }
+        let dc = &self.surface.dc;
+        dc.BeginDraw();
+        dc.Clear(Some(&rgba(0, 0, 0, 0.)));
+        toolbar::draw_dark_tooltip(
             dc,
-            rect(l, offset + px(hwnd, 8), h, offset + px(hwnd, 11)),
-            0x00b58c11,
-            0,
+            &gpu.dwrite_factory,
+            RectDip::new(0., 0., w as f32 / scale, h as f32 / scale),
+            tip,
         );
-        for x in [l, h] {
-            fill(
-                dc,
-                rect(
-                    x - px(hwnd, 4),
-                    offset,
-                    x + px(hwnd, 4),
-                    offset + px(hwnd, 13),
-                ),
-                0x00996600,
-                px(hwnd, 4),
+        if dc.EndDraw(None, None).is_ok() && self.surface.present(gpu).is_ok() {
+            let _ = SetWindowPos(
+                self.hwnd,
+                HWND_TOPMOST,
+                area.left,
+                area.top,
+                w,
+                h,
+                SWP_SHOWWINDOW | SWP_NOACTIVATE,
             );
         }
     }
-    for (i, (area, a)) in buttons(hwnd, &v).into_iter().enumerate() {
-        let hot = inside(area, pt);
-        let (bg, fg) = match a {
-            Action::Start | Action::Stop => (if hot { 0x002626c2 } else { 0x003c40e3 }, 0xffffff),
-            Action::Copy | Action::Play => (if hot { 0x00bb4e0c } else { 0x00df6415 }, 0xffffff),
-            Action::Close => (if hot { 0x00e6e6ff } else { 0x00f5f0ec }, 0x003530a6),
-            _ => (if hot { 0x00ffe7ce } else { 0x00faeee3 }, 0x0056351e),
-        };
-        fill(dc, area, bg, px(hwnd, 12));
-        label(dc, area, &v.buttons[i].1, fg, true);
+}
+impl Drop for Tip {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DestroyWindow(self.hwnd);
+        }
     }
-    let _ = BitBlt(
-        paint,
-        0,
-        offset,
-        r.right,
-        r.bottom - offset,
-        dc,
-        0,
-        offset,
-        SRCCOPY,
-    );
-    SelectObject(dc, prev);
-    let _ = DeleteObject(font);
-    SelectObject(dc, old);
-    let _ = DeleteObject(bitmap);
-    let _ = DeleteDC(dc);
-    let _ = EndPaint(hwnd, &ps);
+}
+// 仅绘制选区外侧 1 px 的窗口区域，内部保持透明，避免遮挡或扩大采集范围。
+const OUTLINE_BLUE: COLORREF = COLORREF(0x00f69c51);
+unsafe extern "system" fn outline_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
+        WM_ERASEBKGND => LRESULT(1),
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let dc = BeginPaint(hwnd, &mut ps);
+            SetDCBrushColor(dc, OUTLINE_BLUE);
+            FillRect(dc, &ps.rcPaint, HBRUSH(GetStockObject(DC_BRUSH).0));
+            let _ = EndPaint(hwnd, &ps);
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+pub(crate) fn interrupted() -> bool {
+    STATE.with(|s| {
+        s.borrow()
+            .commands
+            .iter()
+            .any(|a| matches!(a, Action::Interrupted | Action::EndSnapshot))
+    })
 }
 
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_ERASEBKGND => return LRESULT(1),
-        WM_PAINT => paint(hwnd),
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let _ = BeginPaint(hwnd, &mut ps);
+            let _ = EndPaint(hwnd, &ps);
+        }
+        WM_SETCURSOR if lp.0 as u16 == HTCLIENT as u16 => {
+            let mut p = POINT::default();
+            let _ = GetCursorPos(&mut p);
+            let _ = ScreenToClient(hwnd, &mut p);
+            let id = if hit(p).is_some() {
+                IDC_HAND
+            } else if p.x < px(hwnd, 18) && STATE.with(|s| p.y >= s.borrow().offset) {
+                IDC_SIZEALL
+            } else {
+                IDC_ARROW
+            };
+            if let Ok(c) = LoadCursorW(None, id) {
+                SetCursor(c);
+            }
+            return LRESULT(1);
+        }
         WM_TIMER => post(Action::Tick),
         WM_CLOSE => post(Action::Close),
         WM_DISPLAYCHANGE | WM_QUERYENDSESSION => {
@@ -259,7 +267,22 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             post(Action::Interrupted);
             return LRESULT(1);
         }
-        WM_DPICHANGED | WM_SIZE => post(Action::Resize),
+        WM_DPICHANGED => {
+            if lp.0 != 0 {
+                let r = *(lp.0 as *const RECT);
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    r.left,
+                    r.top,
+                    r.right - r.left,
+                    r.bottom - r.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            post(Action::Resize)
+        }
+        WM_SIZE => post(Action::Resize),
         WM_MOUSEWHEEL => post(Action::Zoom(if (wp.0 >> 16) as i16 > 0 { 1 } else { -1 })),
         WM_KEYDOWN if lp.0 & (1 << 30) == 0 => {
             let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
@@ -276,6 +299,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 83 if ctrl => post(Action::Save),
                 48 => post(Action::Zoom(0)),
                 49 => post(Action::Zoom(2)),
+                37 | 39 if video && GetKeyState(VK_SHIFT.0 as i32) < 0 => {
+                    post(Action::Nudge(if wp.0 == 37 { -1 } else { 1 }))
+                }
                 37 => post(Action::Skip(-5)),
                 39 => post(Action::Skip(5)),
                 _ => {}
@@ -301,17 +327,28 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             post(Action::ManualResize);
             if let Some((w, h)) = STATE.with(|s| s.borrow().view.video) {
                 let r = &mut *(lp.0 as *mut RECT);
-                let width = (r.right - r.left).clamp(px(hwnd, 390), px(hwnd, 3840));
-                let height = (width as i64 * h as i64 / w.max(1) as i64) as i32 + px(hwnd, 82);
-                if matches!(wp.0 as u32, WMSZ_TOPLEFT | WMSZ_BOTTOMLEFT) {
-                    r.left = r.right - width
-                } else {
-                    r.right = r.left + width
-                }
-                if matches!(wp.0 as u32, WMSZ_TOPLEFT | WMSZ_TOPRIGHT) {
-                    r.top = r.bottom - height
-                } else {
-                    r.bottom = r.top + height
+                let mut info = MONITORINFO {
+                    cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                    ..Default::default()
+                };
+                if GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut info)
+                    .as_bool()
+                {
+                    let a = info.rcWork;
+                    let b = preview_bounds(
+                        *r,
+                        wp.0 as u32,
+                        (w, h),
+                        RectPx::new(a.left, a.top, a.right, a.bottom),
+                        px(hwnd, 390),
+                        px(hwnd, PREVIEW_HEIGHT),
+                    );
+                    *r = RECT {
+                        left: b.left,
+                        top: b.top,
+                        right: b.right,
+                        bottom: b.bottom,
+                    };
                 }
             }
             return LRESULT(1);
@@ -321,7 +358,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             let p = point(lp);
             let v = STATE.with(|s| s.borrow().view.clone());
             let r = client(hwnd);
-            if msg == WM_MOUSEMOVE && v.compact && v.small {
+            if msg == WM_MOUSEMOVE && v.compact && v.small && hit(p) != Some(Action::Stop) {
                 post(Action::Expand);
             }
             let pan = STATE.with(|s| s.borrow().pan);
@@ -336,7 +373,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             if msg == WM_LBUTTONDOWN
                 && v.video.is_some()
-                && p.y < r.bottom - px(hwnd, 82)
+                && p.y < r.bottom - px(hwnd, PREVIEW_HEIGHT)
                 && GetKeyState(VK_MENU.0 as i32) < 0
             {
                 STATE.with(|s| s.borrow_mut().pan = Some((p.x, p.y)));
@@ -347,13 +384,17 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             if seek
                 || (msg == WM_LBUTTONDOWN
                     && v.video.is_some()
-                    && (p.y - r.bottom + px(hwnd, 78)).abs() < px(hwnd, 10))
+                    && (p.y - r.bottom + px(hwnd, PREVIEW_HEIGHT - TRACK_Y)).abs() < px(hwnd, 10))
             {
                 if !seek {
                     let mark = v.marks.and_then(|(a, b)| {
-                        let left = (p.x - r.right * a as i32 / 1000).abs();
-                        let right = (p.x - r.right * b as i32 / 1000).abs();
-                        (left.min(right) <= px(hwnd, 9)).then_some(left < right)
+                        let left = (p.x - track_x(a, r.right, px(hwnd, TRACK_MARGIN))).abs();
+                        let right = (p.x - track_x(b, r.right, px(hwnd, TRACK_MARGIN))).abs();
+                        (left.min(right) <= px(hwnd, 9)).then_some(if left == right {
+                            p.x <= track_x(a, r.right, px(hwnd, TRACK_MARGIN))
+                        } else {
+                            left < right
+                        })
                     });
                     STATE.with(|s| {
                         let mut s = s.borrow_mut();
@@ -362,7 +403,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     });
                     SetCapture(hwnd);
                 }
-                let at = (p.x * 1000 / r.right.max(1)).clamp(0, 1000) as u16;
+                let at = track_pos(p.x, r.right, px(hwnd, TRACK_MARGIN));
                 match STATE.with(|s| s.borrow().mark) {
                     Some(left) => post(Action::Mark(left, Some(at))),
                     None => post(Action::Seek(at)),
@@ -372,7 +413,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     STATE.with(|s| s.borrow_mut().seek = false);
                 }
             } else if msg == WM_LBUTTONDOWN {
-                if let Some((_, a)) = buttons(hwnd, &v).into_iter().find(|(rc, _)| inside(*rc, p)) {
+                if let Some(a) = hit(p) {
                     post(a)
                 } else {
                     let _ = SendMessageW(
@@ -382,8 +423,6 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                         LPARAM(0),
                     );
                 }
-            } else if msg == WM_MOUSEMOVE {
-                let _ = InvalidateRect(hwnd, None, false);
             }
         }
         WM_CAPTURECHANGED => STATE.with(|s| {
@@ -397,6 +436,16 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
 }
 
 pub(super) struct Window {
+    surface: WindowRenderSurface,
+    fonts: Fonts,
+    gpu: SharedGpu,
+    anchor: Option<(RectPx, RectPx, f32, bool)>,
+    last_width: i32,
+    last_hot: Option<usize>,
+    hover_since: Instant,
+    tooltip: Option<Tip>,
+    tip_open: bool,
+    offset: i32,
     pub hwnd: HWND,
     pub child: HWND,
     frame: HWND,
@@ -405,7 +454,8 @@ pub(super) struct Window {
     clipped: std::cell::Cell<bool>,
 }
 impl Window {
-    pub unsafe fn new() -> Result<Self> {
+    pub unsafe fn new(gpu: &SharedGpu) -> Result<Self> {
+        let fonts = Fonts::new(gpu)?;
         STATE.with(|s| *s.borrow_mut() = State::default());
         let instance: HINSTANCE = GetModuleHandleW(None)?.into();
         let class = w!("LumiPin_RecordPanel");
@@ -430,11 +480,28 @@ impl Window {
             instance,
             None,
         )?;
+        let surface = match gpu.create_surface(hwnd, 1, 1, 96.) {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = DestroyWindow(hwnd);
+                return Err(windows::core::Error::new(E_FAIL, e));
+            }
+        };
         let excluded = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE).is_ok();
         let _ = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);
-        crate::win::gpu::apply_lumina_acrylic_style(hwnd, true);
+        crate::win::gpu::apply_lumina_acrylic_style(hwnd, false);
         SetTimer(hwnd, 1, 75, None);
         Ok(Self {
+            surface,
+            fonts,
+            gpu: gpu.clone(),
+            anchor: None,
+            last_width: 0,
+            last_hot: None,
+            hover_since: Instant::now(),
+            tooltip: None,
+            tip_open: false,
+            offset: 0,
             hwnd,
             excluded,
             scale: std::cell::Cell::new(0.),
@@ -444,29 +511,241 @@ impl Window {
         })
     }
 
-    pub unsafe fn view(&self, view: View) {
-        let changed = STATE.with(|s| {
-            let mut s = s.borrow_mut();
-            if s.view == view {
-                return false;
+    pub unsafe fn view(&mut self, view: View) {
+        let preview = view.video.is_some();
+        let dpi = GetDpiForWindow(self.hwnd).max(96) as f32;
+        let mut scale = dpi / 96.;
+        let mut r = client(self.hwnd);
+        let mut focus = false;
+        // 内容宽度只随阶段变化。编码器探测完成、计时推进均不移动按钮。
+        let same = STATE.with(|s| s.borrow().view == view);
+        if !preview && (!same || self.anchor.is_some() || self.surface.dpi != dpi) {
+            let natural = Layout::new(&view, 0.).width();
+            let anchor = self.anchor.take();
+            if let Some((_, _, s, _)) = anchor {
+                scale = s
             }
-            s.view = view;
-            true
-        });
-        if changed {
-            let _ = InvalidateRect(self.hwnd, None, false);
+            let width = (natural * scale).round() as i32;
+            let height = (toolbar::HEIGHT * scale).round() as i32;
+            if anchor.is_some() || self.last_width != width || r.bottom != height {
+                let mut old = RECT::default();
+                let _ = GetWindowRect(self.hwnd, &mut old);
+                let (x, y, work) = if let Some((region, work, _, f)) = anchor {
+                    focus = f;
+                    let gap = (8. * scale).round() as i32;
+                    let y = if region.bottom + height + gap <= work.bottom {
+                        region.bottom + gap
+                    } else if region.top - height - gap >= work.top {
+                        region.top - height - gap
+                    } else {
+                        work.top + gap
+                    };
+                    (region.left + (region.width() - width) / 2, y, work)
+                } else {
+                    let p = PointPx::new((old.left + old.right) / 2, (old.top + old.bottom) / 2);
+                    let desktop = crate::win::enumerate_virtual_desktop();
+                    let Some(mon) = desktop.monitor_at(p).or_else(|| desktop.monitors.first())
+                    else {
+                        return;
+                    };
+                    (p.x - width / 2, old.top, mon.work_area_px)
+                };
+                let area = RectPx::new(x, y, x + width, y + height).clamp_within(work);
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    HWND_TOPMOST,
+                    area.left,
+                    area.top,
+                    width,
+                    height,
+                    SWP_NOACTIVATE,
+                );
+                self.last_width = width;
+                r = client(self.hwnd);
+            }
         }
+        let dpi = GetDpiForWindow(self.hwnd).max(96) as f32;
+        let scale = dpi / 96.;
+        let width = r.right.max(1) as u32;
+        let height = if preview {
+            px(self.hwnd, PREVIEW_HEIGHT)
+        } else {
+            r.bottom
+        }
+        .max(1);
+        let offset = (r.bottom - height).max(0);
+        let size_changed = self.surface.width_px != width
+            || self.surface.height_px != height as u32
+            || self.surface.dpi != dpi
+            || self.offset != offset;
+        let mut p = POINT::default();
+        let _ = GetCursorPos(&mut p);
+        let _ = ScreenToClient(self.hwnd, &mut p);
+        let w = width as f32 / scale;
+        let h = height as f32 / scale;
+        let mut layout = None;
+        if size_changed || !same {
+            layout = Some(Layout::new(&view, w))
+        }
+        let hot = if self.clipped.get() || GetCapture() == self.hwnd {
+            None
+        } else {
+            STATE.with(|s| {
+                let s = s.borrow();
+                layout
+                    .as_ref()
+                    .unwrap_or(&s.layout)
+                    .hit(p.x as f32 / scale, (p.y - offset) as f32 / scale)
+            })
+        };
+        let changed = hot != self.last_hot
+            || size_changed
+            || STATE.with(|s| {
+                std::mem::discriminant(&s.borrow().view.mode) != std::mem::discriminant(&view.mode)
+            });
+        let tip_changed = hot.zip(layout.as_ref()).is_some_and(|(i, l)| {
+            STATE.with(|s| {
+                s.borrow()
+                    .layout
+                    .items
+                    .get(i)
+                    .is_none_or(|prev| prev.tip != l.items[i].tip)
+            })
+        });
+        if changed || tip_changed {
+            self.hide_tip();
+        }
+        if let Some(i) = hot {
+            if !self.tip_open
+                && self.hover_since.elapsed() >= Duration::from_millis(300)
+                && IsWindowVisible(self.hwnd).as_bool()
+            {
+                let item =
+                    STATE.with(|s| layout.as_ref().unwrap_or(&s.borrow().layout).items[i].clone());
+                if !item.tip.is_empty() {
+                    if self.tooltip.is_none() {
+                        self.tooltip = Tip::new(&self.gpu, self.hwnd)
+                    }
+                    if let Some(t) = &mut self.tooltip {
+                        t.show(
+                            &self.gpu,
+                            self.hwnd,
+                            ((item.rc.left + item.rc.right) * 0.5 * scale) as i32,
+                            offset,
+                            &item.tip,
+                        );
+                    }
+                }
+                self.tip_open = true;
+            }
+        }
+        if same && !changed {
+            return;
+        }
+        if size_changed && self.surface.resize(width, height as u32, dpi).is_err() {
+            return;
+        }
+        if self.offset != offset {
+            let _ = self.surface.dcomp_visual.SetOffsetY2(offset as f32);
+            let _ = self.gpu.dcomp_device.Commit();
+            self.offset = offset;
+        }
+        self.last_hot = hot;
+        let dc = &self.surface.dc;
+        dc.BeginDraw();
+        STATE.with(|s| {
+            let mut s = s.borrow_mut();
+            if let Some(layout) = layout {
+                s.layout = layout
+            }
+            s.scale = scale;
+            s.offset = offset;
+            s.view = view;
+            Canvas {
+                gpu: &self.gpu,
+                dc,
+                fonts: &self.fonts,
+            }
+            .draw(&s.view, &s.layout, w, h, hot);
+        });
+        if dc.EndDraw(None, None).is_ok() {
+            let _ = self.surface.present(&self.gpu);
+        }
+        if focus {
+            let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+            let _ = SetForegroundWindow(self.hwnd);
+        } else if !preview
+            && !self.excluded
+            && STATE.with(|s| matches!(s.borrow().view.mode, super::bar::Mode::Finishing))
+        {
+            let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+        }
+    }
+    pub unsafe fn hide_tip(&mut self) {
+        if self.tip_open {
+            if let Some(t) = &self.tooltip {
+                let _ = ShowWindow(t.hwnd, SW_HIDE);
+            }
+        }
+        self.tip_open = false;
+        self.hover_since = Instant::now();
+    }
+    pub unsafe fn pick(
+        &mut self,
+        action: Action,
+        options: &[(&str, u32)],
+        selected: u32,
+    ) -> Option<u32> {
+        let left = STATE.with(|s| {
+            let state = s.borrow();
+            state
+                .layout
+                .items
+                .iter()
+                .find(|item| item.action == Some(action))
+                .map(|item| (item.rc.left * state.scale).round() as i32)
+        })?;
+        self.hide_tip();
+        let mut rect = RECT::default();
+        GetWindowRect(self.hwnd, &mut rect).ok()?;
+        let menu = CreatePopupMenu().ok()?;
+        for (i, (label, value)) in options.iter().enumerate() {
+            let flags = if *value == selected {
+                MF_STRING | MF_CHECKED
+            } else {
+                MF_STRING
+            };
+            let _ = AppendMenuW(menu, flags, i + 1, &windows::core::HSTRING::from(*label));
+        }
+        let command = TrackPopupMenuEx(
+            menu,
+            (TPM_RETURNCMD | TPM_RIGHTBUTTON).0,
+            rect.left + left,
+            rect.bottom + px(self.hwnd, 4),
+            self.hwnd,
+            None,
+        )
+        .0 as usize;
+        let _ = DestroyMenu(menu);
+        options.get(command.checked_sub(1)?).map(|item| item.1)
     }
     pub unsafe fn outline(&mut self, r: RectPx) {
         if !self.frame.0.is_null() {
             return;
         }
         let (w, h) = (r.width() + 2, r.height() + 2);
+        let class = w!("LumiPin_RecordingOutline");
+        RegisterClassW(&WNDCLASSW {
+            hInstance: GetModuleHandleW(None).unwrap_or_default().into(),
+            lpfnWndProc: Some(outline_proc),
+            lpszClassName: class,
+            ..Default::default()
+        });
         if let Ok(frame) = CreateWindowExW(
             WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
-            w!("STATIC"),
+            class,
             None,
-            WS_POPUP | WINDOW_STYLE(0x00000005),
+            WS_POPUP,
             r.left - 1,
             r.top - 1,
             w,
@@ -497,39 +776,9 @@ impl Window {
             self.frame = HWND::default();
         }
     }
-    pub unsafe fn position(
-        &self,
-        region: RectPx,
-        work: RectPx,
-        scale: f32,
-        small: bool,
-        focus: bool,
-    ) {
-        let w = (((if small { 194. } else { 532. }) * scale) as i32).min(work.width());
-        let h = ((if small { 44. } else { 78. }) * scale) as i32;
-        let x = region.left + (region.width() - w) / 2;
-        let y = if region.bottom + h + 10 <= work.bottom {
-            region.bottom + 8
-        } else if region.top - h - 10 >= work.top {
-            region.top - h - 8
-        } else {
-            work.top + 8
-        };
-        let r = RectPx::new(x, y, x + w, y + h).clamp_within(work);
-        let _ = SetWindowPos(
-            self.hwnd,
-            HWND_TOPMOST,
-            r.left,
-            r.top,
-            w,
-            h,
-            SWP_SHOWWINDOW | SWP_NOACTIVATE,
-        );
-        if focus {
-            let _ = SetForegroundWindow(self.hwnd);
-        }
+    pub fn position(&mut self, region: RectPx, work: RectPx, scale: f32, focus: bool) {
+        self.anchor = Some((region, work, scale, focus));
     }
-
     pub unsafe fn video(&mut self) -> Result<()> {
         self.hide_frame();
         let _ = SetWindowDisplayAffinity(self.hwnd, WDA_NONE);
@@ -557,7 +806,12 @@ impl Window {
         }
         let r = client(self.hwnd);
         let mask = if hide {
-            CreateRectRgn(0, 0, r.right, (r.bottom - px(self.hwnd, 82)).max(1))
+            CreateRectRgn(
+                0,
+                0,
+                r.right,
+                (r.bottom - px(self.hwnd, PREVIEW_HEIGHT)).max(1),
+            )
         } else {
             HRGN::default()
         };
@@ -571,11 +825,24 @@ impl Window {
         self.hide_controls(false);
         let r = client(self.hwnd);
         let w = r.right.max(1);
-        let h = (r.bottom - px(self.hwnd, 82)).max(1);
+        let h = (r.bottom - px(self.hwnd, PREVIEW_HEIGHT)).max(1);
         let _ = SetWindowPos(self.child, None, 0, 0, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
         (w, h)
     }
 
+    pub unsafe fn ensure_visible(&self, dimensions: (u32, u32), initial: RectPx) {
+        let mut rect = RECT::default();
+        if GetWindowRect(self.hwnd, &mut rect).is_ok() {
+            let r = RectPx::new(rect.left, rect.top, rect.right, rect.bottom);
+            if !crate::win::enumerate_virtual_desktop()
+                .monitors
+                .iter()
+                .any(|m| m.work_area_px.intersect(r) == r)
+            {
+                self.zoom(dimensions, 0, initial);
+            }
+        }
+    }
     pub unsafe fn zoom(&self, dimensions: (u32, u32), kind: i8, initial: RectPx) {
         let (w, h) = (dimensions.0.max(1) as f32, dimensions.1.max(1) as f32);
         let mut old = RECT::default();
@@ -583,17 +850,18 @@ impl Window {
         let mut mouse = POINT::default();
         let _ = GetCursorPos(&mut mouse);
         let desktop = crate::win::enumerate_virtual_desktop();
-        let wa = if kind == 3 {
-            initial
+        let center = if kind == 3 {
+            PointPx::new(
+                (initial.left + initial.right) / 2,
+                (initial.top + initial.bottom) / 2,
+            )
         } else {
-            desktop
-                .monitor_at(PointPx::new(
-                    (old.left + old.right) / 2,
-                    (old.top + old.bottom) / 2,
-                ))
-                .map_or(initial, |m| m.work_area_px)
+            PointPx::new((old.left + old.right) / 2, (old.top + old.bottom) / 2)
         };
-        let bh = px(self.hwnd, 82);
+        let wa = desktop
+            .monitor_at(center)
+            .map_or(initial, |m| m.work_area_px);
+        let bh = px(self.hwnd, PREVIEW_HEIGHT);
         let fit = super::fit(w, h, wa, bh);
         let previous = if self.scale.get() > 0. {
             self.scale.get()
@@ -656,6 +924,56 @@ impl Window {
         let _ = GetCursorPos(&mut p);
         inside(r, p)
     }
+}
+pub(super) unsafe fn choose_pending(hwnd: HWND, files: &[std::path::PathBuf]) -> Result<usize> {
+    use windows::core::HSTRING;
+    let menu = CreatePopupMenu()?;
+    let _ = AppendMenuW(menu, MF_STRING, 1, w!("打开暂存目录"));
+    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+    for (i, path) in files.iter().enumerate() {
+        let Ok(sub) = CreatePopupMenu() else { break };
+        let _ = AppendMenuW(sub, MF_STRING, 2 + 2 * i, w!("恢复预览"));
+        let _ = AppendMenuW(sub, MF_STRING, 3 + 2 * i, w!("永久删除…"));
+        let label = if let Ok(meta) = std::fs::metadata(path) {
+            let mins = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .map_or(0, |d| d.as_secs() / 60);
+            let age = match mins {
+                0 => "刚刚".into(),
+                1..60 => format!("{mins} 分钟前"),
+                60..1440 => format!("{} 小时前", mins / 60),
+                _ => format!("{} 天前", mins / 1440),
+            };
+            format!(
+                "#{}  {age}  ·  {:.2} MiB",
+                i + 1,
+                meta.len() as f64 / 1048576.
+            )
+        } else {
+            format!("#{}  文件不可用", i + 1)
+        };
+        if AppendMenuW(menu, MF_POPUP, sub.0 as usize, &HSTRING::from(label)).is_err() {
+            let _ = DestroyMenu(sub);
+        }
+    }
+    let mut pt = POINT::default();
+    let _ = GetCursorPos(&mut pt);
+    let _ = ShowWindow(hwnd, SW_SHOW);
+    let _ = SetForegroundWindow(hwnd);
+    let id = TrackPopupMenuEx(
+        menu,
+        (TPM_RETURNCMD | TPM_RIGHTBUTTON).0,
+        pt.x,
+        pt.y,
+        hwnd,
+        None,
+    )
+    .0 as usize;
+    let _ = ShowWindow(hwnd, SW_HIDE);
+    let _ = DestroyMenu(menu);
+    Ok(id)
 }
 pub(super) unsafe fn more(hwnd: HWND) -> Result<()> {
     let menu = CreatePopupMenu()?;
@@ -720,11 +1038,192 @@ pub(super) unsafe fn drag(hwnd: HWND, path: &std::path::Path) -> Result<()> {
 impl Drop for Window {
     fn drop(&mut self) {
         unsafe {
+            self.tooltip.take();
             self.hide_frame();
             let _ = WTSUnRegisterSessionNotification(self.hwnd);
             let _ = KillTimer(self.hwnd, 1);
             let _ = DestroyWindow(self.hwnd);
             STATE.with(|s| *s.borrow_mut() = State::default());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::bar::Mode;
+    use super::*;
+
+    #[test]
+    fn seek_track_respects_inset_and_endpoints() {
+        for scale in [1.0_f32, 1.25, 1.5, 2.] {
+            let width = (400. * scale) as i32;
+            let margin = (TRACK_MARGIN as f32 * scale).round() as i32;
+            assert_eq!(track_pos(0, width, margin), 0);
+            assert_eq!(track_pos(width, width, margin), TRACK);
+            for mark in [0, 112_000, 300_000, 500_000, 875_000, TRACK] {
+                let x = track_x(mark, width, margin);
+                assert!(track_pos(x, width, margin).abs_diff(mark) <= 2000);
+            }
+        }
+        assert!(track_pos(502, 3840, 13) > track_pos(501, 3840, 13));
+    }
+    #[test]
+    fn portrait_resize_never_loses_controls() {
+        let work = RectPx::new(-1920, 0, 0, 1020);
+        for corner in [
+            WMSZ_TOPLEFT,
+            WMSZ_TOPRIGHT,
+            WMSZ_BOTTOMLEFT,
+            WMSZ_BOTTOMRIGHT,
+        ] {
+            for video in [(360, 1080), (120, 960), (64, 800), (3840, 2160)] {
+                let r = preview_bounds(
+                    RECT {
+                        left: -600,
+                        top: 300,
+                        right: -180,
+                        bottom: 700,
+                    },
+                    corner,
+                    video,
+                    work,
+                    488,
+                    73,
+                );
+                assert_eq!(r.intersect(work), r);
+                assert!(r.width() >= 488 && r.height() > 73);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "需要本机窗口与 D3D11，短暂显示合成的控制条，不启动录屏"]
+    fn native_bar_interaction() {
+        let _com =
+            crate::win::ComGuard::enter(windows::Win32::System::Com::COINIT_APARTMENTTHREADED)
+                .unwrap();
+        crate::win::enable_per_monitor_dpi_v2();
+        let gpu = SharedGpu::new().unwrap();
+        let mon = crate::win::enumerate_virtual_desktop()
+            .monitors
+            .into_iter()
+            .find(|m| m.is_primary)
+            .unwrap();
+        unsafe {
+            let mut window = Window::new(&gpu).unwrap();
+            let r = mon.work_area_px;
+            window.outline(RectPx::new(
+                r.left + 40,
+                r.top + 45,
+                r.left + 360,
+                r.top + 225,
+            ));
+            assert!(IsWindowVisible(window.frame).as_bool());
+            let _ = UpdateWindow(window.frame);
+            let dc = GetDC(window.frame);
+            let color = GetPixel(dc, 0, 40);
+            ReleaseDC(window.frame, dc);
+            assert_eq!(color, OUTLINE_BLUE);
+            let region = CreateRectRgn(0, 0, 0, 0);
+            let _ = GetWindowRgn(window.frame, region);
+            assert!(!PtInRegion(region, 1, 1).as_bool());
+            let _ = DeleteObject(region);
+            window.hide_frame();
+            window.position(mon.bounds_px, mon.work_area_px, mon.scale_factor(), true);
+            let setup = View {
+                title: "1920 × 1080".into(),
+                mode: Mode::Setup {
+                    fps: 60,
+                    hevc: Some(false),
+                    cursor: true,
+                    sound: false,
+                },
+                ..Default::default()
+            };
+            window.view(setup);
+            let hwnd = window.hwnd;
+            assert!(IsWindowVisible(hwnd).as_bool());
+            let at = |action| {
+                STATE.with(|s| {
+                    let s = s.borrow();
+                    let item = s
+                        .layout
+                        .items
+                        .iter()
+                        .find(|i| i.action == Some(action))
+                        .unwrap();
+                    let x = ((item.rc.left + item.rc.right) * 0.5 * s.scale) as i32;
+                    let y = ((item.rc.top + item.rc.bottom) * 0.5 * s.scale) as i32 + s.offset;
+                    assert!(x < client(hwnd).right && y < client(hwnd).bottom);
+                    LPARAM((x | (y << 16)) as isize)
+                })
+            };
+            let trigger = |a| {
+                while pop().is_some() {}
+                let _ = SendMessageW(hwnd, WM_LBUTTONDOWN, WPARAM(1), at(a));
+                assert_eq!(pop(), Some(a));
+            };
+            trigger(Action::Start);
+            trigger(Action::ToggleAudio);
+            trigger(Action::ToggleCursor);
+            trigger(Action::ToggleSnapshotVisibility);
+            let live = View {
+                mode: Mode::Live {
+                    paused: false,
+                    audio: Some(true),
+                    disconnected: false,
+                },
+                title: "00:00:01".into(),
+                compact: true,
+                ..Default::default()
+            };
+            window.view(live.clone());
+            trigger(Action::Snapshot);
+            trigger(Action::ToggleSnapshotVisibility);
+            trigger(Action::Pause);
+            trigger(Action::Stop);
+            window.view(View {
+                small: true,
+                ..live
+            });
+            while pop().is_some() {}
+            let _ = SendMessageW(hwnd, WM_MOUSEMOVE, WPARAM(0), at(Action::Stop));
+            assert_eq!(pop(), None);
+            trigger(Action::Stop);
+            let left = crate::win::enumerate_virtual_desktop().bounds_px.left;
+            window.zoom((640, 360), 3, RectPx::new(left - 1920, 0, left, 1020));
+            let mut actual = RECT::default();
+            GetWindowRect(hwnd, &mut actual).unwrap();
+            assert!(actual.right > left, "模拟拔屏后预览仍在屏幕外");
+            window.zoom((640, 360), 3, mon.work_area_px);
+            window.video().unwrap();
+            let (_, h) = window.resize_child();
+            window.view(View {
+                title: "00:01 / 00:03".into(),
+                video: Some((640, 360)),
+                mode: Mode::Preview {
+                    playing: Some(false),
+                    volume: Some(100),
+                    speed: 1.,
+                    saved: true,
+                    exporting: false,
+                },
+                ..Default::default()
+            });
+            assert_eq!(window.offset, h);
+            assert_eq!(window.surface.height_px, px(hwnd, PREVIEW_HEIGHT) as u32);
+            for a in [
+                Action::Play,
+                Action::Volume,
+                Action::Speed,
+                Action::Drag,
+                Action::Copy,
+                Action::Save,
+                Action::Close,
+                Action::More,
+            ] {
+                trigger(a)
+            }
         }
     }
 }

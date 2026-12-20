@@ -74,6 +74,7 @@ pub struct AppConfig {
     pub hotkey_record_pause: String,
     pub record_audio: bool,
     pub record_cursor: bool,
+    pub record_snapshot_visible: bool,
     pub record_auto_save: bool,
     pub record_fps: u32,
     pub source_lang: String,
@@ -103,6 +104,7 @@ impl Default for AppConfig {
             hotkey_record_pause: "Ctrl+Alt+P".into(),
             record_audio: false,
             record_cursor: true,
+            record_snapshot_visible: true,
             record_auto_save: false,
             record_fps: 60,
             source_lang: "auto".to_string(),
@@ -478,6 +480,10 @@ mod tests {
     fn translation_key_defaults_for_old_configs_and_respects_custom_bindings() {
         let old: AppConfig = serde_json::from_str("{}").unwrap();
         assert_eq!(old.hotkey_translate, "Ctrl+Alt+D");
+        assert!(old.record_snapshot_visible);
+        let hidden: AppConfig =
+            serde_json::from_str(r#"{"record_snapshot_visible":false}"#).unwrap();
+        assert!(!hidden.record_snapshot_visible);
         let custom: AppConfig = serde_json::from_str(r#"{"hotkey_translate":"Alt+F8"}"#).unwrap();
         assert_eq!(custom.hotkey_translate, "Alt+F8");
     }

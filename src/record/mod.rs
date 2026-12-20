@@ -1,5 +1,6 @@
 //! 单屏区域录制，UI 和媒体线程只通过值类型命令与事件通信。
 mod audio;
+mod bar;
 mod clip;
 mod hdr;
 mod media;
@@ -17,11 +18,15 @@ pub enum Action {
     Pause,
     ToggleAudio,
     ToggleCursor,
+    Snapshot,
+    EndSnapshot,
+    ToggleSnapshotVisibility,
     Fps,
     Codec,
     Play,
     Skip(i8),
-    Seek(u16),
+    Seek(u32),
+    Nudge(i8),
     Zoom(i8),
     Copy,
     Save,
@@ -34,7 +39,7 @@ pub enum Action {
     Pan(i32, i32),
     Expand,
     More,
-    Mark(bool, Option<u16>),
+    Mark(bool, Option<u32>),
     Reset,
     Gif(u32),
     Drag,
@@ -52,6 +57,7 @@ use crate::coords::{MonitorInfo, RectPx};
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 
 const SECOND: i64 = 10_000_000;
+const TRACK: u32 = 1_000_000;
 fn now() -> i64 {
     static FREQ: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
     let freq = *FREQ.get_or_init(|| {
@@ -103,9 +109,11 @@ use crate::{
     config::{resolve_default_save_dir, save_config, AppConfig, DataPaths},
     win::{clipboard, hotkey::*, to_wide_null, tray::TrayIcon},
 };
+pub use session::{snapshot_hotkey, SnapshotControls};
 use session::{Command, Event, Job};
 use std::{path::PathBuf, sync::mpsc::Receiver};
 pub use storage::pending;
+pub(crate) use ui::interrupted;
 use windows::{
     core::PCWSTR,
     Win32::{Foundation::HWND, Graphics::Direct3D11::ID3D11Device, UI::WindowsAndMessaging::*},
@@ -120,13 +128,26 @@ enum Phase {
     Finishing,
     Preview,
 }
+impl Phase {
+    fn tray_action(self) -> Action {
+        match self {
+            Self::Starting => Action::Close,
+            Self::Live | Self::Paused => Action::Stop,
+            _ => Action::Primary,
+        }
+    }
+    fn should_stop(self, action: Action, ignore_primary_until: i64, at: i64) -> bool {
+        matches!(self, Self::Live | Self::Paused)
+            && (action == Action::Stop || (action == Action::Primary && at >= ignore_primary_until))
+    }
+}
 struct Export {
-    receiver: Receiver<std::io::Result<PathBuf>>,
+    receiver: Receiver<std::io::Result<storage::Published>>,
     copy: bool,
     close: bool,
     gif: bool,
     clip: bool,
-    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    transfer: std::sync::Arc<storage::Transfer>,
 }
 pub struct Recorder {
     player: Option<player::Player>,
@@ -138,11 +159,13 @@ pub struct Recorder {
     phase: Phase,
     job: Option<Job>,
     source: Option<PathBuf>,
-    saved: Option<PathBuf>,
+    saved: Option<storage::Published>,
     marks: Option<clip::Range>,
-    selected_file: Option<PathBuf>,
+    selected_file: Option<storage::Published>,
     export: Option<Export>,
     status: String,
+    status_until: i64,
+    ignore_primary_until: i64,
     clock: (i64, i64),
     small: bool,
     muted: bool,
@@ -168,10 +191,56 @@ fn choice(hwnd: HWND, message: &str, flags: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESU
         )
     }
 }
+
+/// 保留原来的快速恢复入口，只有用户打开管理菜单时才读取列表详情。
+pub fn manage_pending(hwnd: HWND) -> Result<Option<PathBuf>, String> {
+    let files = pending();
+    if files.is_empty() {
+        return Ok(None);
+    }
+    let id = unsafe { ui::choose_pending(hwnd, &files) }.map_err(|e| e.to_string())?;
+    if id == 1 {
+        unsafe {
+            if windows::Win32::UI::Shell::ShellExecuteW(
+                hwnd,
+                windows::core::w!("open"),
+                &windows::core::HSTRING::from(storage::root().as_os_str()),
+                None,
+                None,
+                SW_SHOWNORMAL,
+            )
+            .0 as isize
+                <= 32
+            {
+                return Err("无法打开暂存目录".into());
+            }
+        }
+    } else if id >= 2 {
+        let Some(path) = files.get((id - 2) / 2) else {
+            return Ok(None);
+        };
+        if id % 2 == 0 {
+            return Ok(Some(path.clone()));
+        }
+        let selected = storage::Published::pending_file(path.clone()).map_err(|e| e.to_string())?;
+        if choice(
+            hwnd,
+            &format!(
+                "永久删除这份暂存录屏吗？此操作无法撤销。\n{}",
+                path.display()
+            ),
+            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+        ) == IDYES
+        {
+            selected.delete_pending().map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(None)
+}
 impl Recorder {
     pub fn new(
         host: HWND,
-        dev: ID3D11Device,
+        gpu: &crate::win::gpu::SharedGpu,
         rect: RectPx,
         cfg: &AppConfig,
     ) -> Result<Self, String> {
@@ -184,28 +253,28 @@ impl Recorder {
             cursor: cfg.record_cursor,
             hevc: false,
         };
-        let mut r = Self::base(host, dev, monitor, opts)?;
+        let mut r = Self::base(host, gpu, monitor, opts)?;
         r.job = Some(Job::new(r.dev.clone(), opts)?);
         unsafe {
             if !r.full() {
                 r.window.outline(region);
             }
             r.position(true);
-            r.refresh();
+            r.refresh(cfg.record_snapshot_visible);
         }
         Ok(r)
     }
     fn base(
         host: HWND,
-        dev: ID3D11Device,
+        gpu: &crate::win::gpu::SharedGpu,
         monitor: MonitorInfo,
         opts: Options,
     ) -> Result<Self, String> {
-        let window = unsafe { ui::Window::new() }.map_err(|e| e.to_string())?;
+        let window = unsafe { ui::Window::new(gpu) }.map_err(|e| e.to_string())?;
         Ok(Self {
             player: None,
             window,
-            dev,
+            dev: gpu.d3d_device.clone(),
             host,
             monitor,
             opts,
@@ -217,6 +286,8 @@ impl Recorder {
             selected_file: None,
             export: None,
             status: String::new(),
+            status_until: 0,
+            ignore_primary_until: 0,
             clock: (0, 0),
             small: false,
             muted: false,
@@ -229,7 +300,11 @@ impl Recorder {
             video_ready: false,
         })
     }
-    pub fn recover(host: HWND, dev: ID3D11Device, path: PathBuf) -> Result<Self, String> {
+    pub fn recover(
+        host: HWND,
+        gpu: &crate::win::gpu::SharedGpu,
+        path: PathBuf,
+    ) -> Result<Self, String> {
         let _com =
             crate::win::ComGuard::enter(windows::Win32::System::Com::COINIT_APARTMENTTHREADED)?;
         let _mf = media::Runtime::new().map_err(|e| e.to_string())?;
@@ -251,15 +326,36 @@ impl Recorder {
             cursor: true,
             hevc: false,
         };
-        let mut r = Self::base(host, dev, monitor, opts)?;
+        let mut r = Self::base(host, gpu, monitor, opts)?;
         unsafe {
             r.preview(path);
-            r.refresh();
+            r.refresh(false);
         }
         Ok(r)
     }
     pub fn saving(&self) -> bool {
         self.export.is_some()
+    }
+    pub fn request_exit(&mut self) {
+        if let Some(job) = self.export.as_mut() {
+            job.close = true;
+        } else if self.previewing() {
+            self.action(Action::Close);
+        } else {
+            self.action(Action::Interrupted);
+        }
+    }
+    pub fn allows_snapshot(&self) -> bool {
+        matches!(self.phase, Phase::Live | Phase::Paused)
+    }
+    pub fn snapshot_controls(&self) -> Option<SnapshotControls> {
+        if !self.allows_snapshot() {
+            return None;
+        }
+        Some(self.job.as_ref()?.bind(self.phase == Phase::Paused))
+    }
+    pub fn tray_primary(&self) {
+        self.action(self.phase.tray_action());
     }
     pub fn previewing(&self) -> bool {
         self.phase == Phase::Preview
@@ -280,12 +376,11 @@ impl Recorder {
     fn full(&self) -> bool {
         self.opts.region == self.opts.screen
     }
-    unsafe fn position(&self, focus: bool) {
+    unsafe fn position(&mut self, focus: bool) {
         self.window.position(
             self.opts.region,
             self.monitor.work_area_px,
             self.monitor.scale_factor(),
-            self.small,
             focus,
         )
     }
@@ -331,7 +426,7 @@ impl Recorder {
             Err(e) => self.status = format!("可直接保存。{e}"),
         }
     }
-    fn selected(&self) -> Option<&PathBuf> {
+    fn selected(&self) -> Option<&storage::Published> {
         if self.marks.is_some() {
             self.selected_file.as_ref()
         } else {
@@ -340,13 +435,19 @@ impl Recorder {
     }
     fn copy(&mut self) {
         if let Some(path) = self.selected() {
-            self.status = match clipboard::copy_video_file(self.window.hwnd, path) {
+            let Some(_lock) = path.verified() else {
+                self.status = "成片已改变或被占用，请重新另存".into();
+                return;
+            };
+            let status = match clipboard::copy_video_file(self.window.hwnd, &path.path) {
                 Ok(()) => "视频文件已复制，可关闭预览后粘贴".into(),
                 Err(e) => format!("已保存，复制失败。{e}"),
             };
+            self.status = status;
+            self.status_until = now() + 4 * SECOND;
         }
     }
-    unsafe fn marker(&mut self, left: bool, at: Option<u16>) {
+    unsafe fn marker(&mut self, left: bool, at: Option<u32>) {
         if self.export.is_some() {
             return;
         }
@@ -358,7 +459,7 @@ impl Recorder {
             let mut range = self.marks.unwrap_or(clip::Range { start: 0, end: d });
             let t = at.map_or_else(
                 || (p.engine.GetCurrentTime() * SECOND as f64) as i64,
-                |v| v as i64 * d / 1000,
+                |v| (i128::from(v) * i128::from(d) / i128::from(TRACK)) as i64,
             );
             if left {
                 range.start = t.clamp(0, range.end - 1_000_000)
@@ -391,7 +492,12 @@ impl Recorder {
         let Some(src) = self.source.clone() else {
             return;
         };
-        if !choose && self.selected().is_some_and(|p| p.is_file()) {
+        if !choose
+            && self
+                .selected()
+                .and_then(storage::Published::verified)
+                .is_some()
+        {
             if copy {
                 self.copy()
             }
@@ -440,15 +546,15 @@ impl Recorder {
                 .join(name)
         };
         let (tx, receiver) = std::sync::mpsc::channel();
-        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let stop = cancel.clone();
+        let transfer = std::sync::Arc::new(storage::Transfer::default());
+        let stop = transfer.clone();
         if let Err(e) = std::thread::Builder::new()
             .name("LumiPin-SaveVideo".into())
             .spawn(move || {
                 let _ = tx.send(if let Some(section) = range {
                     clip::export(&src, &dest, section, gif, choose, &stop)
                 } else {
-                    storage::save(&src, &dest, choose)
+                    storage::save(&src, &dest, choose, &stop)
                 });
             })
         {
@@ -461,12 +567,14 @@ impl Recorder {
             close,
             clip: range.is_some(),
             gif: gif.is_some(),
-            cancel,
+            transfer,
         });
+        self.status_until = 0;
         self.status = "正在保存，请稍候…".into();
     }
     unsafe fn close(&mut self, cfg: &AppConfig) -> bool {
-        if self.export.is_some() {
+        if let Some(ex) = self.export.as_mut() {
+            ex.close = !ex.close;
             return false;
         }
         let hwnd = self.window.hwnd;
@@ -492,13 +600,18 @@ impl Recorder {
                 }
             }
             Phase::Preview => {
-                if self.saved.as_ref().is_none_or(|p| !p.is_file()) {
+                let delivery = self.saved.as_ref().and_then(storage::Published::verified);
+                if delivery.is_none() {
                     if let Some(p) = &self.player {
                         let _ = p.engine.Pause();
                     }
                     let answer = choice(
                         hwnd,
-                        "保存完整录屏原片吗？\n选择“否”会丢弃原片，选择“取消”返回预览。",
+                        if self.saved.is_some() {
+                            "已保存的文件发生变化、不可访问或被占用。重新保存完整原片吗？\n选择“否”会丢弃原片，选择“取消”返回预览。"
+                        } else {
+                            "保存完整录屏原片吗？\n选择“否”会丢弃原片，选择“取消”返回预览。"
+                        },
                         MB_YESNOCANCEL | MB_ICONQUESTION,
                     );
                     if answer == IDYES {
@@ -544,6 +657,10 @@ impl Recorder {
                     self.clock = (0, base);
                 }
                 Event::Sound(ok) => self.sound_ok = ok,
+                Event::DefaultInterval => tray.show_balloon(
+                    "录屏使用系统默认采集间隔",
+                    "当前系统无法调整采集间隔，实际帧率可能低于所选上限。",
+                ),
                 Event::Finishing => {
                     if !self.window.excluded {
                         self.position(false);
@@ -556,7 +673,7 @@ impl Recorder {
                     return true;
                 }
                 Event::Done(None) => return true,
-                Event::Done(Some((path, msg))) => {
+                Event::Done(Some((path, msg, _handoff))) => {
                     self.job.take();
                     if !msg.is_empty() {
                         tray.show_balloon("录屏已停止", &msg);
@@ -575,20 +692,28 @@ impl Recorder {
                     let (copy, close) = (export.copy, export.close);
                     let (is_clip, gif) = (export.clip, export.gif);
                     self.export = None;
-                    let bytes = std::fs::metadata(&path).map_or(0, |m| m.len());
-                    self.status =
-                        format!("已保存 {:.2} MB · {}", bytes as f64 / 1e6, path.display());
+                    self.status_until = now() + 4 * SECOND;
+                    let bytes = std::fs::metadata(&path.path).map_or(0, |m| m.len());
+                    self.status = format!(
+                        "已保存 {:.2} MB · {}",
+                        bytes as f64 / 1e6,
+                        path.path.display()
+                    );
                     if !gif {
                         if is_clip {
                             if self.saved.as_ref().is_some_and(|f| {
-                                f.as_os_str().eq_ignore_ascii_case(path.as_os_str())
+                                f.path
+                                    .as_os_str()
+                                    .eq_ignore_ascii_case(path.path.as_os_str())
                             }) {
                                 self.saved = None;
                             }
                             self.selected_file = Some(path)
                         } else {
                             if self.selected_file.as_ref().is_some_and(|f| {
-                                f.as_os_str().eq_ignore_ascii_case(path.as_os_str())
+                                f.path
+                                    .as_os_str()
+                                    .eq_ignore_ascii_case(path.path.as_os_str())
                             }) {
                                 self.selected_file = None;
                             }
@@ -603,7 +728,11 @@ impl Recorder {
                     }
                 }
                 Ok(Err(e)) => {
-                    self.status = if export.cancel.load(std::sync::atomic::Ordering::Acquire) {
+                    self.status = if export
+                        .transfer
+                        .cancelled
+                        .load(std::sync::atomic::Ordering::Acquire)
+                    {
                         "导出已取消，原片已保留".into()
                     } else {
                         format!("保存失败，原片已保留。{e}")
@@ -638,9 +767,15 @@ impl Recorder {
                 }
                 match a {
                     Primary => {
+                        self.window
+                            .ensure_visible(self.opts.size(), self.monitor.work_area_px);
                         let _ = SetForegroundWindow(hwnd);
                     }
+                    Interrupted => self
+                        .window
+                        .ensure_visible(self.opts.size(), self.monitor.work_area_px),
                     More => {
+                        self.window.hide_tip();
                         let _ = ui::more(hwnd);
                     }
                     Mark(left, at) => self.marker(left, at),
@@ -652,7 +787,9 @@ impl Recorder {
                     Gif(limit) => self.deliver(cfg, true, false, false, Some(limit)),
                     CancelExport => {
                         if let Some(ex) = &self.export {
-                            ex.cancel.store(true, std::sync::atomic::Ordering::Release);
+                            ex.transfer
+                                .cancelled
+                                .store(true, std::sync::atomic::Ordering::Release);
                             self.status = "正在取消导出…".into();
                         }
                     }
@@ -660,7 +797,7 @@ impl Recorder {
                     Folder => {
                         let dir = self
                             .selected()
-                            .and_then(|p| p.parent())
+                            .and_then(|p| p.path.parent())
                             .map(|p| p.to_owned())
                             .unwrap_or_else(|| resolve_default_save_dir(&cfg.last_save_dir));
                         if !dir.is_dir()
@@ -680,7 +817,11 @@ impl Recorder {
                     }
                     Drag => {
                         if let Some(path) = self.selected() {
-                            if let Err(e) = ui::drag(hwnd, path) {
+                            let Some(_lock) = path.verified() else {
+                                self.status = "成片已改变或被占用，请重新另存".into();
+                                continue;
+                            };
+                            if let Err(e) = ui::drag(hwnd, &path.path) {
                                 self.status = format!("拖放未完成 {e}");
                             }
                         }
@@ -737,7 +878,11 @@ impl Recorder {
                             match a {
                                 Play => p.toggle(),
                                 Skip(d) => p.seek(p.engine.GetCurrentTime() + d as f64),
-                                Seek(x) => p.seek(x as f64 * p.engine.GetDuration() / 1000.),
+                                Seek(x) => p.seek(x as f64 * p.engine.GetDuration() / TRACK as f64),
+                                Nudge(d) => {
+                                    let _ = p.engine.Pause();
+                                    p.seek(p.engine.GetCurrentTime() + d as f64 / 10.);
+                                }
                                 Speed => {
                                     let next = match p.engine.GetPlaybackRate() {
                                         1. => 1.5,
@@ -794,12 +939,31 @@ impl Recorder {
                         tray.show_balloon("录屏控制条已隐藏", "可使用托盘菜单或已注册的热键停止。");
                     }
                     self.phase = Phase::Starting;
+                    // 只抑制连按同一主操作。停止按钮、托盘和中断命令始终可用。
+                    self.ignore_primary_until = if a == Primary { now() + SECOND / 4 } else { 0 };
                     self.send(Command::Start(self.opts));
                 }
-                Primary | Stop if matches!(self.phase, Phase::Live | Phase::Paused) => {
+                Primary | Stop if self.phase.should_stop(a, self.ignore_primary_until, now()) => {
                     self.stop(false)
                 }
-                Primary if self.phase == Phase::Starting => self.stop(true),
+                ToggleSnapshotVisibility
+                    if self.phase == Phase::Setup || self.allows_snapshot() =>
+                {
+                    self.window.hide_tip();
+                    cfg.record_snapshot_visible = !cfg.record_snapshot_visible;
+                    if let Err(e) = save_config(paths, cfg) {
+                        tray.show_balloon("截图入画选项未保存", &e);
+                    }
+                }
+                Snapshot if self.allows_snapshot() => {
+                    self.window.hide_tip();
+                    let _ = PostMessageW(
+                        self.host,
+                        WM_HOTKEY,
+                        windows::Win32::Foundation::WPARAM(HOTKEY_ID_CAPTURE as usize),
+                        windows::Win32::Foundation::LPARAM(0),
+                    );
+                }
                 Pause if self.phase == Phase::Live => self.send(Command::Pause(now())),
                 Pause if self.phase == Phase::Paused => self.send(Command::Resume),
                 ToggleAudio if self.phase == Phase::Setup => self.opts.sound = !self.opts.sound,
@@ -807,21 +971,28 @@ impl Recorder {
                     if self.opts.sound && matches!(self.phase, Phase::Paused | Phase::Live) =>
                 {
                     self.muted = !self.muted;
-                    self.send(Command::Mute(self.muted));
+                    self.send(Command::Mute(now(), self.muted));
                 }
                 Codec if self.phase == Phase::Setup && self.hevc_supported => {
-                    self.opts.hevc = !self.opts.hevc
+                    if let Some(value) = self.window.pick(
+                        Codec,
+                        &[("H.264", 0), ("HEVC", 1)],
+                        u32::from(self.opts.hevc),
+                    ) {
+                        self.opts.hevc = value == 1;
+                    }
                 }
                 ToggleCursor if self.phase == Phase::Setup => self.opts.cursor = !self.opts.cursor,
                 Fps if self.phase == Phase::Setup => {
-                    self.opts.fps = match self.opts.fps {
-                        30 => 60,
-                        60 if self.hardware == Some(true)
-                            && source::high_refresh(self.opts.region) =>
-                        {
-                            120
-                        }
-                        _ => 30,
+                    let choices = [("30 fps", 30), ("60 fps", 60), ("120 fps", 120)];
+                    let count =
+                        if self.hardware == Some(true) && source::high_refresh(self.opts.region) {
+                            3
+                        } else {
+                            2
+                        };
+                    if let Some(rate) = self.window.pick(Fps, &choices[..count], self.opts.fps) {
+                        self.opts.fps = rate
                     }
                 }
                 Expand if self.small => {
@@ -840,166 +1011,158 @@ impl Recorder {
                 _ => {}
             }
         }
-        self.refresh();
+        self.refresh(cfg.record_snapshot_visible);
         false
     }
 
-    unsafe fn refresh(&self) {
-        use Action::*;
-        let mut v = ui::View::default();
+    unsafe fn refresh(&mut self, snapshot_visible: bool) {
+        use bar::{Mode, View};
         let (w, h) = self.opts.size();
-        let on = |b| if b { "开" } else { "关" };
+        let mut v = View {
+            snapshot_visible,
+            ..Default::default()
+        };
         let hw = match self.hardware {
-            Some(true) => "硬编",
+            Some(true) => "硬件编码",
             Some(false) => "兼容模式 30 fps",
-            None => "正在准备",
+            None => "正在准备编码器",
         };
         match self.phase {
             Phase::Setup => {
-                v.title = format!(
-                    "{} × {}   ·   {}   ·   固定区域，含经过的窗口和通知{}",
-                    w,
-                    h,
-                    hw,
-                    if self.opts.sound {
-                        "及默认输出设备声音"
-                    } else {
-                        ""
-                    }
-                );
-                v.buttons = vec![
-                    (Fps, format!("{} fps", self.opts.fps)),
-                    (ToggleCursor, format!("指针 {}", on(self.opts.cursor))),
-                    (ToggleAudio, format!("系统音 {}", on(self.opts.sound))),
-                    (Start, "开始录制".into()),
-                    (Close, "取消".into()),
-                ];
-                if self.hevc_supported {
-                    v.buttons.insert(
-                        1,
-                        (Codec, if self.opts.hevc { "HEVC" } else { "H.264" }.into()),
-                    );
-                }
+                v.title = format!("{w} × {h}");
+                v.detail = format!("{hw} · 固定区域，经过的窗口和通知都会入画");
+                v.mode = Mode::Setup {
+                    fps: self.opts.fps,
+                    hevc: self.hevc_supported.then_some(self.opts.hevc),
+                    cursor: self.opts.cursor,
+                    sound: self.opts.sound,
+                };
             }
-            Phase::Starting | Phase::Finishing => {
-                if self.phase == Phase::Starting {
-                    v.title = "正在准备录制，红点出现后开始计时".into();
-                    v.buttons.push((Close, "取消准备".into()));
-                } else {
-                    v.title = "录制已停止，正在生成 MP4…".into();
-                }
+            Phase::Starting => {
+                v.mode = Mode::Starting;
+                v.title = "正在准备录制…".into();
+                v.detail = "红点出现后开始计时".into();
+            }
+            Phase::Finishing => {
+                v.title = "正在生成 MP4…".into();
             }
             Phase::Live | Phase::Paused => {
-                let live = self.phase == Phase::Live;
-                let t = self.clock.1 + if live { now() - self.clock.0 } else { 0 };
+                let paused = self.phase == Phase::Paused;
+                let t = self.clock.1 + if paused { 0 } else { now() - self.clock.0 };
+                v.title = duration(t);
+                v.detail = format!(
+                    "{} · {w} × {h} · {hw} · {}",
+                    if paused { "已暂停" } else { "录制中" },
+                    if !self.opts.sound {
+                        "无声视频"
+                    } else if !self.sound_ok {
+                        "音频设备断开"
+                    } else if self.muted {
+                        "已静音"
+                    } else {
+                        "系统音已开启"
+                    }
+                );
+                v.mode = Mode::Live {
+                    paused,
+                    audio: self.opts.sound.then_some(!self.muted),
+                    disconnected: !self.sound_ok,
+                };
                 v.small = self.small;
                 v.compact = self.full();
-                v.title = format!("{} {}", if live { "●" } else { "Ⅱ" }, duration(t));
-                if !self.small {
-                    v.title += &format!("   ·   {w} × {h}   ·   {hw}");
-                    if self.opts.sound {
-                        v.buttons.push((
-                            ToggleAudio,
-                            if !self.sound_ok {
-                                "设备断开"
-                            } else if self.muted {
-                                "已静音"
-                            } else {
-                                "系统音 开"
-                            }
-                            .into(),
-                        ))
-                    }
-                    v.buttons
-                        .push((Pause, if live { "暂停" } else { "继续" }.into()));
-                }
-                v.buttons.push((Stop, "停止".into()));
-                if !self.small {
-                    v.buttons.push((Close, "丢弃…".into()));
-                }
             }
             Phase::Preview => {
                 v.video = Some((w, h));
-                let mut title = format!("{w} × {h}");
+                v.title = "正在载入视频…".into();
+                let (mut playing, mut speed, mut volume) = (None, 1., None);
                 if let Some(p) = &self.player {
                     let d = p.engine.GetDuration();
                     let t = p.engine.GetCurrentTime();
                     if d > 0. && d.is_finite() {
-                        v.progress = (t * 1000. / d).clamp(0., 1000.) as u16;
-                        title = format!(
-                            "{} / {}   ·   {title}",
-                            duration((t * SECOND as f64) as i64),
-                            duration((d * SECOND as f64).round() as i64)
-                        );
-                    } else {
-                        title = "正在载入视频…".into()
-                    }
-                    v.buttons.push((
-                        Play,
-                        if p.engine.IsPaused().as_bool() || p.engine.IsEnded().as_bool() {
-                            "播放"
-                        } else {
-                            "暂停"
-                        }
-                        .into(),
-                    ));
-                    v.buttons
-                        .push((Speed, format!("{}×", p.engine.GetPlaybackRate())));
-                    if p.engine.HasAudio().as_bool() {
-                        v.buttons
-                            .push((Volume, format!("音 {:.0}%", p.engine.GetVolume() * 100.)));
-                    }
-                }
-                v.title = if self.status.is_empty() {
-                    format!(
-                        "{title}   ·   滚轮缩放 · 0 适应 · 1 原大 · Alt 拖动查看 · 复制会保存文件"
-                    )
-                } else {
-                    self.status.clone()
-                };
-                v.buttons.extend([
-                    (More, "更多".into()),
-                    (
-                        Copy,
-                        if self.marks.is_some() {
-                            "复制段"
-                        } else {
-                            "复制"
-                        }
-                        .into(),
-                    ),
-                    (
-                        Save,
-                        if self.marks.is_some() {
-                            "存选段"
-                        } else {
-                            "另存为"
-                        }
-                        .into(),
-                    ),
-                    (Close, "关闭".into()),
-                ]);
-                if let (Some(r), Some(p)) = (self.marks, &self.player) {
-                    let d = (p.engine.GetDuration() * SECOND as f64) as i64;
-                    if d > 0 {
-                        v.marks = Some(((r.start * 1000 / d) as u16, (r.end * 1000 / d) as u16));
-                        if self.status.is_empty() {
+                        let pos =
+                            |secs: f64| ((secs / d).clamp(0., 1.) * TRACK as f64).round() as u32;
+                        v.progress = pos(t);
+                        let time = |s: f64| {
+                            let text = duration((s * SECOND as f64).round() as i64);
+                            if d < 3600. {
+                                text[3..].to_owned()
+                            } else {
+                                text
+                            }
+                        };
+                        v.title = format!("{} / {}", time(t), time(d));
+                        if p.engine.IsPaused().as_bool() {
                             v.title = format!(
-                                "选段 {:.2} – {:.2} 秒 · 拖动绿色端点 · R 清除 · {}",
-                                r.start as f64 / 1e7,
-                                r.end as f64 / 1e7,
-                                v.title
+                                "{}.{:01} / {}",
+                                time(t),
+                                (t * 10.).floor() as u64 % 10,
+                                time(d)
                             );
                         }
+                        if let Some(r) = self.marks {
+                            let ticks = (d * SECOND as f64) as i64;
+                            if ticks > 0 {
+                                v.marks = Some((
+                                    pos(r.start as f64 / SECOND as f64),
+                                    pos(r.end as f64 / SECOND as f64),
+                                ));
+                                v.title = format!(
+                                    "{:.2} – {:.2} s",
+                                    r.start as f64 / 1e7,
+                                    r.end as f64 / 1e7
+                                );
+                            }
+                        }
+                    }
+                    playing = Some(!p.engine.IsPaused().as_bool() && !p.engine.IsEnded().as_bool());
+                    speed = p.engine.GetPlaybackRate();
+                    if p.engine.HasAudio().as_bool() {
+                        volume = Some((p.engine.GetVolume() * 100.).round() as u8);
                     }
                 }
-                if self.selected().is_some() {
-                    v.buttons
-                        .insert(1.min(v.buttons.len()), (Drag, "拖出".into()));
+                v.detail = if v.marks.is_some() {
+                    "拖动端点 · Shift + ←/→ 微调后按 I/O · R 清除".into()
+                } else {
+                    format!("{w} × {h} · 滚轮缩放 · 0 适应 · 1 原大 · Alt 拖动查看")
+                };
+                if self.status_until > 0 && now() >= self.status_until {
+                    self.status.clear();
+                    self.status_until = 0;
                 }
-                if self.export.as_ref().is_some_and(|e| e.clip) {
-                    v.buttons = vec![(CancelExport, "取消导出".into())]
+                if !self.status.is_empty() {
+                    v.detail = self.status.clone();
+                    v.title = self
+                        .status
+                        .split(" · ")
+                        .next()
+                        .unwrap_or_default()
+                        .to_owned();
                 }
+                if let Some(ex) = &self.export {
+                    let progress = ex
+                        .transfer
+                        .percent
+                        .load(std::sync::atomic::Ordering::Relaxed);
+                    if !ex
+                        .transfer
+                        .cancelled
+                        .load(std::sync::atomic::Ordering::Acquire)
+                    {
+                        v.title = format!(
+                            "{} {progress}%{}",
+                            if ex.clip { "导出" } else { "保存" },
+                            if ex.close { " · 完成后关闭" } else { "" }
+                        );
+                    }
+                    v.detail = "Esc 切换完成后关闭 · 保存期间暂不可修改选段".into();
+                }
+                v.mode = Mode::Preview {
+                    playing,
+                    speed,
+                    volume,
+                    saved: self.selected().is_some(),
+                    exporting: self.export.is_some(),
+                };
             }
         }
         self.window.view(v);

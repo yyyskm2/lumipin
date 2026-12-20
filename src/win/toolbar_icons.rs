@@ -34,6 +34,14 @@ pub enum ToolbarIcon {
     Undo,
     Redo,
     Record,
+    Camera,
+    Pointer,
+    Speaker,
+    Muted,
+    Play,
+    Pause,
+    Stop,
+    DragFile,
     ScrollCapture,
     ExtractOcr,
     Translate,
@@ -438,6 +446,126 @@ pub unsafe fn draw_toolbar_icon(
                 ],
                 (false, false),
                 1.55,
+                &brush,
+                style,
+            );
+        }
+        ToolbarIcon::Camera => {
+            let points = [
+                (-8., -4.),
+                (-4., -4.),
+                (-2.5, -6.4),
+                (2.5, -6.4),
+                (4., -4.),
+                (8., -4.),
+                (8., 6.),
+                (-8., 6.),
+            ]
+            .map(|(x, y)| (cx + x, cy + y));
+            draw_poly(dc, factory, &points, (true, false), sw, &brush, style);
+            dc.DrawEllipse(
+                &D2D1_ELLIPSE {
+                    point: D2D_POINT_2F { x: cx, y: cy + 0.8 },
+                    radiusX: 3.,
+                    radiusY: 3.,
+                },
+                &brush,
+                sw,
+                style,
+            );
+        }
+        ToolbarIcon::Pointer => {
+            let points = [
+                (-6.5, -7.5),
+                (-2.2, 7.4),
+                (0.1, 2.6),
+                (5.1, 7.6),
+                (7.4, 5.3),
+                (2.4, 0.3),
+                (7.3, -1.9),
+            ]
+            .map(|(x, y)| (cx + x, cy + y));
+            draw_poly(dc, factory, &points, (true, false), sw, &brush, style);
+        }
+        ToolbarIcon::Play => {
+            draw_poly(
+                dc,
+                factory,
+                &[(cx - 4.7, cy - 7.), (cx + 6.6, cy), (cx - 4.7, cy + 7.)],
+                (true, true),
+                sw,
+                &brush,
+                style,
+            );
+        }
+        ToolbarIcon::Pause | ToolbarIcon::Stop => {
+            let bar = |l: f32, r: f32| {
+                dc.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: cx + l,
+                            right: cx + r,
+                            top: cy - 6.4,
+                            bottom: cy + 6.4,
+                        },
+                        radiusX: 1.6,
+                        radiusY: 1.6,
+                    },
+                    &brush,
+                )
+            };
+            if icon == ToolbarIcon::Pause {
+                bar(-5.3, -1.6);
+                bar(1.6, 5.3)
+            } else {
+                bar(-6.4, 6.4)
+            }
+        }
+        ToolbarIcon::Speaker | ToolbarIcon::Muted => {
+            let points = [
+                (-8., -2.7),
+                (-5., -2.7),
+                (-0.6, -6.5),
+                (-0.6, 6.5),
+                (-5., 2.7),
+                (-8., 2.7),
+            ]
+            .map(|(x, y)| (cx + x, cy + y));
+            draw_poly(dc, factory, &points, (true, false), sw, &brush, style);
+            let stroke =
+                |pts: &[(f32, f32)]| draw_poly(dc, factory, pts, (false, false), sw, &brush, style);
+            if icon == ToolbarIcon::Muted {
+                stroke(&[(cx + 3., cy - 2.5), (cx + 8., cy + 2.5)]);
+                stroke(&[(cx + 3., cy + 2.5), (cx + 8., cy - 2.5)]);
+            } else {
+                for radius in [4.3_f32, 7.8] {
+                    let arc = [-0.78_f32, -0.52, -0.26, 0., 0.26, 0.52, 0.78]
+                        .map(|a| (cx + radius * a.cos(), cy + radius * a.sin()));
+                    stroke(&arc);
+                }
+            }
+        }
+        ToolbarIcon::DragFile => {
+            let page = [
+                (cx - 0.5, cy + 7.),
+                (cx - 6., cy + 7.),
+                (cx - 6., cy - 7.),
+                (cx + 1., cy - 7.),
+                (cx + 5., cy - 3.),
+                (cx + 5., cy - 1.),
+            ];
+            draw_poly(dc, factory, &page, (false, false), sw, &brush, style);
+            draw_poly(
+                dc,
+                factory,
+                &[
+                    (cx + 1., cy + 1.),
+                    (cx + 8., cy + 3.6),
+                    (cx + 5., cy + 4.6),
+                    (cx + 3.6, cy + 8.),
+                ],
+                (true, true),
+                sw,
                 &brush,
                 style,
             );

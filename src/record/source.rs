@@ -211,6 +211,7 @@ pub(super) struct Source {
     arrival: EventRegistrationToken,
     closed: EventRegistrationToken,
     gone: Arc<AtomicBool>,
+    pub default_interval: bool,
 }
 impl Source {
     pub unsafe fn prepare(
@@ -303,19 +304,23 @@ impl Source {
             arrival,
             closed,
             gone,
+            default_interval: false,
         };
         Ok(source)
     }
     /// 只在用户明确确认或继续时启动，准备期间不读取任何帧。
-    pub fn start(self, opts: &Options) -> Result<Self> {
+    pub fn start(mut self, opts: &Options) -> Result<Self> {
         if self.gone.load(Ordering::Acquire) {
             return Err(Error::new(E_FAIL, "屏幕已断开，请重新选择"));
         }
         self.session.SetIsCursorCaptureEnabled(opts.cursor)?;
-        if opts.fps == 120 {
-            let _ = self
+        // 144 Hz 等屏幕使用系统默认间隔可能每三次刷新才送一帧（48 fps）。
+        // 高刷屏上交由媒体时钟限帧，旧版 WGC 不支持设置时沿用系统间隔。
+        if opts.fps == 120 || (opts.fps == 60 && high_refresh(opts.region)) {
+            self.default_interval = self
                 .session
-                .SetMinUpdateInterval(windows::Foundation::TimeSpan { Duration: 0 });
+                .SetMinUpdateInterval(windows::Foundation::TimeSpan { Duration: 0 })
+                .is_err();
         }
         self.session.StartCapture()?;
         Ok(self)

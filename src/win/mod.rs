@@ -40,6 +40,7 @@ pub mod overlay;
 pub mod scroll_ui;
 pub mod settings_dialog;
 pub mod text_input;
+pub(crate) mod toolbar;
 pub mod toolbar_icons;
 pub mod tray;
 

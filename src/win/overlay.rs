@@ -35,7 +35,8 @@ use crate::win::clipboard::{
 use crate::win::gpu::{rgba, SharedGpu, WindowRenderSurface};
 use crate::win::jobs::{Generation, OCR, TRANSLATE};
 use crate::win::text_input::{MultilineTextInput, TextEditAction};
-use crate::win::toolbar_icons::{draw_grip_dots, draw_toolbar_icon, ToolbarIcon};
+use crate::win::toolbar::{self, draw_dark_tooltip, draw_icon_toolbar_button, draw_lumina_panel};
+use crate::win::toolbar_icons::{draw_grip_dots, ToolbarIcon};
 use crate::win::{to_wide_null, WM_APP_OCR_READY, WM_APP_TRANSLATE_READY, WM_APP_UIA_HIT};
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
@@ -82,6 +83,9 @@ const OVERLAY_WINDOW_CLASS: &str = "LumiPin_CaptureOverlayClass";
 
 /// 截屏会话结束后的语义产出。
 pub enum OverlayOutcome {
+    RecordingControl {
+        pause: bool,
+    },
     Cancelled,
     CopiedImage {
         last_selection: RectPx,
@@ -267,6 +271,7 @@ struct OverlayRuntime<'a> {
     qr_codes: Vec<QrDetection>,
     quick_translate: bool,
     record_mode: bool,
+    during_recording: bool,
     translate_mode_active: bool,
     show_translated: bool,
     overlay_layouts: Vec<OverlayBlockLayout>,
@@ -440,6 +445,7 @@ fn prepare_overlay<'a>(
         qr_codes: Vec::new(),
         quick_translate: false,
         record_mode: false,
+        during_recording: false,
         translate_mode_active: false,
         show_translated: false,
         overlay_layouts: Vec::new(),
@@ -463,15 +469,36 @@ fn prepare_overlay<'a>(
     Ok(rt)
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub enum OverlayMode {
+    Screenshot,
+    Translate,
+    Record,
+    DuringRecording,
+}
+
+fn recording_control(msg: &MSG) -> Option<OverlayOutcome> {
+    use crate::win::hotkey::{HOTKEY_ID_PAUSE, HOTKEY_ID_RECORD};
+    if msg.message != windows::Win32::UI::WindowsAndMessaging::WM_HOTKEY {
+        return None;
+    }
+    match msg.wParam.0 as i32 {
+        HOTKEY_ID_RECORD => Some(OverlayOutcome::RecordingControl { pause: false }),
+        HOTKEY_ID_PAUSE => Some(OverlayOutcome::RecordingControl { pause: true }),
+        _ => None,
+    }
+}
+
 pub fn run_capture_overlay(
     gpu: &SharedGpu,
     cfg: &AppConfig,
     snapshot: DesktopSnapshot,
     window_rects: Vec<WindowRect>,
     recent_selections: Vec<RectPx>,
-    quick_translate: bool,
-    record_mode: bool,
+    mode: OverlayMode,
 ) -> Result<OverlayOutcome, String> {
+    let quick_translate = mode == OverlayMode::Translate;
+    let record_mode = mode == OverlayMode::Record;
     let mut rt = match prepare_overlay(gpu, cfg, snapshot, window_rects, recent_selections) {
         Ok(rt) => rt,
         Err(e) => {
@@ -481,6 +508,20 @@ pub fn run_capture_overlay(
     };
     rt.quick_translate = quick_translate;
     rt.record_mode = record_mode;
+    rt.during_recording = mode == OverlayMode::DuringRecording;
+    // 演示模式沿用普通截图的完整合成画面，画笔预览、箭头和工具条一起入画。
+    if rt.during_recording && !cfg.record_snapshot_visible {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE,
+        };
+        // 全部遮罩都必须先排除，再显示第一块屏幕，避免首帧或副屏被录入。
+        for window in &rt.windows {
+            unsafe { SetWindowDisplayAffinity(window.hwnd, WDA_EXCLUDEFROMCAPTURE) }.map_err(
+                |_| "无法从视频中排除截图遮罩，已取消本次截图。请停止录制后重试。".to_string(),
+            )?;
+        }
+        rt.status_toast = Some("截图界面不入画 · 录制状态不变 · Esc 返回".into());
+    }
     if record_mode {
         rt.status_toast =
             Some("录屏 · 选择单屏范围，按 Enter 或点击摄像机确认 · Ctrl+A 全屏".into());
@@ -528,6 +569,9 @@ pub fn run_capture_overlay(
                     }
                 }
                 OVERLAY_IN_MODAL.with(|f| f.set(false));
+                if rt.during_recording && crate::record::interrupted() {
+                    break;
+                }
                 if CLOSE_PENDING.with(|f| f.replace(false)) {
                     rt.done = true;
                 }
@@ -552,8 +596,19 @@ pub fn run_capture_overlay(
                 }
                 break;
             }
+            if rt.during_recording {
+                if let Some(control) = recording_control(&msg) {
+                    if !crate::record::snapshot_hotkey(msg.wParam.0 as i32) {
+                        rt.outcome = control;
+                    }
+                    break;
+                }
+            }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
+            if rt.during_recording && crate::record::interrupted() {
+                break;
+            }
             OVERLAY_PTR.with(|p| *p.borrow_mut() = std::ptr::null_mut());
         }
     }
@@ -564,7 +619,11 @@ pub fn run_capture_overlay(
     drop(rt.snapshot);
     drop(rt.cached_mosaiced_sel);
     drop(rt.live_solid);
-    gpu.trim_memory();
+    if rt.during_recording {
+        gpu.trim_graphics();
+    } else {
+        gpu.trim_memory();
+    }
 
     if let Some(e) = rt.render_error {
         return Err(e);
@@ -1352,6 +1411,11 @@ impl<'a> OverlayRuntime<'a> {
                 } else {
                     self.active_tool = Some(tool);
                 }
+                self.repaint_all();
+            }
+            ToolbarBtn::Record | ToolbarBtn::ScrollCapture if self.during_recording => {
+                self.status_toast =
+                    Some("正在录屏，可普通截图。结束录屏后再使用长截图或新建录屏。".into());
                 self.repaint_all();
             }
             ToolbarBtn::Record => {
@@ -2465,13 +2529,13 @@ unsafe fn draw_toolbar_and_subbars(
         BarSlot::Btn(ToolbarBtn::MoreMenu, ToolbarIcon::More, false),
     ];
 
-    let btn_w = 32.0_f32;
-    let btn_h = 32.0_f32;
-    let sep_w = 10.0_f32;
-    let pad_l = 18.0_f32; // 预留左侧 2×3 抓握点呼吸空间
-    let pad_r = 7.0_f32;
-    let pad_y = 4.5_f32;
-    let gap = 2.0_f32;
+    let btn_w = toolbar::BUTTON;
+    let btn_h = toolbar::BUTTON;
+    let sep_w = toolbar::SEPARATOR;
+    let pad_l = toolbar::LEFT; // 预留左侧 2×3 抓握点呼吸空间
+    let pad_r = toolbar::RIGHT;
+    let pad_y = toolbar::PAD_Y;
+    let gap = toolbar::GAP;
 
     let mut total_w_dip = pad_l + pad_r;
     for (i, slot) in slots.iter().enumerate() {
@@ -2961,66 +3025,6 @@ unsafe fn draw_toolbar_and_subbars(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-unsafe fn draw_icon_toolbar_button(
-    dc: &windows::Win32::Graphics::Direct2D::ID2D1DeviceContext,
-    d2d_factory: &windows::Win32::Graphics::Direct2D::ID2D1Factory1,
-    dwrite: &windows::Win32::Graphics::DirectWrite::IDWriteFactory,
-    rc: RectDip,
-    icon: ToolbarIcon,
-    active: bool,
-    hovered: bool,
-    primary_accent: bool,
-    enabled: bool,
-) {
-    let rr = D2D1_ROUNDED_RECT {
-        rect: D2D_RECT_F {
-            left: rc.left,
-            top: rc.top,
-            right: rc.right,
-            bottom: rc.bottom,
-        },
-        radiusX: 7.0,
-        radiusY: 7.0,
-    };
-    if primary_accent {
-        let fill = if hovered {
-            rgba(29, 78, 216, 0.98)
-        } else {
-            rgba(37, 99, 235, 0.95)
-        };
-        if let Ok(b) = dc.CreateSolidColorBrush(&fill, None) {
-            dc.FillRoundedRectangle(&rr, &b);
-        }
-    } else if active {
-        let fill = rgba(37, 99, 235, 0.14);
-        let bd = rgba(37, 99, 235, 0.42);
-        if let (Ok(fb), Ok(bb)) = (
-            dc.CreateSolidColorBrush(&fill, None),
-            dc.CreateSolidColorBrush(&bd, None),
-        ) {
-            dc.FillRoundedRectangle(&rr, &fb);
-            dc.DrawRoundedRectangle(&rr, &bb, 1.0, None);
-        }
-    } else if hovered {
-        let fill = rgba(15, 23, 42, 0.075);
-        if let Ok(fb) = dc.CreateSolidColorBrush(&fill, None) {
-            dc.FillRoundedRectangle(&rr, &fb);
-        }
-    }
-
-    let ink = if primary_accent {
-        rgba(255, 255, 255, 1.0)
-    } else if !enabled {
-        rgba(100, 116, 139, 0.38)
-    } else if active {
-        rgba(37, 99, 235, 1.0)
-    } else {
-        rgba(30, 41, 59, 0.92)
-    };
-    draw_toolbar_icon(dc, d2d_factory, dwrite, icon, rc, ink, primary_accent);
-}
-
 unsafe fn draw_size_dot_button(
     dc: &windows::Win32::Graphics::Direct2D::ID2D1DeviceContext,
     rc: RectDip,
@@ -3100,100 +3104,6 @@ unsafe fn draw_subbar_hint(
                 DWRITE_MEASURING_MODE_NATURAL,
             );
         }
-    }
-}
-
-unsafe fn draw_dark_tooltip(
-    dc: &windows::Win32::Graphics::Direct2D::ID2D1DeviceContext,
-    dwrite: &windows::Win32::Graphics::DirectWrite::IDWriteFactory,
-    rc: RectDip,
-    text: &str,
-) {
-    let bg = rgba(15, 23, 42, 0.88);
-    let fg = rgba(255, 255, 255, 0.96);
-    if let (Ok(bg_b), Ok(fg_b)) = (
-        dc.CreateSolidColorBrush(&bg, None),
-        dc.CreateSolidColorBrush(&fg, None),
-    ) {
-        let rr = D2D1_ROUNDED_RECT {
-            rect: D2D_RECT_F {
-                left: rc.left,
-                top: rc.top,
-                right: rc.right,
-                bottom: rc.bottom,
-            },
-            radiusX: 6.0,
-            radiusY: 6.0,
-        };
-        dc.FillRoundedRectangle(&rr, &bg_b);
-        let fam = to_wide_null("Microsoft YaHei UI");
-        let loc = to_wide_null("zh-CN");
-        if let Ok(fmt) = dwrite.CreateTextFormat(
-            PCWSTR(fam.as_ptr()),
-            None,
-            DWRITE_FONT_WEIGHT_NORMAL,
-            DWRITE_FONT_STYLE_NORMAL,
-            DWRITE_FONT_STRETCH_NORMAL,
-            11.0,
-            PCWSTR(loc.as_ptr()),
-        ) {
-            let _ = fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-            let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-            let wide: Vec<u16> = text.encode_utf16().collect();
-            dc.DrawText(
-                &wide,
-                &fmt,
-                &D2D_RECT_F {
-                    left: rc.left + 6.0,
-                    top: rc.top,
-                    right: rc.right - 6.0,
-                    bottom: rc.bottom,
-                },
-                &fg_b,
-                D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                DWRITE_MEASURING_MODE_NATURAL,
-            );
-        }
-    }
-}
-
-unsafe fn draw_lumina_panel(
-    dc: &windows::Win32::Graphics::Direct2D::ID2D1DeviceContext,
-    rect: RectDip,
-    radius: f32,
-) {
-    // 沿用 Lumina 通透浅色磨砂底雾 + 柔白内高光细边 + 细腻投影感外描边
-    let bg = rgba(255, 255, 255, 0.88);
-    let bd = rgba(15, 23, 42, 0.14);
-    let inner = rgba(255, 255, 255, 0.92);
-    if let (Ok(bg_b), Ok(bd_b), Ok(in_b)) = (
-        dc.CreateSolidColorBrush(&bg, None),
-        dc.CreateSolidColorBrush(&bd, None),
-        dc.CreateSolidColorBrush(&inner, None),
-    ) {
-        let rr = D2D1_ROUNDED_RECT {
-            rect: D2D_RECT_F {
-                left: rect.left,
-                top: rect.top,
-                right: rect.right,
-                bottom: rect.bottom,
-            },
-            radiusX: radius,
-            radiusY: radius,
-        };
-        dc.FillRoundedRectangle(&rr, &bg_b);
-        dc.DrawRoundedRectangle(&rr, &bd_b, 1.0, None);
-        let rr_in = D2D1_ROUNDED_RECT {
-            rect: D2D_RECT_F {
-                left: rect.left + 1.0,
-                top: rect.top + 1.0,
-                right: rect.right - 1.0,
-                bottom: rect.bottom - 1.0,
-            },
-            radiusX: (radius - 1.0).max(1.0),
-            radiusY: (radius - 1.0).max(1.0),
-        };
-        dc.DrawRoundedRectangle(&rr_in, &in_b, 0.8, None);
     }
 }
 
@@ -4271,6 +4181,31 @@ unsafe extern "system" fn overlay_wnd_proc(
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
 }
+#[test]
+fn recording_hotkeys_only_interrupt_active_snapshot() {
+    use crate::win::hotkey::{HOTKEY_ID_CAPTURE, HOTKEY_ID_PAUSE, HOTKEY_ID_RECORD};
+    use windows::Win32::UI::WindowsAndMessaging::WM_HOTKEY;
+    let mut msg = MSG {
+        message: WM_HOTKEY,
+        wParam: WPARAM(HOTKEY_ID_RECORD as usize),
+        ..Default::default()
+    };
+    assert!(matches!(
+        recording_control(&msg),
+        Some(OverlayOutcome::RecordingControl { pause: false })
+    ));
+    msg.wParam = WPARAM(HOTKEY_ID_PAUSE as usize);
+    assert!(matches!(
+        recording_control(&msg),
+        Some(OverlayOutcome::RecordingControl { pause: true })
+    ));
+    msg.wParam = WPARAM(HOTKEY_ID_CAPTURE as usize);
+    assert!(recording_control(&msg).is_none());
+    msg.message = 0;
+    msg.wParam = WPARAM(HOTKEY_ID_RECORD as usize);
+    assert!(recording_control(&msg).is_none());
+}
+
 #[test]
 #[ignore = "使用隐藏的 Win32 截图窗口和合成图像"]
 fn native_overlay_grip_and_cancellation() {

@@ -18,7 +18,7 @@ use lumipin::win::hotkey::{
     unregister_global_hotkey, HOTKEY_ID_CAPTURE, HOTKEY_ID_PAUSE, HOTKEY_ID_PIN, HOTKEY_ID_RECORD,
     HOTKEY_ID_TOGGLE_PINS, HOTKEY_ID_TRANSLATE,
 };
-use lumipin::win::overlay::{run_capture_overlay, OverlayOutcome};
+use lumipin::win::overlay::{run_capture_overlay, OverlayMode, OverlayOutcome};
 use lumipin::win::scroll_ui::{run_scroll_capture_session, ScrollSessionResult};
 use lumipin::win::settings_dialog::{show_settings_dialog, SettingsDialogOutcome};
 use lumipin::win::tray::{create_app_icon, show_tray_menu, TrayAction, TrayIcon};
@@ -201,13 +201,9 @@ impl AppHost {
         if self.exiting {
             return;
         }
-        if let Some(rec) = &self.recorder {
+        if let Some(rec) = &mut self.recorder {
             self.exit_after_recording = true;
-            rec.action(if rec.previewing() {
-                RecordAction::Close
-            } else {
-                RecordAction::Interrupted
-            });
+            rec.request_exit();
             return;
         }
         self.exiting = true;
@@ -426,14 +422,9 @@ impl AppHost {
     fn update_recorder(&mut self) {
         if let Some(rec) = self.recorder.as_mut() {
             let was_preview = rec.previewing();
-            let was_saving = rec.saving();
             let done = rec.pump(&mut self.config, &self.paths, &self.tray);
-            if rec.previewing()
-                && self.exit_after_recording
-                && !rec.saving()
-                && (!was_preview || was_saving)
-            {
-                rec.action(RecordAction::Close);
+            if !done && rec.previewing() && self.exit_after_recording && !was_preview {
+                rec.request_exit();
             } else if was_preview && !done && !rec.saving() {
                 self.exit_after_recording = false;
             }
@@ -450,11 +441,21 @@ impl AppHost {
         }
     }
     fn start_capture(&mut self, quick_translate: bool, record_mode: bool) {
-        if self.recorder.as_ref().is_some_and(|r| !r.previewing()) {
-            self.tray
-                .show_balloon("正在录屏", "请先结束录屏，再打开截图或翻译。");
-            return;
-        }
+        let mode = match self.recorder.as_ref() {
+            Some(r) if r.allows_snapshot() && !quick_translate && !record_mode => {
+                OverlayMode::DuringRecording
+            }
+            Some(r) if !r.previewing() => {
+                self.tray.show_balloon(
+                    "录屏会话进行中",
+                    "录制或暂停时可使用普通截图。快速翻译请在结束录屏后使用。",
+                );
+                return;
+            }
+            _ if record_mode => OverlayMode::Record,
+            _ if quick_translate => OverlayMode::Translate,
+            _ => OverlayMode::Screenshot,
+        };
         if self.capturing || self.settings_open {
             return;
         }
@@ -478,19 +479,29 @@ impl AppHost {
         let win_rects = collect_visible_window_rects(&exclude);
         let cfg_snapshot = self.config.clone();
         let gpu_ref = self.gpu.as_ref().unwrap();
+        let controls = self.recorder.as_ref().and_then(Recorder::snapshot_controls);
         let outcome = run_capture_overlay(
             gpu_ref,
             &cfg_snapshot,
             snap,
             win_rects,
             self.recent_selections.clone(),
-            quick_translate,
-            record_mode,
+            mode,
         );
+        drop(controls);
         self.capturing = false;
 
         match outcome {
             Ok(OverlayOutcome::Cancelled) => {}
+            Ok(OverlayOutcome::RecordingControl { pause }) => {
+                if let Some(rec) = &self.recorder {
+                    rec.action(if pause {
+                        RecordAction::Pause
+                    } else {
+                        RecordAction::Stop
+                    });
+                }
+            }
             Ok(OverlayOutcome::CopiedImage { last_selection }) => {
                 self.push_recent_selection(last_selection);
             }
@@ -551,8 +562,7 @@ impl AppHost {
                     self.tray
                         .show_balloon("请先处理上段录屏", "保存或关闭预览后再录制。");
                 } else if let Some(gpu) = &self.gpu {
-                    match Recorder::new(self.hwnd, gpu.d3d_device.clone(), region_px, &self.config)
-                    {
+                    match Recorder::new(self.hwnd, gpu, region_px, &self.config) {
                         Ok(rec) => {
                             self.push_recent_selection(region_px);
                             self.recorder = Some(rec)
@@ -606,7 +616,8 @@ impl AppHost {
             }
             Err(e) => {
                 self.tray.show_balloon("截屏异常", &e);
-                if self.gpu.as_ref().is_some_and(SharedGpu::device_lost) {
+                if self.recorder.is_none() && self.gpu.as_ref().is_some_and(SharedGpu::device_lost)
+                {
                     self.repair_graphics();
                 }
             }
@@ -770,18 +781,37 @@ impl AppHost {
 
     fn handle_tray_action(&mut self, action: TrayAction) {
         match action {
-            TrayAction::Record => self.record(),
+            TrayAction::Record => match &self.recorder {
+                Some(rec) => rec.tray_primary(),
+                None => self.record(),
+            },
             TrayAction::PauseRecording => self.pause_record(),
+            TrayAction::ManageRecordings => {
+                if self.recorder.is_none() {
+                    let hwnd = self.hwnd;
+                    match lumipin::record::manage_pending(hwnd) {
+                        Ok(Some(path)) => match self
+                            .ensure_gpu()
+                            .and_then(|gpu| Recorder::recover(hwnd, gpu, path))
+                        {
+                            Ok(rec) => self.recorder = Some(rec),
+                            Err(e) => self.tray.show_balloon("无法恢复录屏", &e),
+                        },
+                        Ok(None) => {}
+                        Err(e) => self.tray.show_balloon("暂存录屏", &e),
+                    }
+                }
+            }
             TrayAction::RecoverRecording => {
                 if self.recorder.is_none() {
                     let hwnd = self.hwnd;
-                    let dev = match self.ensure_gpu() {
-                        Ok(g) => g.d3d_device.clone(),
+                    let gpu = match self.ensure_gpu() {
+                        Ok(g) => g,
                         Err(e) => return self.tray.show_balloon("无法恢复录屏", &e),
                     };
                     let mut error = None;
                     for path in lumipin::record::pending() {
-                        match Recorder::recover(hwnd, dev.clone(), path) {
+                        match Recorder::recover(hwnd, gpu, path) {
                             Ok(r) => {
                                 self.recorder = Some(r);
                                 break;
@@ -863,6 +893,9 @@ unsafe extern "system" fn host_wnd_proc(
             LRESULT(0)
         }
         WM_HOTKEY => {
+            if lumipin::record::snapshot_hotkey(wparam.0 as i32) {
+                return LRESULT(0);
+            }
             match wparam.0 as i32 {
                 HOTKEY_ID_RECORD => push_host_cmd(hwnd, HostCommand::Record),
                 HOTKEY_ID_PAUSE => push_host_cmd(hwnd, HostCommand::PauseRecord),

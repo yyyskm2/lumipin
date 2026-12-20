@@ -43,6 +43,7 @@ use windows::Win32::System::ProcessStatus::K32EmptyWorkingSet;
 use windows::Win32::System::Threading::GetCurrentProcess;
 
 /// 单进程内全部窗口共享的一套 GPU 与排版设备上下文。
+#[derive(Clone)]
 pub struct SharedGpu {
     pub d3d_device: ID3D11Device,
     pub dxgi_device: IDXGIDevice,
@@ -259,11 +260,15 @@ impl SharedGpu {
     }
     /// 修剪 DXGI 显存缓存与进程工作集，促使其回落至温态低占用基线。
     pub fn trim_memory(&self) {
+        self.trim_graphics();
+        trim_working_set_only();
+    }
+    /// 活动录屏仍在使用编码与音频缓冲，退出截图时只修剪图形缓存。
+    pub fn trim_graphics(&self) {
         unsafe {
             if let Ok(dxgi3) = self.dxgi_device.cast::<IDXGIDevice3>() {
                 dxgi3.Trim();
             }
-            let _ = K32EmptyWorkingSet(GetCurrentProcess());
         }
     }
 

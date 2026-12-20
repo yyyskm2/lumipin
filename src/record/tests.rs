@@ -70,6 +70,19 @@ fn native_hdr_conversion() {
 }
 
 #[test]
+fn repeat_start_is_ignored_but_explicit_stop_and_cancel_work() {
+    let until = SECOND / 4;
+    assert_eq!(Phase::Setup.tray_action(), Action::Primary);
+    assert_eq!(Phase::Starting.tray_action(), Action::Close);
+    assert!(!Phase::Starting.should_stop(Action::Primary, until, SECOND));
+    for phase in [Phase::Live, Phase::Paused] {
+        assert!(!phase.should_stop(Action::Primary, until, until - 1));
+        assert!(phase.should_stop(Action::Primary, until, until));
+        assert!(phase.should_stop(phase.tray_action(), until, 0));
+        assert!(phase.should_stop(Action::Stop, until, 0));
+    }
+}
+#[test]
 fn fit_is_physical_and_bounded() {
     let work = RectPx::new(0, 0, 1920, 1040);
     assert_eq!(fit(800., 450., work, 82), 1.);
@@ -156,7 +169,9 @@ fn native_screen_roundtrip() {
         let mut step = 0;
         let mut step_at = Instant::now();
         let mut samples = 0;
-        let file = loop {
+        let mut checked = [false; 2];
+        let mut pause_time = 0;
+        let (file, _handoff) = loop {
             let mut message = MSG::default();
             while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
                 let _ = TranslateMessage(&message);
@@ -204,17 +219,88 @@ fn native_screen_roundtrip() {
                     }
                     Event::Paused(t) => {
                         assert!(t > SECOND / 3);
+                        pause_time = t;
                         step = 3;
                         step_at = Instant::now();
                     }
-                    Event::Done(Some((p, warning))) => {
+                    Event::Done(Some((p, warning, handoff))) => {
                         let temp = Temp(p);
                         assert!(warning.is_empty(), "{warning}");
-                        break temp;
+                        break (temp, handoff);
                     }
                     Event::Error(e) => panic!("采集失败：{e}"),
                     _ => {}
                 }
+            }
+            let visible = step == 5;
+            if (step == 2 || visible)
+                && !checked[visible as usize]
+                && step_at.elapsed() > Duration::from_millis(120)
+            {
+                use crate::win::overlay::{run_capture_overlay, OverlayMode, OverlayOutcome};
+                let mon = MonitorInfo {
+                    bounds_px: r,
+                    work_area_px: r,
+                    ..monitor
+                };
+                let snap = crate::capture::DesktopSnapshot {
+                    desktop: crate::coords::VirtualDesktop::from_monitors(vec![mon]),
+                    image: clipboard::BgraImage::new_solid(640, 360, 0, 0, 0, 255),
+                };
+                let thread = windows::Win32::System::Threading::GetCurrentThreadId();
+                let timer = std::thread::spawn(move || {
+                    // 只给本测试线程的合成截图窗口发送操作，不操作真实鼠标或其他应用。
+                    std::thread::sleep(Duration::from_millis(90));
+                    let overlay =
+                        FindWindowW(w!("LumiPin_CaptureOverlayClass"), w!("LumiPin Overlay")).ok();
+                    if let Some(hwnd) =
+                        overlay.filter(|&h| GetWindowThreadProcessId(h, None) == thread)
+                    {
+                        let drag = |x, y, end_x, end_y| {
+                            for (msg, a, b) in [
+                                (WM_LBUTTONDOWN, x, y),
+                                (WM_MOUSEMOVE, end_x, end_y),
+                                (WM_LBUTTONUP, end_x, end_y),
+                            ] {
+                                let _ = PostMessageW(
+                                    hwnd,
+                                    msg,
+                                    WPARAM(0),
+                                    LPARAM((a | (b << 16)) as isize),
+                                );
+                            }
+                        };
+                        drag(40, 35, 595, 270);
+                        let _ = PostMessageW(hwnd, WM_KEYDOWN, WPARAM(b'3' as usize), LPARAM(0));
+                        drag(150, 150, 490, 150);
+                    }
+                    std::thread::sleep(Duration::from_millis(185));
+                    PostThreadMessageW(
+                        thread,
+                        WM_HOTKEY,
+                        WPARAM(HOTKEY_ID_PAUSE as usize),
+                        LPARAM(0),
+                    )
+                    .unwrap();
+                });
+                let outcome = run_capture_overlay(
+                    &gpu,
+                    &AppConfig {
+                        record_snapshot_visible: visible,
+                        ..Default::default()
+                    },
+                    snap,
+                    vec![],
+                    vec![],
+                    OverlayMode::DuringRecording,
+                )
+                .unwrap();
+                timer.join().unwrap();
+                assert!(matches!(
+                    outcome,
+                    OverlayOutcome::RecordingControl { pause: true }
+                ));
+                checked[visible as usize] = true;
             }
             if step == 2 && step_at.elapsed() > Duration::from_millis(650) {
                 job.send(Command::Pause(now()));
@@ -233,7 +319,8 @@ fn native_screen_roundtrip() {
             std::thread::sleep(Duration::from_millis(14));
         };
         drop(win);
-        let mut view = ui::Window::new().unwrap();
+        assert_eq!(checked, [true, true]);
+        let mut view = ui::Window::new(&gpu).unwrap();
         view.video().unwrap();
         view.zoom(opts.size(), 3, monitor.work_area_px);
         let (w, h) = view.resize_child();
@@ -264,6 +351,64 @@ fn native_screen_roundtrip() {
                 view.hide_controls(false);
                 p.engine.Pause().unwrap();
                 p.seek(0.5);
+                // 同一段 MP4 先隐藏再显示同一黑色截图，检查两种模式和退出后的恢复效果。
+                use windows::Win32::Media::MediaFoundation::*;
+                let reader = MFCreateSourceReaderFromURL(
+                    &windows::core::HSTRING::from(file.0.as_os_str()),
+                    None,
+                )
+                .unwrap();
+                let stream = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
+                let ty = MFCreateMediaType().unwrap();
+                ty.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).unwrap();
+                ty.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12).unwrap();
+                reader.SetCurrentMediaType(stream, None, &ty).unwrap();
+                let mut count = 0;
+                let mut captured = false;
+                let mut arrow = false;
+                let mut restored = false;
+                let mut hidden_frames = 0;
+                for _ in 0..180 {
+                    let (mut flags, mut s) = (0, None);
+                    reader
+                        .ReadSample(stream, 0, None, Some(&mut flags), None, Some(&mut s))
+                        .unwrap();
+                    if let Some(s) = s {
+                        let b = s.ConvertToContiguousBuffer().unwrap();
+                        let mut pixels = std::ptr::null_mut();
+                        b.Lock(&mut pixels, None, None).unwrap();
+                        let y = *pixels.add(640 * 17 + 20);
+                        // 在选择区域外取样，避开下方工具条。箭头位置应在连续的水平像素上变亮。
+                        if y < 80 {
+                            arrow |= (145..156).any(|row| {
+                                (285..355)
+                                    .filter(|&x| *pixels.add(row * 640 + x) > 40)
+                                    .count()
+                                    > 50
+                            });
+                        }
+                        b.Unlock().unwrap();
+                        if s.GetSampleTime().unwrap() < pause_time {
+                            assert!(y > 110, "隐藏模式截图泄漏，帧 {count}，亮度 {y}");
+                            hidden_frames += 1;
+                        } else if y < 80 {
+                            captured = true;
+                        } else if captured && y > 110 {
+                            restored = true;
+                        }
+                        count += 1;
+                    }
+                    if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
+                        break;
+                    }
+                }
+                assert!(count > 1);
+                assert!(arrow, "未检测到水平箭头");
+                assert!(
+                    hidden_frames > 1 && captured && restored,
+                    "检查隐藏、可见和退出恢复：{hidden_frames} / {captured} / {restored}"
+                );
+                eprintln!("回读 {count} 帧，前 {hidden_frames} 帧隐藏截图，后段可见并恢复桌面");
                 break;
             }
             assert!(until.elapsed().as_secs() < 8, "预览等待超时");
@@ -361,7 +506,7 @@ fn native_video_roundtrip() {
                 start: 0,
                 end: SECOND / 10,
             };
-            let cancel = std::sync::atomic::AtomicBool::new(false);
+            let cancel = storage::Transfer::default();
             clip::export(&test, &clipfile, range, None, false, &cancel).unwrap();
             assert_eq!(media::inspect(&clipfile).unwrap(), (640, 360));
             std::fs::remove_file(clipfile).unwrap();
@@ -377,9 +522,28 @@ fn native_video_roundtrip() {
         }
         let writer = media::Writer::open(dev, &opts, &path, true).unwrap();
         eprintln!("硬件编码标志 {}", writer.hardware);
+        // 每四帧改变中心色块，同时保持边缘灰阶不变，验证动态 GIF 不被合并。
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        tex.GetDesc(&mut desc);
+        for y in 90..240 {
+            pixels[y * 800 + 150..y * 800 + 380].fill(0xFF000000);
+        }
+        let mut alternate = None;
+        dev.CreateTexture2D(
+            &desc,
+            Some(&D3D11_SUBRESOURCE_DATA {
+                pSysMem: pixels.as_ptr().cast(),
+                SysMemPitch: 3200,
+                SysMemSlicePitch: 0,
+            }),
+            Some(&mut alternate),
+        )
+        .unwrap();
+        let alternate = alternate.unwrap();
         let mut audio = 0;
         for n in 0..60 {
-            v.convert(&tex).unwrap();
+            v.convert(if n / 4 % 2 == 0 { &tex } else { &alternate })
+                .unwrap();
             writer
                 .video(&v.last, n * SECOND / 60, (n + 1) * SECOND / 60)
                 .unwrap();
@@ -425,7 +589,7 @@ fn native_video_roundtrip() {
             start: 2_000_000,
             end: 7_000_000,
         };
-        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let cancel = storage::Transfer::default();
         let exported = path.with_extension("trim.mp4");
         clip::export(&path, &exported, range, None, false, &cancel).unwrap();
         let preview =
@@ -471,6 +635,65 @@ fn native_video_roundtrip() {
             .count();
         eprintln!("GIF 帧数 {frames}");
         assert!((6..10).contains(&frames));
+        std::fs::remove_file(&gif).unwrap();
+        let idle = path.with_extension("idle.mp4");
+        let writer = media::Writer::open(
+            dev,
+            &Options {
+                sound: false,
+                ..opts
+            },
+            &idle,
+            true,
+        )
+        .unwrap();
+        v.convert(&tex).unwrap();
+        let mut start = 0;
+        while start < 4 * SECOND {
+            let end = if start == 0 {
+                SECOND / 60
+            } else {
+                (start + SECOND / 2).min(4 * SECOND)
+            };
+            writer.video(&v.last, start, end).unwrap();
+            start = end;
+        }
+        writer.finish().unwrap();
+        for (start, end) in [
+            (12_500_000, 13_500_000),
+            (11_100_000, 18_800_000),
+            (1_500_000, 37_500_000),
+        ] {
+            let range = clip::Range { start, end };
+            let result = path.with_extension("idle-trim.mp4");
+            clip::export(&idle, &result, range, None, false, &cancel).unwrap();
+            let duration = media::inspect_with_duration(&result).unwrap().1.unwrap();
+            eprintln!("静态选段目标 {}，实际 {duration}", end - start);
+            assert!(duration.abs_diff((end - start) as u64) < 10_000);
+            std::fs::remove_file(&result).unwrap();
+        }
+        clip::export(
+            &idle,
+            &gif,
+            clip::Range {
+                start: 0,
+                end: 4 * SECOND,
+            },
+            Some(320),
+            false,
+            &cancel,
+        )
+        .unwrap();
+        let bytes = std::fs::read(&gif).unwrap();
+        let delays = bytes
+            .windows(6)
+            .filter(|w| w[..3] == [0x21, 0xf9, 0x04])
+            .map(|w| u16::from_le_bytes([w[4], w[5]]))
+            .collect::<Vec<_>>();
+        eprintln!("静态 GIF 帧延时 {delays:?}");
+        assert!(delays.len() < 9);
+        assert_eq!(delays.iter().sum::<u16>(), 400);
+        std::fs::remove_file(idle).unwrap();
         std::fs::remove_file(gif).unwrap();
         std::fs::remove_file(path).unwrap();
     }

@@ -130,6 +130,7 @@ pub(super) struct Writer {
     allocator: IMFVideoSampleAllocatorEx,
     context: ID3D11DeviceContext,
     pub hardware: bool,
+    pub longest_write: std::cell::Cell<i64>,
 }
 impl Writer {
     pub unsafe fn open(
@@ -149,6 +150,8 @@ impl Writer {
         let mut attrs = None;
         MFCreateAttributes(&mut attrs, 2)?;
         let attrs = attrs.unwrap();
+        // 兼容编码器默认会对画面重排，低延迟模式避免首帧比音轨晚一帧。
+        attrs.SetUINT32(&MF_LOW_LATENCY, 1)?;
         attrs.SetUINT32(
             &MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
             u32::from(hardware),
@@ -195,7 +198,16 @@ impl Writer {
             allocator,
             context: dev.GetImmediateContext()?,
             hardware,
+            longest_write: std::cell::Cell::new(0),
         })
+    }
+
+    unsafe fn submit(&self, id: u32, sample: &IMFSample) -> Result<()> {
+        let start = super::now();
+        let result = self.sink.WriteSample(id, sample);
+        self.longest_write
+            .set(self.longest_write.get().max(super::now() - start));
+        result
     }
 
     pub unsafe fn video(&self, tex: &ID3D11Texture2D, start: i64, end: i64) -> Result<()> {
@@ -221,7 +233,7 @@ impl Writer {
         buf.SetCurrentLength(buf.cast::<IMF2DBuffer>()?.GetContiguousLength()?)?;
         sample.SetSampleTime(start)?;
         sample.SetSampleDuration(end - start)?;
-        self.sink.WriteSample(self.video, &sample)
+        self.submit(self.video, &sample)
     }
 
     pub unsafe fn pcm(&self, data: &[i16], start: i64, end: i64) -> Result<()> {
@@ -237,7 +249,7 @@ impl Writer {
         sample.AddBuffer(&buf)?;
         sample.SetSampleTime(start)?;
         sample.SetSampleDuration(end - start)?;
-        self.sink.WriteSample(id, &sample)
+        self.submit(id, &sample)
     }
 
     pub unsafe fn finish(self) -> Result<()> {
@@ -246,6 +258,9 @@ impl Writer {
 }
 
 pub(super) unsafe fn inspect(path: &Path) -> Result<(u32, u32)> {
+    inspect_with_duration(path).map(|(size, _)| size)
+}
+pub(super) unsafe fn inspect_with_duration(path: &Path) -> Result<((u32, u32), Option<u64>)> {
     let r = MFCreateSourceReaderFromURL(&HSTRING::from(path.as_os_str()), None)?;
     let stream = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
     let ty = r.GetNativeMediaType(stream, 0)?;
@@ -256,7 +271,11 @@ pub(super) unsafe fn inspect(path: &Path) -> Result<(u32, u32)> {
     if sample.is_none() {
         return Err(windows::core::Error::from(MF_E_INVALID_FILE_FORMAT));
     }
-    Ok(size)
+    let duration = r
+        .GetPresentationAttribute(MF_SOURCE_READER_MEDIASOURCE.0 as u32, &MF_PD_DURATION)
+        .ok()
+        .and_then(|v| u64::try_from(&v).ok());
+    Ok((size, duration))
 }
 
 /// HEVC 可能将 360 行编码到 384 行表面，用户实际看到的尺寸来自显示区域属性。

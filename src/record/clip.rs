@@ -1,16 +1,16 @@
 //! 预览导出使用独立读取器。只将选定区间重新编码，避免把区间外样本发送出去。
-use super::{media, SECOND};
-use std::{
-    path::Path,
-    sync::atomic::{AtomicBool, Ordering},
+use super::{
+    media,
+    storage::{self, Published, Transfer},
+    SECOND,
 };
+use std::{path::Path, sync::atomic::Ordering};
 use windows::{
     core::{w, Error, Interface, Result, GUID, HSTRING, PROPVARIANT},
     Win32::{
         Foundation::{E_FAIL, GENERIC_WRITE},
         Graphics::Imaging::*,
         Media::MediaFoundation::*,
-        Storage::FileSystem::*,
         System::Com::{
             CoCreateGuid, CoCreateInstance, StructuredStorage::InitPropVariantFromBuffer,
             CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
@@ -48,8 +48,12 @@ pub(super) fn export(
     range: Range,
     gif: Option<u32>,
     replace: bool,
-    cancel: &AtomicBool,
-) -> std::io::Result<std::path::PathBuf> {
+    cancel: &Transfer,
+) -> std::io::Result<Published> {
+    cancel.check()?;
+    if range.start < 0 || range.end <= range.start {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
     let _com = crate::win::ComGuard::enter(COINIT_MULTITHREADED).map_err(std::io::Error::other)?;
     let _mf = media::Runtime::new().map_err(std::io::Error::other)?;
     let id = unsafe { CoCreateGuid() }.map_err(std::io::Error::other)?;
@@ -59,6 +63,7 @@ pub(super) fn export(
     ));
     let folder = dst.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
     std::fs::create_dir_all(folder)?;
+    storage::check_space(dst, 1024 * 1024)?;
     let parent = folder.canonicalize()?;
     if super::storage::root()
         .canonicalize()
@@ -71,27 +76,21 @@ pub(super) fn export(
             animated(src, &tmp, range, limit, cancel)?;
         } else {
             trim(src, &tmp, range, cancel)?;
-            media::inspect(&tmp).map_err(|e| Error::new(e.code(), "导出后读取视频失败"))?;
+            let (_, duration) = media::inspect_with_duration(&tmp)
+                .map_err(|e| Error::new(e.code(), "导出后读取视频失败"))?;
+            // 容器时间允许少量 AAC 尾包填充，但不能发布明显越界的片段。
+            if duration.is_none_or(|d| d.abs_diff((range.end - range.start) as u64) > 500_000) {
+                return Err(err("选段时长校验失败，已保留原片"));
+            }
         }
-        if cancel.load(Ordering::Acquire) {
-            return Err(err("导出已取消"));
-        }
-        let flags = if replace {
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH
-        } else {
-            MOVEFILE_WRITE_THROUGH
-        };
-        MoveFileExW(
-            &HSTRING::from(tmp.as_os_str()),
-            &HSTRING::from(dst.as_os_str()),
-            flags,
-        )?;
-        Ok(dst.to_owned())
-    })();
+        Ok::<_, Error>(())
+    })()
+    .map_err(std::io::Error::other)
+    .and_then(|()| storage::publish(&tmp, dst, replace, cancel));
     if result.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
-    result.map_err(std::io::Error::other)
+    result
 }
 
 unsafe fn read_video(r: &IMFSourceReader, stream: u32, subtype: GUID) -> Result<IMFMediaType> {
@@ -148,7 +147,7 @@ unsafe fn crop_nv12(
     Ok(result)
 }
 
-unsafe fn trim(src: &Path, dst: &Path, range: Range, cancel: &AtomicBool) -> Result<()> {
+unsafe fn trim(src: &Path, dst: &Path, range: Range, cancel: &Transfer) -> Result<()> {
     let r = MFCreateSourceReaderFromURL(&HSTRING::from(src.as_os_str()), None)?;
     let mut vid = None;
     let mut aud = None;
@@ -170,14 +169,23 @@ unsafe fn trim(src: &Path, dst: &Path, range: Range, cancel: &AtomicBool) -> Res
     let visible = media::visible_size(&r.GetNativeMediaType(v, 0)?)?;
     let size = input.GetUINT64(&MF_MT_FRAME_SIZE)?;
     let mut coded = ((size >> 32) as u32, size as u32);
-    let rate = input
+    // 读取器报告的是整段平均帧率，静止段可能只有 2 fps。为两端声明相同
+    // 的标称帧率，避免自动插入帧率转换器，实际节奏以样本的时间和时长为准。
+    let fps = if input
         .GetUINT64(&MF_MT_FRAME_RATE)
-        .unwrap_or((60u64 << 32) | 1);
-    let fps = ((rate >> 32) as u32 / (rate as u32).max(1)).clamp(1, 120);
+        .is_ok_and(|r| (r >> 32) > 60 * u64::from(r as u32))
+    {
+        120
+    } else {
+        60
+    };
+    input.SetUINT64(&MF_MT_FRAME_RATE, ((fps as u64) << 32) | 1)?;
     let mut attrs = None;
     MFCreateAttributes(&mut attrs, 1)?;
     let attrs = attrs.unwrap();
     attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1)?;
+    attrs.SetUINT32(&MF_XVP_DISABLE_FRC, 1)?;
+    attrs.SetUINT32(&MF_LOW_LATENCY, 1)?;
     let out = MFCreateSinkWriterFromURL(&HSTRING::from(dst.as_os_str()), None, &attrs)?;
     let video = out.AddStream(&media::video_type(
         MFVideoFormat_H264,
@@ -207,7 +215,7 @@ unsafe fn trim(src: &Path, dst: &Path, range: Range, cancel: &AtomicBool) -> Res
     let mut have_video = false;
     let (mut done_v, mut done_a) = (false, aud.is_none());
     while !done_v || !done_a {
-        if cancel.load(Ordering::Acquire) {
+        if cancel.cancelled.load(Ordering::Acquire) {
             return Err(err("导出已取消"));
         }
         let (mut i, mut flags, mut pts, mut sample) = (0, 0, 0, None);
@@ -246,6 +254,10 @@ unsafe fn trim(src: &Path, dst: &Path, range: Range, cancel: &AtomicBool) -> Res
             continue;
         }
         let Some(sample) = sample else { continue };
+        cancel.progress(
+            (pts - range.start).max(0) as u64,
+            (range.end - range.start) as u64,
+        );
         let clean = MFCreateSample()?;
         if i == v {
             let end =
@@ -331,14 +343,24 @@ unsafe fn gif_frame(
 unsafe fn bitmap(
     factory: &IWICImagingFactory,
     sample: &IMFSample,
-    w: u32,
-    h: u32,
+    visible: (u32, u32),
     stride: i32,
     rows: u32,
     limit: u32,
-) -> Result<IWICBitmap> {
+    pixels: &mut Vec<u8>,
+) -> Result<Option<IWICBitmap>> {
+    let (w, h) = visible;
     let buf = sample.ConvertToContiguousBuffer()?;
-    let mut pixels = vec![0u8; (w * h * 4) as usize];
+    let mut changed = pixels.is_empty();
+    pixels.resize((w * h * 4) as usize, 0);
+    // 复用整幅缓冲，完全相同的画面不再缩放、量化或生成新调色板。
+    let mut update = |row: &mut [u8], ptr: *const u8| {
+        let data = std::slice::from_raw_parts(ptr, row.len());
+        if changed || row != data {
+            row.copy_from_slice(data);
+            changed = true;
+        }
+    };
     if let Ok(two) = buf.cast::<IMF2DBuffer>() {
         let mut p = std::ptr::null_mut();
         let mut pitch = 0;
@@ -348,11 +370,7 @@ unsafe fn bitmap(
             return Err(err("视频行距无效"));
         }
         for (y, row) in pixels.chunks_exact_mut(w as usize * 4).enumerate() {
-            std::ptr::copy_nonoverlapping(
-                p.offset(y as isize * pitch as isize),
-                row.as_mut_ptr(),
-                row.len(),
-            );
+            update(row, p.offset(y as isize * pitch as isize));
         }
         two.Unlock2D()?;
     } else {
@@ -366,18 +384,17 @@ unsafe fn bitmap(
         }
         for (y, row) in pixels.chunks_exact_mut(w as usize * 4).enumerate() {
             let index = if stride < 0 { rows as usize - 1 - y } else { y };
-            std::ptr::copy_nonoverlapping(
-                p.add(index * pitch as usize),
-                row.as_mut_ptr(),
-                row.len(),
-            );
+            update(row, p.add(index * pitch as usize));
         }
         buf.Unlock()?;
     }
-    let raw = factory.CreateBitmapFromMemory(w, h, &GUID_WICPixelFormat32bppBGR, w * 4, &pixels)?;
+    if !changed {
+        return Ok(None);
+    }
+    let raw = factory.CreateBitmapFromMemory(w, h, &GUID_WICPixelFormat32bppBGR, w * 4, pixels)?;
     let edge = w.max(h);
     if edge <= limit {
-        return Ok(raw);
+        return Ok(Some(raw));
     }
     let scaler = factory.CreateBitmapScaler()?;
     scaler.Initialize(
@@ -386,14 +403,16 @@ unsafe fn bitmap(
         (h * limit / edge).max(1),
         WICBitmapInterpolationModeFant,
     )?;
-    factory.CreateBitmapFromSource(&scaler, WICBitmapCacheOnLoad)
+    factory
+        .CreateBitmapFromSource(&scaler, WICBitmapCacheOnLoad)
+        .map(Some)
 }
 unsafe fn animated(
     src: &Path,
     dst: &Path,
     range: Range,
     limit: u32,
-    cancel: &AtomicBool,
+    cancel: &Transfer,
 ) -> Result<()> {
     let mut attr = None;
     MFCreateAttributes(&mut attr, 1)?;
@@ -433,9 +452,18 @@ unsafe fn animated(
     )?;
     let fps = if limit == 800 { 12 } else { 15 };
     let mut last: Option<(IWICBitmap, i64)> = None;
+    let mut pixels = Vec::new();
+    let write = |bmp: &IWICBitmap, mut delay: i64| -> Result<()> {
+        // GIF 帧时长上限为 655.35 秒，超长静帧必须拆开。
+        while delay > u16::MAX as i64 {
+            gif_frame(&factory, &encoder, bmp, u16::MAX)?;
+            delay -= u16::MAX as i64;
+        }
+        gif_frame(&factory, &encoder, bmp, delay.max(1) as u16)
+    };
     let mut slot = -1;
     loop {
-        if cancel.load(Ordering::Acquire) {
+        if cancel.cancelled.load(Ordering::Acquire) {
             return Err(err("导出已取消"));
         }
         let (mut flags, mut pts, mut sample) = (0, 0, None);
@@ -470,6 +498,10 @@ unsafe fn animated(
             break;
         }
         let Some(s) = sample else { continue };
+        cancel.progress(
+            (pts - range.start).max(0) as u64,
+            (range.end - range.start) as u64,
+        );
         if pts + s.GetSampleDuration().unwrap_or(1) <= range.start {
             continue;
         }
@@ -482,19 +514,23 @@ unsafe fn animated(
         } else {
             ((pts - range.start) + 50_000) / 100_000
         };
-        if let Some((bmp, at)) = last.take() {
-            gif_frame(&factory, &encoder, &bmp, (cs - at).clamp(1, 65535) as u16)?;
+        if let Some(next) = bitmap(
+            &factory,
+            &s,
+            (w, h),
+            stride,
+            size as u32,
+            limit,
+            &mut pixels,
+        )? {
+            if let Some((bmp, at)) = last.replace((next, cs)) {
+                write(&bmp, cs - at)?;
+            }
         }
-        last = Some((bitmap(&factory, &s, w, h, stride, size as u32, limit)?, cs));
         slot = tick;
     }
     let (bmp, at) = last.ok_or_else(|| err("选段未读到画面"))?;
-    gif_frame(
-        &factory,
-        &encoder,
-        &bmp,
-        ((range.end - range.start + 50_000) / 100_000 - at).clamp(1, 65535) as u16,
-    )?;
+    write(&bmp, (range.end - range.start + 50_000) / 100_000 - at)?;
     encoder.Commit()
 }
 

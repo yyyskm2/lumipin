@@ -754,6 +754,17 @@ pub fn show_save_image_dialog(
 ) -> Option<PathBuf> {
     show_save_dialog(owner, default_dir, default_name, false)
 }
+thread_local! {
+    static IMAGE_DIALOG:std::cell::RefCell<Option<IFileSaveDialog>>=const { std::cell::RefCell::new(None) };
+}
+pub(crate) fn cancel_image_dialog() {
+    let dialog = IMAGE_DIALOG.with(|d| d.borrow().clone());
+    if let Some(dialog) = dialog {
+        unsafe {
+            let _ = dialog.Close(windows::Win32::Foundation::E_ABORT);
+        }
+    }
+}
 pub fn show_save_dialog(
     owner: HWND,
     default_dir: Option<&Path>,
@@ -826,7 +837,10 @@ pub fn show_save_dialog(
             }
         }
 
-        if dialog.Show(owner).is_err() {
+        let prior = IMAGE_DIALOG.with(|d| d.replace((!video).then(|| dialog.clone())));
+        let result = dialog.Show(owner);
+        IMAGE_DIALOG.with(|d| d.replace(prior));
+        if result.is_err() {
             return None;
         }
         let item = dialog.GetResult().ok()?;

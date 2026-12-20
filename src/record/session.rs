@@ -21,7 +21,7 @@ pub(super) enum Command {
     Start(Options),
     Pause(i64),
     Resume,
-    Mute(bool),
+    Mute(i64, bool),
     Stop(i64),
     Discard,
 }
@@ -30,8 +30,9 @@ pub(super) enum Event {
     Running(i64, i64, bool),
     Paused(i64),
     Sound(bool),
+    DefaultInterval,
     Finishing,
-    Done(Option<(PathBuf, String)>),
+    Done(Option<(PathBuf, String, Runtime)>),
     Error(String),
 }
 // 只有状态变化才唤醒宿主，避免首帧和封尾消息额外等待控制条计时器。
@@ -59,7 +60,137 @@ pub(super) struct Job {
     pub rx: Receiver<Event>,
     handle: JoinHandle<()>,
 }
+/// 截图与保存框各有自己的消息循环。这里只借用命令通道，避免重入宿主或等待弹窗返回。
+struct Route {
+    tx: Sender<Command>,
+    worker: thread::Thread,
+    paused: bool,
+    stopped: bool,
+}
+thread_local! {
+    static ROUTE: std::cell::RefCell<Option<Route>> = const {std::cell::RefCell::new(None)};
+}
+pub struct SnapshotControls(std::marker::PhantomData<std::rc::Rc<()>>);
+impl Drop for SnapshotControls {
+    fn drop(&mut self) {
+        ROUTE.with(|r| r.take());
+    }
+}
+#[test]
+fn nested_hotkeys_reach_worker_immediately_and_expire() {
+    use crate::win::hotkey::{HOTKEY_ID_PAUSE, HOTKEY_ID_RECORD};
+    let (tx, rx) = mpsc::channel();
+    ROUTE.with(|r| {
+        r.replace(Some(Route {
+            tx,
+            worker: thread::current(),
+            paused: false,
+            stopped: false,
+        }))
+    });
+    let guard = SnapshotControls(std::marker::PhantomData);
+    let begin = now();
+    assert!(snapshot_hotkey(HOTKEY_ID_PAUSE));
+    assert!(matches!(rx.try_recv(),Ok(Command::Pause(t)) if t>=begin));
+    assert!(snapshot_hotkey(HOTKEY_ID_PAUSE));
+    assert!(matches!(rx.try_recv(), Ok(Command::Resume)));
+    assert!(snapshot_hotkey(HOTKEY_ID_RECORD));
+    assert!(snapshot_hotkey(HOTKEY_ID_RECORD));
+    assert!(matches!(rx.try_recv(),Ok(Command::Stop(t)) if t>=begin));
+    assert!(rx.try_recv().is_err());
+    drop(guard);
+    assert!(!snapshot_hotkey(HOTKEY_ID_RECORD));
+    while super::ui::pop().is_some() {}
+}
+#[test]
+#[ignore = "短暂打开系统图片保存框，用同线程计时器验证暂停和停止，不保存文件"]
+fn native_hotkeys_during_save_dialog() {
+    use crate::win::hotkey::{HOTKEY_ID_PAUSE, HOTKEY_ID_RECORD};
+    use windows::Win32::{
+        Foundation::HWND,
+        System::Com::COINIT_APARTMENTTHREADED,
+        UI::WindowsAndMessaging::{KillTimer, SetTimer},
+    };
+    thread_local! { static ID: std::cell::Cell<i32> = const { std::cell::Cell::new(0) }; }
+    unsafe extern "system" fn trigger(_: HWND, _: u32, _: usize, _: u32) {
+        snapshot_hotkey(ID.with(|id| id.get()));
+    }
+    let _com = crate::win::ComGuard::enter(COINIT_APARTMENTTHREADED).unwrap();
+    for id in [HOTKEY_ID_PAUSE, HOTKEY_ID_RECORD] {
+        let (tx, rx) = mpsc::channel();
+        ROUTE.with(|r| {
+            r.replace(Some(Route {
+                tx,
+                worker: thread::current(),
+                paused: false,
+                stopped: false,
+            }))
+        });
+        let _guard = SnapshotControls(std::marker::PhantomData);
+        ID.with(|active| active.set(id));
+        let timer = unsafe { SetTimer(HWND::default(), 0, 500, Some(trigger)) };
+        assert_ne!(timer, 0);
+        let selected = crate::win::clipboard::show_save_dialog(
+            HWND::default(),
+            Some(&std::env::temp_dir()),
+            "LumiPin-自动取消测试.png",
+            false,
+        );
+        unsafe { KillTimer(HWND::default(), timer).unwrap() };
+        assert!(selected.is_none());
+        assert!(matches!(
+            (rx.try_recv(), id),
+            (Ok(Command::Pause(_)), HOTKEY_ID_PAUSE) | (Ok(Command::Stop(_)), HOTKEY_ID_RECORD)
+        ));
+        assert!(super::ui::interrupted());
+        while super::ui::pop().is_some() {}
+    }
+}
+pub fn snapshot_hotkey(id: i32) -> bool {
+    use crate::win::hotkey::{HOTKEY_ID_PAUSE, HOTKEY_ID_RECORD};
+    let sent = ROUTE.with(|r| {
+        let mut route = r.borrow_mut();
+        let Some(route) = route.as_mut() else {
+            return false;
+        };
+        if !matches!(id, HOTKEY_ID_PAUSE | HOTKEY_ID_RECORD) {
+            return false;
+        }
+        if !route.stopped {
+            let cmd = if id == HOTKEY_ID_RECORD {
+                route.stopped = true;
+                Command::Stop(now())
+            } else {
+                route.paused = !route.paused;
+                if route.paused {
+                    Command::Pause(now())
+                } else {
+                    Command::Resume
+                }
+            };
+            let _ = route.tx.send(cmd);
+            route.worker.unpark();
+        }
+        true
+    });
+    if sent {
+        super::ui::post(super::Action::EndSnapshot);
+        crate::win::clipboard::cancel_image_dialog();
+    }
+    sent
+}
 impl Job {
+    pub fn bind(&self, paused: bool) -> SnapshotControls {
+        ROUTE.with(|r| {
+            r.replace(Some(Route {
+                tx: self.tx.clone(),
+                worker: self.handle.thread().clone(),
+                paused,
+                stopped: false,
+            }))
+        });
+        SnapshotControls(std::marker::PhantomData)
+    }
     pub fn new(device: ID3D11Device, opts: Options) -> std::result::Result<Self, String> {
         let (tx, commands) = mpsc::channel();
         let (events, rx) = mpsc::channel();
@@ -133,10 +264,10 @@ unsafe fn worker(
     initial: Options,
     rx: Receiver<Command>,
     tx: &Events,
-) -> Result<Option<(PathBuf, String)>> {
+) -> Result<Option<(PathBuf, String, Runtime)>> {
     RoInitialize(RO_INIT_MULTITHREADED)?;
     let _winrt = WinRt;
-    let _mf = Runtime::new()?;
+    let mf = Runtime::new()?;
     let mut file = Staging(storage::reserve().map_err(|e| fail(&e))?, false);
     if storage::available(&file.0)? < 384 * 1024 * 1024 {
         return Err(fail("暂存盘空间不足，请预留 384 MiB 以上空间"));
@@ -176,12 +307,15 @@ unsafe fn worker(
         writer: &writer,
         converter,
         audio,
-        muted: false,
         base: 0,
         origin: None,
         edge: 0,
     };
     let result = session.record(&file.0, capture);
+    let audio_warning = session
+        .audio
+        .as_ref()
+        .and_then(|a| a.warning(writer.longest_write.get()));
     let has_frames = session.edge > 0;
     drop(session);
     let _ = tx.send(Event::Finishing);
@@ -212,7 +346,10 @@ unsafe fn worker(
         result
             .err()
             .map(|e| format!("录制中断，已保留可用部分。{e}"))
+            .or(audio_warning)
             .unwrap_or_default(),
+        // 保持媒体平台到预览接手，避免在封尾和播放之间卸载后立即重新初始化。
+        mf,
     )))
 }
 
@@ -224,7 +361,6 @@ struct Session<'a> {
     writer: &'a Writer,
     converter: Converter,
     audio: Option<Audio>,
-    muted: bool,
     base: i64,
     origin: Option<i64>,
     edge: i64,
@@ -236,7 +372,7 @@ impl Session<'_> {
             self.writer.video(&self.converter.last, self.edge, end)?;
             if let Some(a) = self.audio.as_mut() {
                 a.drain(origin, self.base);
-                a.write_to(self.writer, end, self.muted, true)?;
+                a.write_to(self.writer, end, true)?;
                 a.paused();
             }
             self.edge = end;
@@ -247,6 +383,9 @@ impl Session<'_> {
     unsafe fn record(&mut self, path: &std::path::Path, capture: Source) -> Result<bool> {
         let mut begin = now();
         let mut source = Some(capture.start(&self.opts)?);
+        if source.as_ref().is_some_and(|s| s.default_interval) {
+            let _ = self.tx.send(Event::DefaultInterval);
+        }
         let mut last_disk = begin;
         let mut tick = 0;
         let mut sound = true;
@@ -274,6 +413,9 @@ impl Session<'_> {
                     continue;
                 }
                 Some(Command::Resume) if source.is_none() => {
+                    if let Some(a) = self.audio.as_mut() {
+                        a.reconnect_if_needed();
+                    }
                     begin = now();
                     source = Some(
                         Source::prepare(self.dev, &self.opts, &mut self.converter)?
@@ -282,7 +424,15 @@ impl Session<'_> {
                     tick = 0;
                     continue;
                 }
-                Some(Command::Mute(value)) => self.muted = value,
+                Some(Command::Mute(at, value)) => {
+                    if let Some(a) = self.audio.as_mut() {
+                        a.switch(
+                            self.base + self.origin.map_or(0, |t| (at - t).max(0)),
+                            value,
+                        );
+                    }
+                    continue;
+                }
                 _ => {}
             }
             let Some(source) = source.as_ref() else {
@@ -350,7 +500,7 @@ impl Session<'_> {
                         sound = a.ready();
                         let _ = self.tx.send(Event::Sound(sound));
                     }
-                    a.write_to(self.writer, end - 800_000, self.muted, false)?;
+                    a.write_to(self.writer, end - 800_000, false)?;
                 }
             }
             thread::park_timeout(Duration::from_millis(if self.audio.is_some() {

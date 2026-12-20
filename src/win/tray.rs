@@ -29,6 +29,7 @@ pub enum TrayAction {
     Record,
     PauseRecording,
     RecoverRecording,
+    ManageRecordings,
     PinClipboard,
     ToggleAllPinsVisible,
     RestoreLastClosedPin,
@@ -43,6 +44,7 @@ pub(crate) fn tray_cmd_to_action(cmd: i32) -> Option<TrayAction> {
         109 => Some(TrayAction::Record),
         110 => Some(TrayAction::PauseRecording),
         111 => Some(TrayAction::RecoverRecording),
+        112 => Some(TrayAction::ManageRecordings),
         101 => Some(TrayAction::StartCapture),
         102 => Some(TrayAction::PinClipboard),
         103 => Some(TrayAction::ToggleAllPinsVisible),
@@ -275,6 +277,12 @@ pub fn show_tray_menu(
                 111,
                 PCWSTR(to_wide_null("恢复未保存录屏").as_ptr()),
             );
+            let _ = AppendMenuW(
+                hmenu,
+                MF_STRING,
+                112,
+                PCWSTR(to_wide_null("管理暂存录屏…").as_ptr()),
+            );
         }
         let _ = AppendMenuW(hmenu, MF_STRING, 102, PCWSTR(pin_label.as_ptr()));
         let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
@@ -346,6 +354,7 @@ mod tests {
             Some(TrayAction::DisableAllClickThrough)
         );
         assert_eq!(tray_cmd_to_action(108), Some(TrayAction::Exit));
+        assert_eq!(tray_cmd_to_action(112), Some(TrayAction::ManageRecordings));
         assert_eq!(tray_cmd_to_action(999), None);
     }
 }
