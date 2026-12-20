@@ -18,13 +18,15 @@ struct OcrRuntime(std::marker::PhantomData<*mut ()>);
 impl OcrRuntime {
     fn enter() -> Result<Self, String> {
         unsafe {
-            RoInitialize(RO_INIT_MULTITHREADED).or_else(|err| {
-                if err.code() == windows::Win32::Foundation::RPC_E_CHANGED_MODE {
-                    RoInitialize(RO_INIT_SINGLETHREADED)
-                } else {
-                    Err(err)
-                }
-            }).map_err(|e| format!("初始化 WinRT OCR 失败: {e}"))?;
+            RoInitialize(RO_INIT_MULTITHREADED)
+                .or_else(|err| {
+                    if err.code() == windows::Win32::Foundation::RPC_E_CHANGED_MODE {
+                        RoInitialize(RO_INIT_SINGLETHREADED)
+                    } else {
+                        Err(err)
+                    }
+                })
+                .map_err(|e| format!("初始化 WinRT OCR 失败: {e}"))?;
         }
         Ok(Self(std::marker::PhantomData))
     }
@@ -54,9 +56,7 @@ pub fn list_installed_ocr_languages() -> Vec<(String, String)> {
     };
     let mut raw = std::ptr::null_mut();
     // 成功时 WinRT 返回一个由调用方释放的 IVectorView<Language> 引用。
-    let result = unsafe {
-        (api.vtable().AvailableRecognizerLanguages)(api.as_raw(), &mut raw)
-    };
+    let result = unsafe { (api.vtable().AvailableRecognizerLanguages)(api.as_raw(), &mut raw) };
     if result.is_err() || raw.is_null() {
         return Vec::new();
     }
@@ -164,8 +164,8 @@ impl OcrBackend for WinRtOcrBackend {
             (std::borrow::Cow::Borrowed(image), 1.0_f32)
         };
 
-        let automatic = source_lang.trim().is_empty()
-            || source_lang.trim().eq_ignore_ascii_case("auto");
+        let automatic =
+            source_lang.trim().is_empty() || source_lang.trim().eq_ignore_ascii_case("auto");
         let (mut engine, mut detected_tag) = create_engine_for_lang(source_lang)?;
         // 英文引擎在中文段落上可能只产出乱码，先用能识别两种文字的中文包判断字种。
         // 其他系统语言仍遵循 Windows 首选项，手选语言始终只用指定引擎。
@@ -237,19 +237,26 @@ fn english_candidate(line: &OcrLine) -> bool {
 /// 均一致时才采用首轮框，避免把图标盖进译文背景。
 fn preserve_heading_icons(first: &[OcrLine], second: &mut [OcrLine]) {
     for line in second {
-        let [prefix, start, ..] = line.words.as_slice() else { continue };
+        let [prefix, start, ..] = line.words.as_slice() else {
+            continue;
+        };
         let r = prefix.rect_px;
         let h = line.rect_px.height();
-        if prefix.text.len() > 3 || !prefix.text.bytes().any(|c| c.is_ascii_digit())
+        if prefix.text.len() > 3
+            || !prefix.text.bytes().any(|c| c.is_ascii_digit())
             || !prefix.text.bytes().any(|c| c.is_ascii_alphabetic())
-            || r.height() * 4 > h * 3 || r.width() > h
+            || r.height() * 4 > h * 3
+            || r.width() > h
             || start.rect_px.left - r.right < h / 4
         {
             continue;
         }
-        let Some(tail) = line.text.strip_prefix(&prefix.text) else { continue };
+        let Some(tail) = line.text.strip_prefix(&prefix.text) else {
+            continue;
+        };
         if let Some(original) = first.iter().find(|l| {
-            l.text == tail.trim_start() && (l.rect_px.left - start.rect_px.left).abs() <= 2
+            l.text == tail.trim_start()
+                && (l.rect_px.left - start.rect_px.left).abs() <= 2
                 && (l.rect_px.top - line.rect_px.top).abs() <= 2
                 && (l.rect_px.right - line.rect_px.right).abs() <= 2
         }) {
@@ -262,7 +269,9 @@ fn prefer_english(first: &[OcrLine], second: &[OcrLine]) -> bool {
     // 中文包常把横线和加号当成“一”和“十”。仅在长英文行中容忍这些符号。
     if first.iter().any(|line| {
         let allow_symbols = english_candidate(line);
-        line.text.chars().any(|c| is_han(c) && !(allow_symbols && matches!(c, '一' | '十')))
+        line.text
+            .chars()
+            .any(|c| is_han(c) && !(allow_symbols && matches!(c, '一' | '十')))
     }) {
         return false;
     }
@@ -345,7 +354,11 @@ fn read_lines(
             if line_r > line_l && line_b > line_t && !text.trim().is_empty() {
                 lines.push(OcrLine {
                     rect_px: RectPx::new(line_l, line_t, line_r, line_b),
-                    text: if chinese { clean_line(&text, &words, line_b - line_t) } else { text },
+                    text: if chinese {
+                        clean_line(&text, &words, line_b - line_t)
+                    } else {
+                        text
+                    },
                     words,
                 });
             }
@@ -358,8 +371,11 @@ fn read_lines(
 /// 中文识别包会拆开拉丁单词。仅在拉丁文占主导、词框与原文一致时按实际字距修正。
 fn clean_line(text: &str, words: &[OcrWord], height: i32) -> String {
     let letters = text.chars().filter(|c| c.is_ascii_alphabetic()).count();
-    if letters < 8 || letters * 2 < text.chars().count()
-        || !text.split_whitespace().eq(words.iter().map(|w| w.text.as_str()))
+    if letters < 8
+        || letters * 2 < text.chars().count()
+        || !text
+            .split_whitespace()
+            .eq(words.iter().map(|w| w.text.as_str()))
     {
         return clean_cjk_winrt_spaces(text);
     }
@@ -370,16 +386,22 @@ fn clean_line(text: &str, words: &[OcrWord], height: i32) -> String {
             let prev = &words[i - 1];
             let gap = word.rect_px.left - prev.rect_px.right;
             let close = gap >= 0 && gap <= (height / 6).clamp(1, 4);
-            let join = close && prev.text.ends_with(|c: char| c.is_ascii_alphanumeric())
+            let join = close
+                && prev.text.ends_with(|c: char| c.is_ascii_alphanumeric())
                 && token.starts_with(|c: char| c.is_ascii_alphanumeric());
-            let decimal = matches!(prev.text.as_str(), "．" | ".") && i > 1
+            let decimal = matches!(prev.text.as_str(), "．" | ".")
+                && i > 1
                 && words[i - 2].text.ends_with(|c: char| c.is_ascii_digit())
                 && token.starts_with(|c: char| c.is_ascii_digit());
             if !join && !decimal && !matches!(token, "．" | "，" | "." | ",") {
                 out.push(' ');
             }
         }
-        out.push_str(match token { "．" => ".", "，" => ",", _ => token });
+        out.push_str(match token {
+            "．" => ".",
+            "，" => ",",
+            _ => token,
+        });
     }
     out
 }
@@ -415,12 +437,24 @@ mod tests {
 
     #[test]
     fn repair_split_latin_words_without_losing_spaces_or_version_dots() {
-        let words = [("try", 1, 25), ("i", 32, 34), ("nstead", 37, 93),
-            ("v6", 100, 119), ("．", 121, 124), ("1", 128, 135)]
-            .into_iter().map(|(s, x, right)| OcrWord {
-                text: s.into(), rect_px: RectPx::new(x, 0, right, 20),
-            }).collect::<Vec<_>>();
-        assert_eq!(clean_line("try i nstead v6 ． 1", &words, 20), "try instead v6.1");
+        let words = [
+            ("try", 1, 25),
+            ("i", 32, 34),
+            ("nstead", 37, 93),
+            ("v6", 100, 119),
+            ("．", 121, 124),
+            ("1", 128, 135),
+        ]
+        .into_iter()
+        .map(|(s, x, right)| OcrWord {
+            text: s.into(),
+            rect_px: RectPx::new(x, 0, right, 20),
+        })
+        .collect::<Vec<_>>();
+        assert_eq!(
+            clean_line("try i nstead v6 ． 1", &words, 20),
+            "try instead v6.1"
+        );
     }
 
     #[test]
@@ -436,18 +470,27 @@ mod tests {
         OcrLine {
             text: s.into(),
             rect_px,
-            words: vec![OcrWord { text: s.into(), rect_px }],
+            words: vec![OcrWord {
+                text: s.into(),
+                rect_px,
+            }],
         }
     }
 
     #[test]
     fn auto_english_requires_coverage_and_protects_chinese() {
         let english = [line("With Node.js 22.6+ and Rust", 0)];
-        assert!(prefer_english(&[line("With Node.js 22.6 十 and Rust", 0)], &english));
+        assert!(prefer_english(
+            &[line("With Node.js 22.6 十 and Rust", 0)],
+            &english
+        ));
         assert!(prefer_english(&[], &english));
         assert!(!prefer_english(&english, &[line("With", 0)]));
         assert!(!prefer_english(&english, &[]));
-        assert!(!prefer_english(&[line("使用 Node.js 和 Rust", 0)], &english));
+        assert!(!prefer_english(
+            &[line("使用 Node.js 和 Rust", 0)],
+            &english
+        ));
         assert!(!english_candidate(&line("这是中文标题", 0)));
         assert!(!english_candidate(&line("123.45", 0)));
         assert!(english_candidate(&line("OK", 0)));
@@ -459,9 +502,13 @@ mod tests {
         let mut extra = title.clone();
         extra.text = "c9 Try it".into();
         extra.rect_px.left = -10;
-        extra.words.insert(0, OcrWord {
-            text: "c9".into(), rect_px: RectPx::new(-10, 40, 2, 51),
-        });
+        extra.words.insert(
+            0,
+            OcrWord {
+                text: "c9".into(),
+                rect_px: RectPx::new(-10, 40, 2, 51),
+            },
+        );
         let mut second = [extra.clone()];
         preserve_heading_icons(&[line("Try it", 90)], &mut second);
         assert_eq!(second[0], extra);
@@ -471,8 +518,16 @@ mod tests {
 
     #[test]
     fn mixed_page_replaces_only_aligned_english_lines_and_their_words() {
-        let mut first = [line("中文标题", 0), line("Try lt", 40), line("Run test", 80)];
-        let second = [line("Noise", 0), line("Try it", 41), line("Unexpected", 110)];
+        let mut first = [
+            line("中文标题", 0),
+            line("Try lt", 40),
+            line("Run test", 80),
+        ];
+        let second = [
+            line("Noise", 0),
+            line("Try it", 41),
+            line("Unexpected", 110),
+        ];
         assert!(!prefer_english(&first, &second));
         refine_english_lines(&mut first, &second);
         assert_eq!(first[0].text, "中文标题");

@@ -2,8 +2,8 @@
 
 use crate::capture::capture_region_px;
 use crate::capture::scroll::{
-    long_image_chunks, merge_chunked_ocr_text, ScrollStitchConfig,
-    ScrollStitcher, StitchFrameOutcome,
+    long_image_chunks, merge_chunked_ocr_text, ScrollStitchConfig, ScrollStitcher,
+    StitchFrameOutcome,
 };
 use crate::config::{AppConfig, OcrEngineKind};
 use crate::coords::{clamp_floating_rect, PointPx, RectPx};
@@ -32,10 +32,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetAncestor, GetMessageW,
     KillTimer, LoadCursorW, MessageBoxW, PostMessageW, RegisterClassW, SendMessageW, SetTimer,
     SetWindowDisplayAffinity, SetWindowTextW, ShowWindow, TranslateMessage, WindowFromPoint,
-    BS_PUSHBUTTON, GA_ROOT, HMENU, IDC_ARROW, MB_ICONINFORMATION, MB_OK, MSG, SW_SHOW, WM_MOUSEWHEEL,
+    BS_PUSHBUTTON, GA_ROOT, HMENU, IDC_ARROW, MB_ICONINFORMATION, MB_OK, MSG, SW_SHOW,
     WDA_EXCLUDEFROMCAPTURE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_KEYDOWN,
-    WM_SETFONT, WM_TIMER, WNDCLASSW, WS_CAPTION, WS_CHILD, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    WM_MOUSEWHEEL, WM_SETFONT, WM_TIMER, WNDCLASSW, WS_CAPTION, WS_CHILD, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
 };
 
 const SCROLL_CTRL_CLASS: &str = "LumiPin_ScrollCtrlClass";

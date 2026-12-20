@@ -82,7 +82,9 @@ pub(crate) fn parse_url(url: &str) -> Result<(bool, String, u16, String), String
 fn is_loopback(host: &str) -> bool {
     host.eq_ignore_ascii_case("localhost")
         || host == "[::1]"
-        || host.parse::<std::net::Ipv4Addr>().is_ok_and(|ip| ip.is_loopback())
+        || host
+            .parse::<std::net::Ipv4Addr>()
+            .is_ok_and(|ip| ip.is_loopback())
 }
 
 pub(crate) fn url_encode(input: &str) -> String {

@@ -215,7 +215,8 @@ impl ScrollStitcher {
             let seam = dyn_top + overlap / 6;
             let replace_bytes = (src_start_y - seam) * row_bytes;
             let dst = self.body_pixels.len() - replace_bytes;
-            self.body_pixels[dst..].copy_from_slice(&frame.pixels[seam * row_bytes..src_byte_start]);
+            self.body_pixels[dst..]
+                .copy_from_slice(&frame.pixels[seam * row_bytes..src_byte_start]);
             self.body_pixels
                 .extend_from_slice(&frame.pixels[src_byte_start..src_byte_end]);
             self.body_height += append_rows as u32;
@@ -600,7 +601,14 @@ mod tests {
         draw_arrow(&mut expected, 280, 480);
         let actual = stitcher.take_final().unwrap();
         assert_eq!(actual.height, expected.height);
-        assert_eq!(actual.pixels.iter().zip(&expected.pixels).position(|(a,b)| a != b), None);
+        assert_eq!(
+            actual
+                .pixels
+                .iter()
+                .zip(&expected.pixels)
+                .position(|(a, b)| a != b),
+            None
+        );
     }
 
     #[test]

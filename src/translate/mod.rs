@@ -98,11 +98,17 @@ fn command_blocks(blocks: &[crate::ocr::OcrBlock]) -> Vec<bool> {
     for &i in &order {
         let b = &blocks[i];
         let text = b.text.trim();
-        if b.line_indices.len() > 1 || !(text.starts_with("$ ")
-            || text.split_whitespace().any(|w| w.strip_prefix("--")
-                .is_some_and(|s| s.starts_with(|c: char| c.is_ascii_alphabetic())))
-            || text.starts_with('-') && text.contains(' ') && text.len() > 2
-                && text.as_bytes()[1].is_ascii_alphabetic()) {
+        if b.line_indices.len() > 1
+            || !(text.starts_with("$ ")
+                || text.split_whitespace().any(|w| {
+                    w.strip_prefix("--")
+                        .is_some_and(|s| s.starts_with(|c: char| c.is_ascii_alphabetic()))
+                })
+                || text.starts_with('-')
+                    && text.contains(' ')
+                    && text.len() > 2
+                    && text.as_bytes()[1].is_ascii_alphabetic())
+        {
             continue;
         }
         let mut row = b.rect_px;
@@ -110,9 +116,11 @@ fn command_blocks(blocks: &[crate::ocr::OcrBlock]) -> Vec<bool> {
         for &j in order.iter().rev().chain(order.iter()) {
             let other = &blocks[j];
             let r = other.rect_px;
-            if other.line_indices.len() <= 1 && (r.top - row.top).abs() <= h / 3
+            if other.line_indices.len() <= 1
+                && (r.top - row.top).abs() <= h / 3
                 && (r.bottom - row.bottom).abs() <= h / 3
-                && r.left <= row.right + 2 * h && r.right >= row.left - 2 * h
+                && r.left <= row.right + 2 * h
+                && r.right >= row.left - 2 * h
             {
                 keep[j] = true;
                 row.left = row.left.min(r.left);
@@ -163,16 +171,28 @@ impl<T: HttpTransport> TranslateDispatcher<T> {
         cfg: &AppConfig,
     ) -> Result<BatchTranslateOutput, String> {
         let protected = command_blocks(blocks);
-        let texts: Vec<_> = blocks.iter().zip(&protected)
-            .filter(|(_, keep)| !**keep).map(|(b, _)| b.text.clone()).collect();
+        let texts: Vec<_> = blocks
+            .iter()
+            .zip(&protected)
+            .filter(|(_, keep)| !**keep)
+            .map(|(b, _)| b.text.clone())
+            .collect();
         let mut out = self.translate_blocks(request_id, &texts, source, target, cfg)?;
         if out.translations.len() != texts.len() {
             return Err("译文段落数与原文不一致，请重试".into());
         }
         let mut translated = out.translations.into_iter();
-        out.translations = blocks.iter().zip(protected).map(|(b, keep)| {
-            if keep { b.text.clone() } else { translated.next().unwrap_or_default() }
-        }).collect();
+        out.translations = blocks
+            .iter()
+            .zip(protected)
+            .map(|(b, keep)| {
+                if keep {
+                    b.text.clone()
+                } else {
+                    translated.next().unwrap_or_default()
+                }
+            })
+            .collect();
         if texts.is_empty() {
             out.provider = "已保留命令行".into();
         }
@@ -201,8 +221,9 @@ impl<T: HttpTransport> TranslateDispatcher<T> {
         if self.transport.is_cancelled() {
             return Err("任务已取消".into());
         }
-        if model && (!config.translate_fallback_to_free
-            || self.failures.load(Ordering::Acquire) < FALLBACK_LIMIT)
+        if model
+            && (!config.translate_fallback_to_free
+                || self.failures.load(Ordering::Acquire) < FALLBACK_LIMIT)
         {
             let mut ai = OpenAiCompatTranslateBackend::new(
                 config.translate_api.clone(),
@@ -251,16 +272,27 @@ mod tests {
 
     #[test]
     fn preserve_split_command_without_swallowing_other_columns() {
-        let blocks = [("rust-anything selftest", 89, 292), ("-lang s", 314, 386),
-            ("-on ly hard-coded-table", 407, 610), ("一 only good 一 port", 631, 769),
-            ("Translate this", 900, 1020)]
-            .into_iter().enumerate().map(|(id, (s, x, right))| crate::ocr::OcrBlock {
-                id, text: s.into(), rect_px: crate::coords::RectPx::new(x, 414, right, 429),
-                line_indices: vec![id],
-            }).collect::<Vec<_>>();
+        let blocks = [
+            ("rust-anything selftest", 89, 292),
+            ("-lang s", 314, 386),
+            ("-on ly hard-coded-table", 407, 610),
+            ("一 only good 一 port", 631, 769),
+            ("Translate this", 900, 1020),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(id, (s, x, right))| crate::ocr::OcrBlock {
+            id,
+            text: s.into(),
+            rect_px: crate::coords::RectPx::new(x, 414, right, 429),
+            line_indices: vec![id],
+        })
+        .collect::<Vec<_>>();
         assert_eq!(command_blocks(&blocks), [true, true, true, true, false]);
         let mut disp = TranslateDispatcher::new(Arc::new(MockFallbackTransport));
-        let out = disp.translate_ocr(1, &blocks[..4], "auto", "zh-CN", &AppConfig::default()).unwrap();
+        let out = disp
+            .translate_ocr(1, &blocks[..4], "auto", "zh-CN", &AppConfig::default())
+            .unwrap();
         assert_eq!(out.translations[0], blocks[0].text);
         assert_eq!(out.translations.len(), 4);
     }
@@ -287,14 +319,20 @@ mod tests {
             timeout: u32,
         ) -> Result<(u16, Vec<u8>), String> {
             if !url.ends_with("/chat/completions") {
-                assert!(!headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("authorization")));
+                assert!(!headers
+                    .iter()
+                    .any(|(k, _)| k.eq_ignore_ascii_case("authorization")));
                 return MockFallbackTransport.request(method, url, headers, body, timeout);
             }
             match self.calls.fetch_add(1, Ordering::AcqRel) {
                 0 => Ok((429, Vec::new())),
-                1 => Ok((200, serde_json::to_vec(&serde_json::json!({
-                    "choices": [{"message": {"content": r#"[{"id":0,"text":"模型译文"}]"#}}]
-                })).unwrap())),
+                1 => Ok((
+                    200,
+                    serde_json::to_vec(&serde_json::json!({
+                        "choices": [{"message": {"content": r#"[{"id":0,"text":"模型译文"}]"#}}]
+                    }))
+                    .unwrap(),
+                )),
                 2 => Ok((200, b"{}".to_vec())),
                 3 => Err("超时".into()),
                 _ => Ok((503, Vec::new())),

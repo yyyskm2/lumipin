@@ -12,8 +12,9 @@ use windows::Win32::Graphics::Direct2D::{
 };
 use windows::Win32::Graphics::DirectWrite::{
     IDWriteFactory, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-    DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_LINE_SPACING_METHOD_UNIFORM, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
-    DWRITE_TEXT_METRICS, DWRITE_WORD_WRAPPING_WRAP,
+    DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_LINE_SPACING_METHOD_UNIFORM,
+    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_METRICS,
+    DWRITE_WORD_WRAPPING_WRAP,
 };
 
 /// 文本块背景擦除样式。
@@ -193,15 +194,20 @@ pub fn layout_translation_overlay(
         let left = (r.left - 2).max(0);
         let mut right = (r.right + 4).min(img_w);
         // 短标题可借用右侧同色留白，遇到图标、栏线或异色立即停止。
-        if lines == 1.0 && r.width() < (em * 8.0) as i32
+        if lines == 1.0
+            && r.width() < (em * 8.0) as i32
             && matches!(bg, BackgroundStyle::SolidSeamless { .. })
         {
             let limit = (right + (em * 2.0) as i32).min(img_w);
-            while right < limit && (top..bottom).all(|y| {
-                image.get_rgba(right as u32, y as u32).is_some_and(|(a,b,c,_)| {
-                    a.abs_diff(br).max(b.abs_diff(bg_g)).max(c.abs_diff(bb)) <= 12
+            while right < limit
+                && (top..bottom).all(|y| {
+                    image
+                        .get_rgba(right as u32, y as u32)
+                        .is_some_and(|(a, b, c, _)| {
+                            a.abs_diff(br).max(b.abs_diff(bg_g)).max(c.abs_diff(bb)) <= 12
+                        })
                 })
-            }) {
+            {
                 right += 1;
             }
         }
@@ -235,11 +241,15 @@ pub fn layout_translation_overlay(
             if item.original_text != item.translated_text && !fits_box(factory, &item) {
                 // 只有实际放不下时才借用下方纯色空行，不能覆盖分隔线或下一段。
                 if matches!(bg, BackgroundStyle::SolidSeamless { .. }) {
-                    while bottom < limit_bottom && (left..right).all(|x| {
-                        image.get_rgba(x as u32, bottom as u32).is_some_and(|(a,b,c,_)| {
-                            a.abs_diff(br).max(b.abs_diff(bg_g)).max(c.abs_diff(bb)) <= 12
+                    while bottom < limit_bottom
+                        && (left..right).all(|x| {
+                            image
+                                .get_rgba(x as u32, bottom as u32)
+                                .is_some_and(|(a, b, c, _)| {
+                                    a.abs_diff(br).max(b.abs_diff(bg_g)).max(c.abs_diff(bb)) <= 12
+                                })
                         })
-                    }) {
+                    {
                         bottom += 1;
                     }
                     item.render_rect_px.bottom = bottom;
@@ -254,10 +264,13 @@ pub fn layout_translation_overlay(
 }
 
 fn fits_box(factory: &IDWriteFactory, item: &OverlayBlockLayout) -> bool {
-    let Some(layout) = fitted_layout(factory, item) else { return false };
+    let Some(layout) = fitted_layout(factory, item) else {
+        return false;
+    };
     let mut m = DWRITE_TEXT_METRICS::default();
     unsafe { layout.GetMetrics(&mut m) }.is_ok()
-        && m.height <= m.layoutHeight + 0.1 && m.width <= m.layoutWidth + 0.1
+        && m.height <= m.layoutHeight + 0.1
+        && m.width <= m.layoutWidth + 0.1
 }
 
 // 后台测量，绘制、导出和命中测试复用相同的最终字号。
@@ -296,14 +309,23 @@ fn fitted_layout(
         } else {
             DWRITE_FONT_WEIGHT_MEDIUM
         };
-        let fmt = dwrite.CreateTextFormat(
-            PCWSTR(family.as_ptr()), None, weight, DWRITE_FONT_STYLE_NORMAL,
-            DWRITE_FONT_STRETCH_NORMAL, size, PCWSTR(locale.as_ptr()),
-        ).ok()?;
-        fmt.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, size * 1.27, size * 0.99).ok()?;
+        let fmt = dwrite
+            .CreateTextFormat(
+                PCWSTR(family.as_ptr()),
+                None,
+                weight,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                size,
+                PCWSTR(locale.as_ptr()),
+            )
+            .ok()?;
+        fmt.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, size * 1.27, size * 0.99)
+            .ok()?;
         fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP).ok()?;
         fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING).ok()?;
-        fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER).ok()?;
+        fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)
+            .ok()?;
         dwrite.CreateTextLayout(&wide, &fmt, avail_w, avail_h).ok()
     }
 }
@@ -482,18 +504,36 @@ mod tests {
     #[test]
     fn github_article_preserves_hierarchy_and_wraps_at_readable_sizes() {
         let img = BgraImage::new_solid(1200, 360, 255, 255, 255, 255);
-        let blocks = [(18, 68, 1061, 2), (98, 178, 1115, 3), (218, 247, 136, 1), (294, 319, 646, 1)]
-            .into_iter().enumerate().map(|(id, (top, bottom, right, count))| OcrBlock {
-                id, rect_px: RectPx::new(68, top, right, bottom),
-                text: "Source".into(), line_indices: (0..count).collect(),
-            }).collect::<Vec<_>>();
-        let trans = ["正文".repeat(38), "正文".repeat(60), "试试看".into(), "这是小标题".into()];
+        let blocks = [
+            (18, 68, 1061, 2),
+            (98, 178, 1115, 3),
+            (218, 247, 136, 1),
+            (294, 319, 646, 1),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(id, (top, bottom, right, count))| OcrBlock {
+            id,
+            rect_px: RectPx::new(68, top, right, bottom),
+            text: "Source".into(),
+            line_indices: (0..count).collect(),
+        })
+        .collect::<Vec<_>>();
+        let trans = [
+            "正文".repeat(38),
+            "正文".repeat(60),
+            "试试看".into(),
+            "这是小标题".into(),
+        ];
         let items = layout_translation_overlay(&img, &blocks, &trans);
         assert!((items[0].font_size_px - items[1].font_size_px).abs() < 1.0);
         assert!(items[0].font_size_px >= 20.0);
         assert!(items[2].font_size_px > items[3].font_size_px && items[3].font_size_px > 24.0);
         let glyphs = build_translation_selectable_glyphs(&items);
-        assert_eq!(glyphs.len(), trans.iter().map(|t| t.chars().count()).sum::<usize>());
+        assert_eq!(
+            glyphs.len(),
+            trans.iter().map(|t| t.chars().count()).sum::<usize>()
+        );
     }
 
     #[test]

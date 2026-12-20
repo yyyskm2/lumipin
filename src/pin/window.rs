@@ -772,9 +772,8 @@ impl PinWindowManager {
         let tx = self.async_tx.clone();
         let host = self.host_hwnd.0 as isize;
         let queue = if is_ocr_only { &OCR } else { &TRANSLATE };
-        let dispatcher = (!is_ocr_only).then(|| {
-            TranslateDispatcher::new_shared(Arc::new(CurrentTransport(ticket.clone())))
-        });
+        let dispatcher = (!is_ocr_only)
+            .then(|| TranslateDispatcher::new_shared(Arc::new(CurrentTransport(ticket.clone()))));
         pin.status_badge = Some(
             match action {
                 PinOcrAction::OcrAndCopy => "正在取字…",

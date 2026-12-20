@@ -7,7 +7,10 @@ fn release_version_matches_windows_resources_and_changelog() {
     let resource = include_str!("../assets/lumipin.rc");
     for directive in ["FILEVERSION", "PRODUCTVERSION"] {
         let expected = format!("{directive} {numeric},0");
-        assert!(resource.lines().any(|line| line.trim() == expected), "{expected}");
+        assert!(
+            resource.lines().any(|line| line.trim() == expected),
+            "{expected}"
+        );
     }
     assert!(resource.contains(&format!(r#"VALUE "FileVersion", "{version}.0""#)));
     assert!(resource.contains(&format!(r#"VALUE "ProductVersion", "{version}""#)));
