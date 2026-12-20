@@ -4,9 +4,9 @@ LumiPin 是一款使用纯 **Rust** + **Windows 11 原生底层 API**（Win32 / 
 
 项目在快捷键与操作手势上深度对齐 **PixPin**，视觉风格承袭通透浅色磨砂质感，**将截图原位覆盖翻译、多屏高 DPI 截屏、全套矢量标注二次编辑、贴图划词与滚动长截图完全免费开放**，且零外部运行时依赖。
 
-**[下载 LumiPin v1.3.0 正式版（Windows 11 x64）](https://github.com/yyyskm2/lumipin/releases/download/v1.3.0/lumipin.exe)** · [更新日志](CHANGELOG.md) · [原位翻译与导出](docs/translation.md)
+**[下载 LumiPin v1.4.0 正式版（Windows 11 x64）](https://github.com/yyyskm2/lumipin/releases/download/v1.4.0/lumipin.exe)** · [更新日志](CHANGELOG.md) · [原位翻译与导出](docs/translation.md)
 
-**v1.3.0 新增区域录屏**　按 `Ctrl + Alt + R` 框选，再按 `Enter` 检查范围和声音，点「开始录制」。录完再次按同一组合键，即可缩放预览、截取片段或导出 GIF。详见[录屏使用指南](docs/screen-recording.md)。
+**v1.4.0 升级双向长截图与打码体验**　重构非模态 Lumina 悬浮长截图控制条、支持向上与双向无缝滚动拼接、实时缩略侧边条及完成后上下裁剪预览（详见[长截图架构说明](docs/scroll-capture.md)）；截屏马赛克全面升级局部增量渲染与 `O(1)` 滑动窗口模糊，并修复马赛克框抢占序号/文字等后续标注点击的问题。区域录屏按 `Ctrl + Alt + R` 呼出，详见[录屏使用指南](docs/screen-recording.md)。
 
 ## 资源与回归验证
 
