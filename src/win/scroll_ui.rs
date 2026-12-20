@@ -68,7 +68,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, GetWindowRect, GetWindowThreadProcessId, IsWindowVisible, LoadCursorW,
     PostMessageW, RegisterClassW, SetCursor, SetTimer, SetWindowDisplayAffinity, SetWindowPos,
     ShowWindow, WindowFromPoint, GA_ROOT, HTCLIENT, IDC_ARROW, IDC_HAND, IDC_SIZEALL, IDC_SIZENS,
-    KillTimer, SB_LINEDOWN, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW,
+    KillTimer, SB_LINEDOWN, SB_LINEUP, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW,
     SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_CAPTURECHANGED, WM_CLOSE,
     WM_DPICHANGED, WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
     WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SETCURSOR, WM_TIMER, WM_VSCROLL, WNDCLASSW,
@@ -161,6 +161,7 @@ impl OutlineTone {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BarAction {
     ToggleAuto,
+    ToggleDirection,
     CycleSpeed,
     ToggleCompat,
     ToggleStrip,
@@ -247,7 +248,14 @@ enum WorkerEvent {
         frame_count: u32,
         can_undo: bool,
     },
-    ScrolledUp,
+    Prepended {
+        total_height: u32,
+        frame_count: u32,
+        can_undo: bool,
+    },
+    MovedInCanvas {
+        total_height: u32,
+    },
     ScrolledTooFast {
         total_height: u32,
     },
@@ -600,6 +608,7 @@ impl LiveStripWindow {
         thumb: Option<&BgraImage>,
         total_h: u32,
         frames: u32,
+        anchor_top: bool,
     ) {
         if !self.visible {
             return;
@@ -654,7 +663,11 @@ impl LiveStripWindow {
                 let dw = img.width as f32 * s;
                 let dh = img.height as f32 * s;
                 let dx = body.left + (body.width() - dw) * 0.5;
-                let dy = body.bottom - 2.0 - dh;
+                let dy = if anchor_top {
+                    body.top + 2.0
+                } else {
+                    body.bottom - 2.0 - dh
+                };
                 let dst = D2D_RECT_F {
                     left: dx,
                     top: dy,
@@ -703,6 +716,7 @@ struct WorkerControl {
     stop: AtomicBool,
     capturing: AtomicBool,
     auto_scroll: AtomicBool,
+    scroll_up: AtomicBool,
     speed: AtomicU8,
     compat_mode: AtomicBool,
     reset_fp: AtomicBool,
@@ -730,6 +744,8 @@ pub struct ScrollSession {
 
     mode: SessionMode,
     auto_scroll: bool,
+    scroll_up: bool,
+    last_grew_up: bool,
     speed: AutoSpeed,
     compat_mode: bool,
     strip_enabled: bool,
@@ -868,6 +884,7 @@ impl ScrollSession {
             stop: AtomicBool::new(false),
             capturing: AtomicBool::new(true),
             auto_scroll: AtomicBool::new(false),
+            scroll_up: AtomicBool::new(false),
             speed: AtomicU8::new(AutoSpeed::Medium as u8),
             compat_mode: AtomicBool::new(false),
             reset_fp: AtomicBool::new(false),
@@ -908,6 +925,8 @@ impl ScrollSession {
             worker_handle: Some(worker_handle),
             mode: SessionMode::Capturing,
             auto_scroll: false,
+            scroll_up: false,
+            last_grew_up: false,
             speed: AutoSpeed::Medium,
             compat_mode: false,
             strip_enabled: true,
@@ -1080,16 +1099,35 @@ impl ScrollSession {
                 self.total_height = total_height;
                 self.frame_count = frame_count;
                 self.can_undo = can_undo;
+                self.last_grew_up = false;
                 self.status_text =
-                    format!("{}×{} · {}帧", self.region_px.width(), total_height, frame_count);
+                    format!("↓ {}×{} · {}帧", self.region_px.width(), total_height, frame_count);
                 self.pulse_until = Some(Instant::now() + Duration::from_millis(360));
                 self.arm_ui_refresh_timer();
                 self.set_tone(OutlineTone::Appended);
                 self.need_strip_render = true;
                 self.rebuild_layout_and_resize(false);
             }
-            WorkerEvent::ScrolledUp => {
-                self.status_text = format!("向上回滚中 · {}px", self.total_height);
+            WorkerEvent::Prepended {
+                total_height,
+                frame_count,
+                can_undo,
+            } => {
+                self.total_height = total_height;
+                self.frame_count = frame_count;
+                self.can_undo = can_undo;
+                self.last_grew_up = true;
+                self.status_text =
+                    format!("↑ {}×{} · {}帧", self.region_px.width(), total_height, frame_count);
+                self.pulse_until = Some(Instant::now() + Duration::from_millis(360));
+                self.arm_ui_refresh_timer();
+                self.set_tone(OutlineTone::Appended);
+                self.need_strip_render = true;
+                self.rebuild_layout_and_resize(false);
+            }
+            WorkerEvent::MovedInCanvas { total_height } => {
+                self.total_height = total_height;
+                self.status_text = format!("已拼区内浏览 · {}px", total_height);
                 self.set_tone(OutlineTone::Paused);
                 self.rebuild_layout_and_resize(false);
             }
@@ -1466,8 +1504,9 @@ impl ScrollSession {
                     .store(self.auto_scroll, Ordering::Relaxed);
                 self.worker_ctrl.no_change_streak.store(0, Ordering::Relaxed);
                 if self.auto_scroll {
+                    let dir = if self.scroll_up { "向上" } else { "向下" };
                     self.status_text = format!(
-                        "自动滚动({}) · {}px",
+                        "自动{dir}({}) · {}px",
                         self.speed.label(),
                         self.total_height
                     );
@@ -1481,6 +1520,22 @@ impl ScrollSession {
                     );
                     self.set_tone(OutlineTone::Paused);
                 }
+                self.rebuild_layout_and_resize(false);
+            }
+            BarAction::ToggleDirection => {
+                self.scroll_up = !self.scroll_up;
+                self.worker_ctrl
+                    .scroll_up
+                    .store(self.scroll_up, Ordering::Relaxed);
+                self.worker_ctrl.no_change_streak.store(0, Ordering::Relaxed);
+                self.show_toast(
+                    if self.scroll_up {
+                        "自动滚动方向：↑ 向上（手动双向均支持）"
+                    } else {
+                        "自动滚动方向：↓ 向下（手动双向均支持）"
+                    },
+                    2,
+                );
                 self.rebuild_layout_and_resize(false);
             }
             BarAction::CycleSpeed => {
@@ -1845,6 +1900,19 @@ impl ScrollSession {
                 push(
                     44.0,
                     BarFace::Chip,
+                    Some(BarAction::ToggleDirection),
+                    if self.scroll_up { "↑上" } else { "↓下" }.to_string(),
+                    if self.scroll_up {
+                        "当前自动向上滚动 · 点击切向下（手动上下滚均自动拼接）"
+                    } else {
+                        "当前自动向下滚动 · 点击切向上（手动上下滚均自动拼接）"
+                    },
+                    self.scroll_up,
+                    true,
+                );
+                push(
+                    44.0,
+                    BarFace::Chip,
                     Some(BarAction::CycleSpeed),
                     self.speed.label().to_string(),
                     "点击切换自动滚动速度（慢速 / 中速 / 快速）",
@@ -1912,7 +1980,7 @@ impl ScrollSession {
                     BarFace::Icon(ToolbarIcon::Play),
                     Some(BarAction::ResumeCapture),
                     String::new(),
-                    "继续向下滚动追加",
+                    "继续向上/向下滚动追加",
                     false,
                     !self.ocr_busy,
                 );
@@ -2114,13 +2182,20 @@ impl ScrollSession {
                     let thumb_h = (strip.height_px as f32 - (STRIP_HEADER_DIP + STRIP_FOOTER_DIP) * scale)
                         .round()
                         .max(80.0) as u32;
+                    let anchor_top = self.last_grew_up;
                     let thumb = self
                         .stitcher
                         .lock()
                         .ok()
-                        .and_then(|st| st.render_live_thumbnail(thumb_w, thumb_h));
+                        .and_then(|st| st.render_live_thumbnail_anchored(thumb_w, thumb_h, anchor_top));
                     unsafe {
-                        strip.render(&self.gpu, thumb.as_ref(), self.total_height, self.frame_count);
+                        strip.render(
+                            &self.gpu,
+                            thumb.as_ref(),
+                            self.total_height,
+                            self.frame_count,
+                            anchor_top,
+                        );
                     }
                 }
             }
@@ -2583,9 +2658,18 @@ fn spawn_capture_worker(
                             });
                             wake_host(host_hwnd_raw);
                         }
-                        StitchFrameOutcome::ScrolledUp { .. } => {
+                        StitchFrameOutcome::Prepended { total_height, .. } => {
                             ctrl.no_change_streak.store(0, Ordering::Relaxed);
-                            let _ = tx.send(WorkerEvent::ScrolledUp);
+                            let _ = tx.send(WorkerEvent::Prepended {
+                                total_height,
+                                frame_count: outcome.1,
+                                can_undo: outcome.2,
+                            });
+                            wake_host(host_hwnd_raw);
+                        }
+                        StitchFrameOutcome::MovedInCanvas { total_height } => {
+                            ctrl.no_change_streak.store(0, Ordering::Relaxed);
+                            let _ = tx.send(WorkerEvent::MovedInCanvas { total_height });
                             wake_host(host_hwnd_raw);
                         }
                         StitchFrameOutcome::ScrolledTooFast => {
@@ -2628,7 +2712,8 @@ fn spawn_capture_worker(
             {
                 let streak = ctrl.no_change_streak.load(Ordering::Relaxed);
                 let compat = ctrl.compat_mode.load(Ordering::Relaxed);
-                let wheel_delta = adaptive_wheel_delta(region_px.height(), speed);
+                let scroll_up = ctrl.scroll_up.load(Ordering::Relaxed);
+                let wheel_delta = adaptive_wheel_delta(region_px.height(), speed, scroll_up);
                 unsafe {
                     send_smart_auto_scroll(
                         region_px,
@@ -2657,23 +2742,24 @@ fn wake_host(host_hwnd_raw: isize) {
     }
 }
 
-/// 根据选区高度与用户速度档位计算自适应滚轮增量（防止矮选区一次滚过头，大选区滚太慢）。
-fn adaptive_wheel_delta(region_h: i32, speed: AutoSpeed) -> i16 {
-    if region_h < 320 {
+/// 根据选区高度、速度档位与滚动方向计算自适应滚轮增量（向下为负、向上为正）。
+fn adaptive_wheel_delta(region_h: i32, speed: AutoSpeed, scroll_up: bool) -> i16 {
+    let mag = if region_h < 320 {
         match speed {
-            AutoSpeed::Slow => -60,
-            AutoSpeed::Medium => -80,
-            AutoSpeed::Fast => -100,
+            AutoSpeed::Slow => 60,
+            AutoSpeed::Medium => 80,
+            AutoSpeed::Fast => 100,
         }
     } else if region_h > 950 {
         match speed {
-            AutoSpeed::Slow => -120,
-            AutoSpeed::Medium => -120,
-            AutoSpeed::Fast => -180,
+            AutoSpeed::Slow => 120,
+            AutoSpeed::Medium => 120,
+            AutoSpeed::Fast => 180,
         }
     } else {
-        -120
-    }
+        120
+    };
+    if scroll_up { mag } else { -mag }
 }
 
 #[cfg(test)]
@@ -2805,13 +2891,18 @@ unsafe fn send_smart_auto_scroll(
     let (w, l) = wheel_params_with_delta(pt, wheel_delta);
     let _ = PostMessageW(target, WM_MOUSEWHEEL, w, l);
 
-    // 若连续 2 轮无响应，追加向顶层根窗口投递 WM_MOUSEWHEEL 与 WM_VSCROLL(SB_LINEDOWN) 提升兼容性。
+    // 若连续 2 轮无响应，追加向顶层根窗口投递 WM_MOUSEWHEEL 与方向对应的 WM_VSCROLL 提升兼容性。
     if no_change_streak >= 2 {
         let root = GetAncestor(target, GA_ROOT);
         if !root.is_invalid() && root != target {
             let _ = PostMessageW(root, WM_MOUSEWHEEL, w, l);
         }
-        let _ = PostMessageW(target, WM_VSCROLL, WPARAM(SB_LINEDOWN.0 as usize), LPARAM(0));
+        let vscroll = if wheel_delta > 0 {
+            SB_LINEUP.0 as usize
+        } else {
+            SB_LINEDOWN.0 as usize
+        };
+        let _ = PostMessageW(target, WM_VSCROLL, WPARAM(vscroll), LPARAM(0));
     }
 }
 
@@ -3043,10 +3134,13 @@ mod tests {
 
     #[test]
     fn adaptive_wheel_scales_down_for_short_regions() {
-        assert_eq!(adaptive_wheel_delta(240, AutoSpeed::Slow), -60);
-        assert_eq!(adaptive_wheel_delta(240, AutoSpeed::Medium), -80);
-        assert_eq!(adaptive_wheel_delta(600, AutoSpeed::Medium), -120);
-        assert_eq!(adaptive_wheel_delta(1200, AutoSpeed::Fast), -180);
+        assert_eq!(adaptive_wheel_delta(240, AutoSpeed::Slow, false), -60);
+        assert_eq!(adaptive_wheel_delta(240, AutoSpeed::Medium, false), -80);
+        assert_eq!(adaptive_wheel_delta(600, AutoSpeed::Medium, false), -120);
+        assert_eq!(adaptive_wheel_delta(1200, AutoSpeed::Fast, false), -180);
+        assert_eq!(adaptive_wheel_delta(240, AutoSpeed::Slow, true), 60);
+        assert_eq!(adaptive_wheel_delta(600, AutoSpeed::Medium, true), 120);
+        assert_eq!(adaptive_wheel_delta(1200, AutoSpeed::Fast, true), 180);
     }
 
     #[test]

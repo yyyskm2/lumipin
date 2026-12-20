@@ -1,4 +1,7 @@
-//! 滚动长截图纯 Rust 高速图像拼接引擎（行特征签名加速 + 高 DPI 边栏/滚动条自适应 + 延迟吸顶隔离 + 撤销/回滚识别 + 零拷贝实时预览 + 近似行分块 OCR 去重）。
+//! 滚动长截图纯 Rust 双向高速图像拼接引擎：
+//! - 虚拟画布视口追踪（原生支持向下 Append、向上 Prepend 双向无限拼接，以及已拼区内无缝来回滚动）
+//! - 倒序顶部缓冲 + 正序底部缓冲，向上/向下扩展均 O(Δy) 零整图搬移
+//! - 64 维行特征签名双向对称加速 + 高 DPI 滚动条/左右边栏自适应 + 延迟吸顶隔离 + 双向撤销 + 零拷贝实时预览 + 近似行分块 OCR 去重
 
 use crate::coords::RectPx;
 use crate::win::clipboard::BgraImage;
@@ -39,39 +42,57 @@ impl ScrollStitchConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StitchFrameOutcome {
     Initialized,
+    /// 向下滚动并向长图底部追加了新内容。
     Appended { delta_y: u32, total_height: u32 },
+    /// 向上滚动并向长图顶部前置了新内容。
+    Prepended { delta_y: u32, total_height: u32 },
+    /// 在已拼接画布范围内回滚或来回浏览（已同步更新锚点，继续越界即可无缝续拼）。
+    MovedInCanvas { total_height: u32 },
     NoChange,
-    ScrolledUp { delta_y: u32 },
     ScrolledTooFast,
     ReachedHeightLimit { total_height: u32 },
 }
 
 struct UndoEntry {
-    prev_body_height: u32,
-    seam_dst_byte: usize,
-    overwritten_seam_bytes: Vec<u8>,
+    was_first_split: bool,
+    prev_top_height: u32,
+    prev_bottom_height: u32,
+    prev_viewport_dyn_y: u32,
+    /// 操作前坐标系中被接缝覆写的动态行备份 `(old_dyn_start, bytes)`。
+    overwritten_start_dyn: u32,
+    overwritten_bytes: Vec<u8>,
     prev_fixed_header_h: u32,
     prev_fixed_footer_h: u32,
     prev_sticky_header_h: u32,
+    prev_header_pixels: Vec<u8>,
     prev_latest_footer_pixels: Vec<u8>,
     prev_last_frame: BgraImage,
-    prev_last_delta: Option<usize>,
+    prev_last_signed_delta: Option<i32>,
     prev_frame_count: u32,
 }
 
-/// 纯 Rust 滚动长截图状态机（零 OpenCV 依赖，实时增量拼接并隔离固定/延迟吸顶头尾）。
+/// 纯 Rust 双向滚动长截图状态机（零 OpenCV 依赖，实时增量双向拼接并隔离固定/延迟吸顶头尾）。
 pub struct ScrollStitcher {
     config: ScrollStitchConfig,
     width: u32,
-    body_pixels: Vec<u8>,
-    body_height: u32,
+    /// 固定顶栏像素（行 `0 .. fixed_header_h`）。
+    header_pixels: Vec<u8>,
+    /// 向上扩展的动态正文行（按行倒序存储：越靠长图顶部越在 Vec 末尾，前置扩展 O(Δy) 零搬移）。
+    top_rows_rev: Vec<u8>,
+    top_height: u32,
+    /// 从首帧动态区开始向下扩展的动态正文行（正序存储）。
+    bottom_pixels: Vec<u8>,
+    bottom_height: u32,
+    /// `last_frame` 动态区起点在虚拟动态正文 `[0 .. top_height + bottom_height)` 中的位置。
+    viewport_dyn_y: u32,
     last_frame: Option<BgraImage>,
     fixed_header_h: u32,
     fixed_footer_h: u32,
     sticky_header_h: u32,
     sticky_candidate: (usize, u32),
     latest_footer_pixels: Vec<u8>,
-    last_delta: Option<usize>,
+    /// 上一次有效位移（向下为正，向上为负），用于周期纹理消歧先验。
+    last_signed_delta: Option<i32>,
     undo_stack: VecDeque<UndoEntry>,
     pub frame_count: u32,
 }
@@ -81,15 +102,19 @@ impl ScrollStitcher {
         Self {
             config,
             width: 0,
-            body_pixels: Vec::new(),
-            body_height: 0,
+            header_pixels: Vec::new(),
+            top_rows_rev: Vec::new(),
+            top_height: 0,
+            bottom_pixels: Vec::new(),
+            bottom_height: 0,
+            viewport_dyn_y: 0,
             last_frame: None,
             fixed_header_h: 0,
             fixed_footer_h: 0,
             sticky_header_h: 0,
             sticky_candidate: (0, 0),
             latest_footer_pixels: Vec::new(),
-            last_delta: None,
+            last_signed_delta: None,
             undo_stack: VecDeque::new(),
             frame_count: 0,
         }
@@ -99,8 +124,12 @@ impl ScrollStitcher {
         self.width
     }
 
+    fn dyn_total_height(&self) -> u32 {
+        self.top_height + self.bottom_height
+    }
+
     pub fn total_height(&self) -> u32 {
-        self.body_height + self.fixed_footer_h
+        self.fixed_header_h + self.top_height + self.bottom_height + self.fixed_footer_h
     }
 
     pub fn can_undo(&self) -> bool {
@@ -111,34 +140,108 @@ impl ScrollStitcher {
         self.undo_stack.len()
     }
 
-    /// 撤销最近一次成功追加的帧，无损恢复接缝覆写区域与上一帧锚点。
+    /// 撤销最近一次成功追加或前置的帧，无损恢复接缝覆写区域与上一帧锚点。
     pub fn undo_last(&mut self) -> bool {
         let Some(entry) = self.undo_stack.pop_back() else {
             return false;
         };
         let row_bytes = (self.width as usize) * 4;
-        let prev_len = (entry.prev_body_height as usize) * row_bytes;
-        self.body_pixels.truncate(prev_len);
-        if !entry.overwritten_seam_bytes.is_empty()
-            && entry.seam_dst_byte + entry.overwritten_seam_bytes.len() <= self.body_pixels.len()
-        {
-            self.body_pixels
-                [entry.seam_dst_byte..entry.seam_dst_byte + entry.overwritten_seam_bytes.len()]
-                .copy_from_slice(&entry.overwritten_seam_bytes);
+        if entry.was_first_split {
+            self.header_pixels.clear();
+            self.top_rows_rev.clear();
+            self.top_height = 0;
+            self.latest_footer_pixels.clear();
+            self.fixed_header_h = 0;
+            self.fixed_footer_h = 0;
+            self.sticky_header_h = 0;
+            self.sticky_candidate = (0, 0);
+            self.bottom_height = entry.prev_bottom_height;
+            self.bottom_pixels =
+                entry.prev_last_frame.pixels[..row_bytes * (self.bottom_height as usize)].to_vec();
+            self.viewport_dyn_y = 0;
+            self.last_frame = Some(entry.prev_last_frame);
+            self.last_signed_delta = entry.prev_last_signed_delta;
+            self.frame_count = entry.prev_frame_count;
+            return true;
         }
-        self.body_height = entry.prev_body_height;
+
+        self.top_height = entry.prev_top_height;
+        self.top_rows_rev
+            .truncate((self.top_height as usize) * row_bytes);
+        self.bottom_height = entry.prev_bottom_height;
+        self.bottom_pixels
+            .truncate((self.bottom_height as usize) * row_bytes);
+        self.viewport_dyn_y = entry.prev_viewport_dyn_y;
+
+        if !entry.overwritten_bytes.is_empty() && row_bytes > 0 {
+            let rows = entry.overwritten_bytes.len() / row_bytes;
+            for i in 0..rows {
+                let dyn_y = entry.overwritten_start_dyn + i as u32;
+                let src = &entry.overwritten_bytes[i * row_bytes..(i + 1) * row_bytes];
+                self.write_dyn_row(dyn_y, src);
+            }
+        }
+
         self.fixed_header_h = entry.prev_fixed_header_h;
         self.fixed_footer_h = entry.prev_fixed_footer_h;
         self.sticky_header_h = entry.prev_sticky_header_h;
         self.sticky_candidate = (0, 0);
+        self.header_pixels = entry.prev_header_pixels;
         self.latest_footer_pixels = entry.prev_latest_footer_pixels;
         self.last_frame = Some(entry.prev_last_frame);
-        self.last_delta = entry.prev_last_delta;
+        self.last_signed_delta = entry.prev_last_signed_delta;
         self.frame_count = entry.prev_frame_count;
         true
     }
 
-    /// 推入新抓取的选区画面帧并尝试精确拼接。
+    fn read_dyn_row(&self, dyn_y: u32) -> Option<&[u8]> {
+        let row_bytes = (self.width as usize) * 4;
+        if row_bytes == 0 {
+            return None;
+        }
+        if dyn_y < self.top_height {
+            let rev_idx = (self.top_height - 1 - dyn_y) as usize;
+            self.top_rows_rev
+                .get(rev_idx * row_bytes..(rev_idx + 1) * row_bytes)
+        } else {
+            let bot_idx = (dyn_y - self.top_height) as usize;
+            self.bottom_pixels
+                .get(bot_idx * row_bytes..(bot_idx + 1) * row_bytes)
+        }
+    }
+
+    fn write_dyn_row(&mut self, dyn_y: u32, src: &[u8]) {
+        let row_bytes = (self.width as usize) * 4;
+        if row_bytes == 0 || src.len() != row_bytes {
+            return;
+        }
+        if dyn_y < self.top_height {
+            let rev_idx = (self.top_height - 1 - dyn_y) as usize;
+            let off = rev_idx * row_bytes;
+            if off + row_bytes <= self.top_rows_rev.len() {
+                self.top_rows_rev[off..off + row_bytes].copy_from_slice(src);
+            }
+        } else {
+            let bot_idx = (dyn_y - self.top_height) as usize;
+            let off = bot_idx * row_bytes;
+            if off + row_bytes <= self.bottom_pixels.len() {
+                self.bottom_pixels[off..off + row_bytes].copy_from_slice(src);
+            }
+        }
+    }
+
+    fn snapshot_dyn_range(&self, start_dyn: u32, count: u32) -> Vec<u8> {
+        let row_bytes = (self.width as usize) * 4;
+        let mut out = Vec::with_capacity((count as usize) * row_bytes);
+        for i in 0..count {
+            if let Some(row) = self.read_dyn_row(start_dyn + i) {
+                out.extend_from_slice(row);
+            }
+        }
+        out
+    }
+
+    /// 推入新抓取的选区画面帧并执行双向精确拼接（自动支持向下 Append 与向上 Prepend）。
     pub fn push_frame(&mut self, frame: BgraImage) -> StitchFrameOutcome {
         if frame.width == 0 || frame.height == 0 {
             return StitchFrameOutcome::NoChange;
@@ -154,9 +257,10 @@ impl ScrollStitcher {
                 .config
                 .max_height_px
                 .min(512 * 1024 * 1024 / frame.width.max(1) / 4);
-            self.body_height = frame.height.min(self.config.max_height_px);
+            self.bottom_height = frame.height.min(self.config.max_height_px);
             let row_bytes = (frame.width as usize) * 4;
-            self.body_pixels = frame.pixels[..row_bytes * (self.body_height as usize)].to_vec();
+            self.bottom_pixels = frame.pixels[..row_bytes * (self.bottom_height as usize)].to_vec();
+            self.viewport_dyn_y = 0;
             self.last_frame = Some(frame);
             self.frame_count = 1;
             return StitchFrameOutcome::Initialized;
@@ -168,6 +272,7 @@ impl ScrollStitcher {
 
         let w = frame.width as usize;
         let h = frame.height as usize;
+        let row_bytes = w * 4;
         let base_right = w
             .saturating_sub(self.config.ignore_right_scrollbar_px as usize)
             .max(w / 2)
@@ -187,7 +292,7 @@ impl ScrollStitcher {
             return StitchFrameOutcome::NoChange;
         }
 
-        // 检测并排除左右固定窄边栏或超宽自定义滚动条（最多各裁 25%，保证有效宽 >= 50%）。
+        // 自动排除左右固定窄边栏或超宽自定义滚动条（最多各裁 25%，保证有效宽 >= 50%）。
         let (active_left, active_right) =
             detect_active_horizontal_band(prev, &frame, &row_changed, w, base_right);
 
@@ -238,7 +343,7 @@ impl ScrollStitcher {
             return StitchFrameOutcome::ScrolledTooFast;
         }
 
-        // 2. 在有效动态带内搜索位移（行签名极速粗搜 + 精确 SAD/NCC + 周期速度先验 + 向上回滚识别）。
+        // 2. 在有效动态带内双向对称搜索垂直位移（向下 Down / 向上 Up）。
         let prev_search_bottom = if self.frame_count > 1 && footer_h < self.fixed_footer_h as usize
         {
             h.saturating_sub(self.fixed_footer_h as usize)
@@ -246,54 +351,72 @@ impl ScrollStitcher {
             dyn_bottom
         };
         let match_bottom = prev_search_bottom.min(dyn_bottom);
-        let delta_y = match find_vertical_scroll_delta(
+        let scroll_match = find_vertical_scroll_delta(
             prev,
             &frame,
             dyn_top,
             match_bottom,
             active_left,
             active_right,
-            self.last_delta,
-        ) {
-            ScrollMatch::Down(d) => d,
-            ScrollMatch::Up(d) => return StitchFrameOutcome::ScrolledUp { delta_y: d as u32 },
-            ScrollMatch::None => return StitchFrameOutcome::ScrolledTooFast,
-        };
+            self.last_signed_delta,
+        );
+        if matches!(scroll_match, ScrollMatch::None) {
+            return StitchFrameOutcome::ScrolledTooFast;
+        }
 
-        let row_bytes = w * 4;
-        // 计算新增前状态，用于构建轻量撤销记录。
-        let prev_body_height = self.body_height;
+        // 记录变更前快照用于轻量撤销。
+        let was_first_split = self.frame_count == 1;
+        let prev_top_height = self.top_height;
+        let prev_bottom_height = self.bottom_height;
+        let prev_viewport_dyn_y = self.viewport_dyn_y;
         let prev_fixed_header_h = self.fixed_header_h;
         let prev_fixed_footer_h = self.fixed_footer_h;
         let prev_sticky_header_h = self.sticky_header_h;
+        let prev_header_pixels = self.header_pixels.clone();
         let prev_latest_footer_pixels = self.latest_footer_pixels.clone();
-        let prev_last_delta = self.last_delta;
+        let prev_last_signed_delta = self.last_signed_delta;
         let prev_frame_count = self.frame_count;
 
-        let mut seam_dst_byte = self.body_pixels.len();
-        let mut overwritten_seam_bytes = Vec::new();
-
+        // 3. 维护固定顶栏/底栏与动态正文边界不变式。
         if self.frame_count == 1 {
             self.fixed_header_h = header_h as u32;
             self.fixed_footer_h = footer_h as u32;
-            if footer_h > 0 && (self.body_height as usize) > footer_h {
-                self.body_height -= footer_h as u32;
-                self.body_pixels
-                    .truncate(row_bytes * (self.body_height as usize));
-            }
+            let full_prev = std::mem::take(&mut self.bottom_pixels);
+            self.header_pixels = full_prev[..header_h * row_bytes].to_vec();
+            let dyn_end = h.saturating_sub(footer_h);
+            self.bottom_pixels = full_prev[header_h * row_bytes..dyn_end * row_bytes].to_vec();
+            self.bottom_height = (dyn_end - header_h) as u32;
+            self.latest_footer_pixels = full_prev[dyn_end * row_bytes..h * row_bytes].to_vec();
+            self.viewport_dyn_y = 0;
         } else {
-            // 若后续帧探测到的固定底栏缩小（例如首帧底部偶发静态留白），将原先多裁的 [h-old..h-new) 行补回 body，
-            // 严格维护 dyn_bottom == h - self.fixed_footer_h 不变式，杜绝重复粘连。
-            self.fixed_header_h = header_h as u32;
+            // 若固定顶栏收缩，补回多裁的顶部行（仅当视口在顶端时补入 top_rows_rev）。
+            let old_header = self.fixed_header_h as usize;
+            if header_h < old_header {
+                let restore_rows = old_header - header_h;
+                if self.viewport_dyn_y == 0 {
+                    for y in (header_h..old_header).rev() {
+                        self.top_rows_rev
+                            .extend_from_slice(&prev.pixels[y * row_bytes..(y + 1) * row_bytes]);
+                    }
+                    self.top_height += restore_rows as u32;
+                }
+                self.header_pixels.truncate(header_h * row_bytes);
+                self.fixed_header_h = header_h as u32;
+            }
+            // 若固定底栏收缩（例如首帧底部偶发静止留白），补回 [h-old_footer .. h-footer_h) 至底端。
             let old_footer = self.fixed_footer_h as usize;
             if footer_h < old_footer {
                 let restore_start = h - old_footer;
                 let restore_end = h - footer_h;
                 let restore_rows = restore_end - restore_start;
-                self.body_pixels.extend_from_slice(
-                    &prev.pixels[restore_start * row_bytes..restore_end * row_bytes],
-                );
-                self.body_height += restore_rows as u32;
+                let old_dyn_span = h.saturating_sub(self.fixed_header_h as usize + old_footer);
+                if (self.viewport_dyn_y as usize) + old_dyn_span == self.dyn_total_height() as usize
+                {
+                    self.bottom_pixels.extend_from_slice(
+                        &prev.pixels[restore_start * row_bytes..restore_end * row_bytes],
+                    );
+                    self.bottom_height += restore_rows as u32;
+                }
                 self.fixed_footer_h = footer_h as u32;
             }
         }
@@ -301,103 +424,299 @@ impl ScrollStitcher {
         self.sticky_header_h = next_sticky_h as u32;
         self.sticky_candidate = next_sticky_cand;
 
-        if self.fixed_footer_h > 0 {
-            let fh = self.fixed_footer_h as usize;
-            let f_start = (h - fh) * row_bytes;
-            self.latest_footer_pixels = frame.pixels[f_start..h * row_bytes].to_vec();
-        } else {
-            self.latest_footer_pixels.clear();
-        }
-
-        // 3. 将新增动态滚动行追加至 body_pixels，并执行安全封顶保护。
-        let max_body = self
+        let frame_dyn_span = h.saturating_sub(self.fixed_header_h as usize + self.fixed_footer_h as usize);
+        let max_dyn = self
             .config
             .max_height_px
-            .saturating_sub(self.fixed_footer_h);
-        let remaining = max_body.saturating_sub(self.body_height) as usize;
-        let append_rows = delta_y.min(remaining);
-        if append_rows > 0 {
-            let src_start_y = dyn_bottom - delta_y;
-            let src_byte_start = src_start_y * row_bytes;
-            let src_byte_end = (src_start_y + append_rows) * row_bytes;
-            let growth = (src_byte_end - src_byte_start)
-                .max(self.body_pixels.len() / 4)
-                .min(remaining * row_bytes);
-            if self.body_pixels.len() + src_byte_end - src_byte_start > self.body_pixels.capacity()
-                && self.body_pixels.try_reserve_exact(growth).is_err()
-            {
-                return StitchFrameOutcome::ReachedHeightLimit {
-                    total_height: self.total_height(),
-                };
-            }
-            // 接缝留出顶部缓冲，用后续帧露出的正文覆盖旧帧中下部的悬浮控件。
-            let overlap = match_bottom - dyn_top - delta_y;
-            let seam = dyn_top + overlap / 6;
-            let replace_bytes = (src_start_y - seam) * row_bytes;
-            let dst = self.body_pixels.len() - replace_bytes;
-            if dst < prev_body_height as usize * row_bytes {
-                let save_end = (dst + replace_bytes).min(prev_body_height as usize * row_bytes);
-                seam_dst_byte = dst;
-                overwritten_seam_bytes = self.body_pixels[dst..save_end].to_vec();
-            }
-            self.body_pixels[dst..]
-                .copy_from_slice(&frame.pixels[seam * row_bytes..src_byte_start]);
-            self.body_pixels
-                .extend_from_slice(&frame.pixels[src_byte_start..src_byte_end]);
-            self.body_height += append_rows as u32;
-        }
+            .saturating_sub(self.fixed_header_h + self.fixed_footer_h);
 
-        if let Some(prev_owned) = self.last_frame.replace(frame) {
+        let mut overwritten_start_dyn = 0u32;
+        let mut overwritten_bytes = Vec::new();
+
+        match scroll_match {
+            ScrollMatch::Down(delta_y) => {
+                if self.fixed_footer_h > 0 {
+                    let fh = self.fixed_footer_h as usize;
+                    let f_start = (h - fh) * row_bytes;
+                    self.latest_footer_pixels = frame.pixels[f_start..h * row_bytes].to_vec();
+                } else {
+                    self.latest_footer_pixels.clear();
+                }
+
+                let new_vp = self.viewport_dyn_y as usize + delta_y;
+                let new_end = new_vp + frame_dyn_span;
+                let cur_dyn_total = self.dyn_total_height() as usize;
+
+                if new_end > cur_dyn_total {
+                    let need_append = new_end - cur_dyn_total;
+                    let remaining = max_dyn.saturating_sub(self.dyn_total_height()) as usize;
+                    let append_rows = need_append.min(remaining);
+                    if append_rows == 0 {
+                        return StitchFrameOutcome::ReachedHeightLimit {
+                            total_height: self.total_height(),
+                        };
+                    }
+
+                    let src_start_y = dyn_bottom - need_append;
+                    let src_byte_start = src_start_y * row_bytes;
+                    let src_byte_end = (src_start_y + append_rows) * row_bytes;
+                    let growth = (src_byte_end - src_byte_start)
+                        .max(self.bottom_pixels.len() / 4)
+                        .min(remaining * row_bytes);
+                    if self.bottom_pixels.len() + src_byte_end - src_byte_start
+                        > self.bottom_pixels.capacity()
+                        && self.bottom_pixels.try_reserve_exact(growth).is_err()
+                    {
+                        return StitchFrameOutcome::ReachedHeightLimit {
+                            total_height: self.total_height(),
+                        };
+                    }
+
+                    // 接缝覆写：留出顶部六分之一重叠缓冲，用新帧正文覆盖旧帧中下部的悬浮箭头。
+                    let overlap = match_bottom.saturating_sub(dyn_top + delta_y);
+                    let seam = dyn_top + overlap / 6;
+                    if src_start_y > seam {
+                        let replace_rows = (src_start_y - seam).min(cur_dyn_total);
+                        let dst_start_dyn = (cur_dyn_total - replace_rows) as u32;
+                        if !was_first_split {
+                            overwritten_start_dyn = dst_start_dyn;
+                            overwritten_bytes =
+                                self.snapshot_dyn_range(dst_start_dyn, replace_rows as u32);
+                        }
+                        let src_seam_base = src_start_y - replace_rows;
+                        for r in 0..replace_rows {
+                            let sy = src_seam_base + r;
+                            self.write_dyn_row(
+                                dst_start_dyn + r as u32,
+                                &frame.pixels[sy * row_bytes..(sy + 1) * row_bytes],
+                            );
+                        }
+                    }
+
+                    self.bottom_pixels
+                        .extend_from_slice(&frame.pixels[src_byte_start..src_byte_end]);
+                    self.bottom_height += append_rows as u32;
+                    self.viewport_dyn_y = (self.dyn_total_height() as usize)
+                        .saturating_sub(frame_dyn_span) as u32;
+
+                    self.push_undo(
+                        was_first_split,
+                        prev_top_height,
+                        prev_bottom_height,
+                        prev_viewport_dyn_y,
+                        overwritten_start_dyn,
+                        overwritten_bytes,
+                        prev_fixed_header_h,
+                        prev_fixed_footer_h,
+                        prev_sticky_header_h,
+                        prev_header_pixels,
+                        prev_latest_footer_pixels,
+                        prev_last_signed_delta,
+                        prev_frame_count,
+                        frame,
+                        delta_y as i32,
+                    );
+
+                    let total = self.total_height();
+                    if total >= self.config.max_height_px {
+                        StitchFrameOutcome::ReachedHeightLimit {
+                            total_height: total,
+                        }
+                    } else {
+                        StitchFrameOutcome::Appended {
+                            delta_y: append_rows as u32,
+                            total_height: total,
+                        }
+                    }
+                } else {
+                    // 在已拼接画布内向下移动（如刚才往上滚后滚回），持续追踪视口与锚点。
+                    self.viewport_dyn_y = new_vp as u32;
+                    self.last_frame = Some(frame);
+                    self.last_signed_delta = Some(delta_y as i32);
+                    StitchFrameOutcome::MovedInCanvas {
+                        total_height: self.total_height(),
+                    }
+                }
+            }
+
+            ScrollMatch::Up(delta_y) => {
+                let signed_new_vp = self.viewport_dyn_y as i64 - delta_y as i64;
+                if signed_new_vp < 0 {
+                    let need_prepend = (-signed_new_vp) as usize;
+                    let remaining = max_dyn.saturating_sub(self.dyn_total_height()) as usize;
+                    let prepend_rows = need_prepend.min(remaining);
+                    if prepend_rows == 0 {
+                        return StitchFrameOutcome::ReachedHeightLimit {
+                            total_height: self.total_height(),
+                        };
+                    }
+
+                    let growth = (prepend_rows * row_bytes)
+                        .max(self.top_rows_rev.len() / 4)
+                        .min(remaining * row_bytes);
+                    if self.top_rows_rev.len() + prepend_rows * row_bytes
+                        > self.top_rows_rev.capacity()
+                        && self.top_rows_rev.try_reserve_exact(growth).is_err()
+                    {
+                        return StitchFrameOutcome::ReachedHeightLimit {
+                            total_height: self.total_height(),
+                        };
+                    }
+
+                    // 向上滚对称接缝覆写：保留底部六分之一重叠缓冲，用新帧正文覆盖旧帧中上部悬浮控件。
+                    let overlap = match_bottom.saturating_sub(dyn_top + delta_y);
+                    let src_new_start = dyn_top;
+                    let src_overlap_start = dyn_top + need_prepend;
+                    let seam_end_in_curr =
+                        (dyn_top + delta_y + (overlap * 5) / 6).min(match_bottom);
+                    if seam_end_in_curr > src_overlap_start {
+                        let replace_rows =
+                            (seam_end_in_curr - src_overlap_start).min(self.dyn_total_height() as usize);
+                        if !was_first_split {
+                            overwritten_start_dyn = 0;
+                            overwritten_bytes = self.snapshot_dyn_range(0, replace_rows as u32);
+                        }
+                        for r in 0..replace_rows {
+                            let sy = src_overlap_start + r;
+                            self.write_dyn_row(
+                                r as u32,
+                                &frame.pixels[sy * row_bytes..(sy + 1) * row_bytes],
+                            );
+                        }
+                    }
+
+                    // 倒序将新露出的顶部行追加到 top_rows_rev 末尾（O(prepend_rows) 零整图搬移）。
+                    // 若受高度上限截断，保留离旧顶最近的 prepend_rows 行确保无缝连续。
+                    let copy_start = src_new_start + (need_prepend - prepend_rows);
+                    let copy_end = src_new_start + need_prepend;
+                    for sy in (copy_start..copy_end).rev() {
+                        self.top_rows_rev.extend_from_slice(
+                            &frame.pixels[sy * row_bytes..(sy + 1) * row_bytes],
+                        );
+                    }
+                    self.top_height += prepend_rows as u32;
+                    self.viewport_dyn_y = 0;
+
+                    if self.fixed_header_h > 0 {
+                        let hh = self.fixed_header_h as usize;
+                        self.header_pixels = frame.pixels[..hh * row_bytes].to_vec();
+                    }
+
+                    self.push_undo(
+                        was_first_split,
+                        prev_top_height,
+                        prev_bottom_height,
+                        prev_viewport_dyn_y,
+                        overwritten_start_dyn,
+                        overwritten_bytes,
+                        prev_fixed_header_h,
+                        prev_fixed_footer_h,
+                        prev_sticky_header_h,
+                        prev_header_pixels,
+                        prev_latest_footer_pixels,
+                        prev_last_signed_delta,
+                        prev_frame_count,
+                        frame,
+                        -(delta_y as i32),
+                    );
+
+                    let total = self.total_height();
+                    if total >= self.config.max_height_px {
+                        StitchFrameOutcome::ReachedHeightLimit {
+                            total_height: total,
+                        }
+                    } else {
+                        StitchFrameOutcome::Prepended {
+                            delta_y: prepend_rows as u32,
+                            total_height: total,
+                        }
+                    }
+                } else {
+                    // 在已拼接画布内向上回滚，持续追踪视口与 last_frame（继续往上越过顶部即可自动向上拼接）。
+                    self.viewport_dyn_y = signed_new_vp as u32;
+                    self.last_frame = Some(frame);
+                    self.last_signed_delta = Some(-(delta_y as i32));
+                    StitchFrameOutcome::MovedInCanvas {
+                        total_height: self.total_height(),
+                    }
+                }
+            }
+
+            ScrollMatch::None => unreachable!(),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_undo(
+        &mut self,
+        was_first_split: bool,
+        prev_top_height: u32,
+        prev_bottom_height: u32,
+        prev_viewport_dyn_y: u32,
+        overwritten_start_dyn: u32,
+        overwritten_bytes: Vec<u8>,
+        prev_fixed_header_h: u32,
+        prev_fixed_footer_h: u32,
+        prev_sticky_header_h: u32,
+        prev_header_pixels: Vec<u8>,
+        prev_latest_footer_pixels: Vec<u8>,
+        prev_last_signed_delta: Option<i32>,
+        prev_frame_count: u32,
+        new_frame: BgraImage,
+        signed_delta: i32,
+    ) {
+        if let Some(prev_owned) = self.last_frame.replace(new_frame) {
             if self.undo_stack.len() >= MAX_UNDO_STEPS {
                 self.undo_stack.pop_front();
             }
             self.undo_stack.push_back(UndoEntry {
-                prev_body_height,
-                seam_dst_byte,
-                overwritten_seam_bytes,
+                was_first_split,
+                prev_top_height,
+                prev_bottom_height,
+                prev_viewport_dyn_y,
+                overwritten_start_dyn,
+                overwritten_bytes,
                 prev_fixed_header_h,
                 prev_fixed_footer_h,
                 prev_sticky_header_h,
+                prev_header_pixels,
                 prev_latest_footer_pixels,
                 prev_last_frame: prev_owned,
-                prev_last_delta,
+                prev_last_signed_delta,
                 prev_frame_count,
             });
         }
-        self.last_delta = Some(delta_y);
+        self.last_signed_delta = Some(signed_delta);
         self.frame_count += 1;
-
-        let total = self.total_height();
-        if total >= self.config.max_height_px {
-            StitchFrameOutcome::ReachedHeightLimit {
-                total_height: total,
-            }
-        } else {
-            StitchFrameOutcome::Appended {
-                delta_y: delta_y as u32,
-                total_height: total,
-            }
-        }
     }
 
-    /// 零拷贝访问虚拟长图中的指定行像素切片（自动拼接 body 与 footer）。
+    /// 零拷贝访问虚拟长图中的指定行像素切片（自动拼接 header + top + bottom + footer）。
     fn row_slice(&self, y: u32) -> Option<&[u8]> {
         let row_bytes = (self.width as usize) * 4;
         if row_bytes == 0 {
             return None;
         }
-        if y < self.body_height {
+        if y < self.fixed_header_h {
             let off = (y as usize) * row_bytes;
-            self.body_pixels.get(off..off + row_bytes)
-        } else {
-            let fy = y - self.body_height;
-            let off = (fy as usize) * row_bytes;
-            self.latest_footer_pixels.get(off..off + row_bytes)
+            return self.header_pixels.get(off..off + row_bytes);
         }
+        let dyn_y = y - self.fixed_header_h;
+        let dyn_h = self.dyn_total_height();
+        if dyn_y < dyn_h {
+            return self.read_dyn_row(dyn_y);
+        }
+        let fy = dyn_y - dyn_h;
+        let off = (fy as usize) * row_bytes;
+        self.latest_footer_pixels.get(off..off + row_bytes)
     }
 
-    /// 零整图拷贝渲染实时缩略图（展示最新底部区域，供采集中侧边预览条使用）。
-    pub fn render_live_thumbnail(&self, thumb_w: u32, max_thumb_h: u32) -> Option<BgraImage> {
+    /// 零整图拷贝渲染实时缩略图（`anchor_top == false` 锚定最新底部，`anchor_top == true` 锚定最新顶部）。
+    pub fn render_live_thumbnail_anchored(
+        &self,
+        thumb_w: u32,
+        max_thumb_h: u32,
+        anchor_top: bool,
+    ) -> Option<BgraImage> {
         let total_h = self.total_height();
         if self.width == 0 || total_h == 0 || thumb_w == 0 || max_thumb_h == 0 {
             return None;
@@ -406,11 +725,20 @@ impl ScrollStitcher {
         let scaled_total_h = ((total_h as f32) * scale).ceil().max(1.0) as u32;
         let out_h = scaled_total_h.min(max_thumb_h);
         let src_span_h = (out_h as f32 / scale).min(total_h as f32);
-        let src_start_y = (total_h as f32 - src_span_h).max(0.0);
+        let src_start_y = if anchor_top {
+            0.0
+        } else {
+            (total_h as f32 - src_span_h).max(0.0)
+        };
         self.render_preview_viewport(thumb_w, out_h, src_start_y, src_span_h)
     }
 
-    /// 零整图拷贝渲染预览视口 BGRA 位图（直接从 `body_pixels` + `latest_footer_pixels` 采样，不复制整张长图）。
+    /// 零整图拷贝渲染实时缩略图（默认展示最新底部区域）。
+    pub fn render_live_thumbnail(&self, thumb_w: u32, max_thumb_h: u32) -> Option<BgraImage> {
+        self.render_live_thumbnail_anchored(thumb_w, max_thumb_h, false)
+    }
+
+    /// 零整图拷贝渲染预览视口 BGRA 位图（直接采样，不复制整张长图）。
     pub fn render_preview_viewport(
         &self,
         out_w: u32,
@@ -472,23 +800,11 @@ impl ScrollStitcher {
         })
     }
 
-    /// 结束滚屏并输出完整无损长图（精准保留首帧顶栏与末帧底栏），同时释放内部缓冲。
+    /// 结束滚屏并输出完整无损长图，同时释放内部缓冲。
     pub fn take_final(&mut self) -> Option<BgraImage> {
-        if self.width == 0 || self.total_height() == 0 {
-            return None;
-        }
-        let height = self.total_height();
-        self.last_frame = None;
-        self.undo_stack.clear();
-        let mut pixels = std::mem::take(&mut self.body_pixels);
-        pixels.append(&mut self.latest_footer_pixels);
-        let width = self.width;
+        let out = self.finalize();
         *self = Self::new(self.config);
-        Some(BgraImage {
-            width,
-            height,
-            pixels,
-        })
+        out
     }
 
     pub fn finalize(&self) -> Option<BgraImage> {
@@ -524,7 +840,6 @@ fn detect_active_horizontal_band(
     if strips < 8 {
         return (0, base_right);
     }
-    // 选取变化行子集（最多 16 行）做列带差分。
     let changed_rows: Vec<usize> = row_changed
         .iter()
         .enumerate()
@@ -574,7 +889,7 @@ fn detect_active_horizontal_band(
     }
 }
 
-/// 为图像每行在 `[active_left..active_right)` 内构建 64 维紧凑亮度签名（单行占 1 条 CPU cache line）。
+/// 为图像每行在 `[active_left..active_right)` 内构建 64 维紧凑亮度签名。
 fn build_row_signatures(
     img: &BgraImage,
     dyn_top: usize,
@@ -648,13 +963,110 @@ fn compare_row_sad(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ScrollMatch {
     Down(usize),
     Up(usize),
     None,
 }
 
-/// 在动态滚动带 `[dyn_top..dyn_bottom)` 中精确匹配垂直位移（行签名高速粗搜 + Top-K 原像素 SAD/NCC + 周期先验 + 回滚识别）。
+/// 在单方向上执行行签名粗搜 + 原像素精确 SAD/NCC 校验，返回最优 `(delta, mean_sad)`。
+#[allow(clippy::too_many_arguments)]
+fn search_one_direction(
+    prev: &BgraImage,
+    curr: &BgraImage,
+    sig_prev: &[u8],
+    sig_curr: &[u8],
+    dyn_top: usize,
+    dyn_h: usize,
+    max_delta: usize,
+    active_left: usize,
+    active_right: usize,
+    downward: bool,
+    prior_mag: Option<usize>,
+) -> Option<(usize, f32)> {
+    let mut candidates: Vec<(usize, f32)> = Vec::with_capacity(max_delta);
+    for delta in 1..=max_delta {
+        let overlap_h = dyn_h - delta;
+        let sample_lines = 20usize.min(overlap_h);
+        let row_step = (overlap_h / sample_lines).max(1);
+        let mut err_sum = 0u64;
+        let mut rows = 0usize;
+        let mut r = 0usize;
+        while r < overlap_h {
+            let e = if downward {
+                compare_sig_row(sig_prev, delta + r, sig_curr, r)
+            } else {
+                compare_sig_row(sig_prev, r, sig_curr, delta + r)
+            };
+            err_sum += e as u64;
+            rows += 1;
+            r += row_step;
+        }
+        candidates.push((delta, err_sum as f32 / (rows.max(1) * ROW_SIG_LEN) as f32));
+    }
+    candidates.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+
+    let mut shortlist: Vec<usize> = Vec::with_capacity(12);
+    for &(delta, _) in &candidates {
+        if shortlist.len() >= 8 {
+            break;
+        }
+        if shortlist.iter().all(|&d| d.abs_diff(delta) > 3) {
+            shortlist.push(delta);
+        }
+    }
+    for &(delta, _) in candidates.iter().take(3) {
+        if !shortlist.contains(&delta) {
+            shortlist.push(delta);
+        }
+    }
+    if let Some(ld) = prior_mag {
+        if ld >= 1 && ld <= max_delta && !shortlist.contains(&ld) {
+            shortlist.push(ld);
+        }
+    }
+
+    let mut verified: Vec<(usize, f32)> = Vec::new();
+    for delta in shortlist {
+        let overlap_h = dyn_h - delta;
+        let (start_a, start_b) = if downward {
+            (dyn_top + delta, dyn_top)
+        } else {
+            (dyn_top, dyn_top + delta)
+        };
+        let (mean_sad, ncc) = verify_candidate(
+            prev,
+            curr,
+            start_a,
+            start_b,
+            overlap_h,
+            active_left,
+            active_right,
+        );
+        if mean_sad <= 14.0 && ncc >= 0.78 {
+            verified.push((delta, mean_sad));
+        }
+    }
+
+    if verified.is_empty() {
+        return None;
+    }
+    verified.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+    let best_sad = verified[0].1;
+    if let Some(ld) = prior_mag {
+        if let Some(&chosen) = verified
+            .iter()
+            .filter(|&&(_, sad)| sad <= best_sad + 1.8)
+            .min_by_key(|&&(d, _)| d.abs_diff(ld))
+        {
+            return Some(chosen);
+        }
+    }
+    Some(verified[0])
+}
+
+/// 在动态滚动带 `[dyn_top..dyn_bottom)` 中双向对称匹配垂直位移（Down 与 Up 同等精度择优）。
 fn find_vertical_scroll_delta(
     prev: &BgraImage,
     curr: &BgraImage,
@@ -662,7 +1074,7 @@ fn find_vertical_scroll_delta(
     dyn_bottom: usize,
     active_left: usize,
     active_right: usize,
-    last_delta: Option<usize>,
+    last_signed_delta: Option<i32>,
 ) -> ScrollMatch {
     let dyn_h = dyn_bottom - dyn_top;
     let min_overlap = (dyn_h / 5).clamp(24, 64);
@@ -674,116 +1086,54 @@ fn find_vertical_scroll_delta(
     let sig_prev = build_row_signatures(prev, dyn_top, dyn_bottom, active_left, active_right);
     let sig_curr = build_row_signatures(curr, dyn_top, dyn_bottom, active_left, active_right);
 
-    // 1. 向下滚动粗搜：在行签名上均匀采样 20 行计算 L1 误差。
-    let mut candidates: Vec<(usize, f32)> = Vec::with_capacity(max_delta);
-    for delta in 1..=max_delta {
-        let overlap_h = dyn_h - delta;
-        let sample_lines = 20usize.min(overlap_h);
-        let row_step = (overlap_h / sample_lines).max(1);
-        let mut err_sum = 0u64;
-        let mut rows = 0usize;
-        let mut r = 0usize;
-        while r < overlap_h {
-            err_sum += compare_sig_row(&sig_prev, delta + r, &sig_curr, r) as u64;
-            rows += 1;
-            r += row_step;
-        }
-        candidates.push((delta, err_sum as f32 / (rows.max(1) * ROW_SIG_LEN) as f32));
-    }
-    candidates.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+    let down_prior = last_signed_delta.filter(|&d| d > 0).map(|d| d as usize);
+    let up_prior = last_signed_delta.filter(|&d| d < 0).map(|d| (-d) as usize);
 
-    // 挑选非邻域 Top-8 候选（保证周期性多峰都被检查），并补充上一帧步长邻域候选。
-    let mut shortlist: Vec<usize> = Vec::with_capacity(12);
-    for &(delta, _) in &candidates {
-        if shortlist.len() >= 8 {
-            break;
-        }
-        if shortlist.iter().all(|&d| d.abs_diff(delta) > 3) {
-            shortlist.push(delta);
-        }
-    }
-    // 同时补充绝对 Top-3（避免精细峰恰好落在邻域内）。
-    for &(delta, _) in candidates.iter().take(3) {
-        if !shortlist.contains(&delta) {
-            shortlist.push(delta);
-        }
-    }
-    if let Some(ld) = last_delta {
-        if ld >= 1 && ld <= max_delta && !shortlist.contains(&ld) {
-            shortlist.push(ld);
-        }
-    }
+    let down_best = search_one_direction(
+        prev,
+        curr,
+        &sig_prev,
+        &sig_curr,
+        dyn_top,
+        dyn_h,
+        max_delta,
+        active_left,
+        active_right,
+        true,
+        down_prior,
+    );
+    let up_best = search_one_direction(
+        prev,
+        curr,
+        &sig_prev,
+        &sig_curr,
+        dyn_top,
+        dyn_h,
+        max_delta,
+        active_left,
+        active_right,
+        false,
+        up_prior,
+    );
 
-    // 2. 在原像素上做精确 SAD + NCC 验证。
-    let mut verified: Vec<(usize, f32)> = Vec::new();
-    for delta in shortlist {
-        let overlap_h = dyn_h - delta;
-        let (mean_sad, ncc) = verify_candidate(
-            prev,
-            curr,
-            dyn_top + delta,
-            dyn_top,
-            overlap_h,
-            active_left,
-            active_right,
-        );
-        if mean_sad <= 14.0 && ncc >= 0.78 {
-            verified.push((delta, mean_sad));
-        }
-    }
-
-    if !verified.is_empty() {
-        verified.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
-        let best_sad = verified[0].1;
-        // 周期性纹理（等高表格/聊天记录/代码缩进）消歧：若有多个低误差峰接近最优，优先匹配历史滚动步长先验。
-        if let Some(ld) = last_delta {
-            if let Some(&(chosen, _)) = verified
-                .iter()
-                .filter(|&&(_, sad)| sad <= best_sad + 1.8)
-                .min_by_key(|&&(d, _)| d.abs_diff(ld))
-            {
-                return ScrollMatch::Down(chosen);
+    match (down_best, up_best) {
+        (Some((dd, dsad)), Some((ud, usad))) => {
+            if (dsad - usad).abs() <= 1.2 {
+                if last_signed_delta.is_some_and(|d| d < 0) {
+                    ScrollMatch::Up(ud)
+                } else {
+                    ScrollMatch::Down(dd)
+                }
+            } else if dsad <= usad {
+                ScrollMatch::Down(dd)
+            } else {
+                ScrollMatch::Up(ud)
             }
         }
-        return ScrollMatch::Down(verified[0].0);
+        (Some((dd, _)), None) => ScrollMatch::Down(dd),
+        (None, Some((ud, _))) => ScrollMatch::Up(ud),
+        (None, None) => ScrollMatch::None,
     }
-
-    // 3. 向下未命中时检查是否为向上回滚（避免用户往回滚时误报“滚动过快”）。
-    let mut up_best: Option<(usize, f32)> = None;
-    for up_delta in 1..=max_delta {
-        let overlap_h = dyn_h - up_delta;
-        let sample_lines = 16usize.min(overlap_h);
-        let row_step = (overlap_h / sample_lines).max(1);
-        let mut err_sum = 0u64;
-        let mut rows = 0usize;
-        let mut r = 0usize;
-        while r < overlap_h {
-            err_sum += compare_sig_row(&sig_prev, r, &sig_curr, up_delta + r) as u64;
-            rows += 1;
-            r += row_step;
-        }
-        let score = err_sum as f32 / (rows.max(1) * ROW_SIG_LEN) as f32;
-        if up_best.is_none_or(|(_, s)| score < s) {
-            up_best = Some((up_delta, score));
-        }
-    }
-    if let Some((up_delta, _)) = up_best {
-        let overlap_h = dyn_h - up_delta;
-        let (mean_sad, ncc) = verify_candidate(
-            prev,
-            curr,
-            dyn_top,
-            dyn_top + up_delta,
-            overlap_h,
-            active_left,
-            active_right,
-        );
-        if mean_sad <= 12.0 && ncc >= 0.82 {
-            return ScrollMatch::Up(up_delta);
-        }
-    }
-
-    ScrollMatch::None
 }
 
 fn verify_candidate(
@@ -907,7 +1257,6 @@ fn compute_overlap_ncc(
     }
     let std_a = (da2 / n as f64).sqrt();
     let std_b = (db2 / n as f64).sqrt();
-    // 纯平无纹理空白区拒绝匹配防误判 delta=1；但对含清晰局部文字/分割线的大留白文档适度放行。
     let has_local_texture = std_a >= 1.1 && std_b >= 1.1 && max_row_var >= 6.5;
     if (std_a < 2.5 || std_b < 2.5) && !has_local_texture {
         return 0.0;
@@ -976,7 +1325,6 @@ fn normalize_ocr_line(line: &str) -> String {
         .collect()
 }
 
-/// 计算两行归一化字符串的相似度（Levenshtein 编辑距离比），容忍分块边界的单字/标点微差。
 fn ocr_lines_similar(a: &str, b: &str) -> bool {
     if a == b {
         return true;
@@ -1025,7 +1373,6 @@ pub fn merge_chunked_ocr_text(chunk_texts: &[String]) -> String {
             merged.extend(lines);
             continue;
         }
-        // 查找前一块尾部与当前块头部的最长连续重叠行（最多比对 10 行，先精确再近似）。
         let max_k = merged.len().min(lines.len()).min(10);
         let mut overlap_k = 0usize;
         for k in (1..=max_k).rev() {
@@ -1189,6 +1536,108 @@ mod tests {
     }
 
     #[test]
+    fn test_upward_scroll_capture_prepends_exact_pixels_and_supports_undo() {
+        // 模拟聊天记录/日志从最底部不断向上滚屏截长图（5 帧连续向上，含固定头尾）
+        let page = make_synthetic_long_page(280, 900);
+        let view_h = 260;
+        let header_h = 24;
+        let footer_h = 20;
+
+        let mut stitcher = ScrollStitcher::new(ScrollStitchConfig::default());
+        let offsets = [420, 340, 250, 160, 70];
+        assert_eq!(
+            stitcher.push_frame(slice_frame_with_fixed_bars(
+                &page, offsets[0], view_h, header_h, footer_h
+            )),
+            StitchFrameOutcome::Initialized
+        );
+        for (&prev_off, &cur_off) in offsets.iter().zip(offsets.iter().skip(1)) {
+            let expected_delta = prev_off - cur_off;
+            let out = stitcher.push_frame(slice_frame_with_fixed_bars(
+                &page, cur_off, view_h, header_h, footer_h,
+            ));
+            assert!(
+                matches!(out, StitchFrameOutcome::Prepended { delta_y, .. } if delta_y == expected_delta),
+                "向上滚动应精准前置 {expected_delta}px，实际: {out:?}"
+            );
+        }
+
+        let expected = slice_frame_with_fixed_bars(&page, 70, view_h + 350, header_h, footer_h);
+        let actual = stitcher.finalize().unwrap();
+        assert_eq!(actual.height, expected.height);
+        assert_eq!(
+            actual
+                .pixels
+                .iter()
+                .zip(&expected.pixels)
+                .position(|(a, b)| a != b),
+            None,
+            "连续向上滚动拼接结果必须与真实长页逐字节一致"
+        );
+
+        // 验证撤销最近一次向上前置
+        assert!(stitcher.undo_last());
+        assert_eq!(stitcher.total_height(), view_h + 260);
+    }
+
+    #[test]
+    fn test_bidirectional_scroll_never_falsely_triggers_too_fast() {
+        // 先向下滚 2 帧，再连续向上回滚超过首帧继续往上扩展，全程不得误报 ScrolledTooFast
+        let page = make_synthetic_long_page(260, 900);
+        let view_h = 240;
+        let mut stitcher = ScrollStitcher::new(ScrollStitchConfig::default());
+        stitcher.push_frame(slice_frame_with_fixed_bars(&page, 200, view_h, 0, 0));
+        assert!(matches!(
+            stitcher.push_frame(slice_frame_with_fixed_bars(&page, 280, view_h, 0, 0)),
+            StitchFrameOutcome::Appended { delta_y: 80, .. }
+        ));
+        assert!(matches!(
+            stitcher.push_frame(slice_frame_with_fixed_bars(&page, 360, view_h, 0, 0)),
+            StitchFrameOutcome::Appended { delta_y: 80, .. }
+        ));
+        // 往回滚回已拼接区内，不重复增加高度也不报过快
+        assert_eq!(
+            stitcher.push_frame(slice_frame_with_fixed_bars(&page, 260, view_h, 0, 0)),
+            StitchFrameOutcome::MovedInCanvas {
+                total_height: view_h + 160
+            }
+        );
+        assert_eq!(
+            stitcher.push_frame(slice_frame_with_fixed_bars(&page, 200, view_h, 0, 0)),
+            StitchFrameOutcome::MovedInCanvas {
+                total_height: view_h + 160
+            }
+        );
+        // 继续向上滚越过首帧顶部 200 -> 110 -> 30，自动无缝前置拼接
+        assert_eq!(
+            stitcher.push_frame(slice_frame_with_fixed_bars(&page, 110, view_h, 0, 0)),
+            StitchFrameOutcome::Prepended {
+                delta_y: 90,
+                total_height: view_h + 250
+            }
+        );
+        assert_eq!(
+            stitcher.push_frame(slice_frame_with_fixed_bars(&page, 30, view_h, 0, 0)),
+            StitchFrameOutcome::Prepended {
+                delta_y: 80,
+                total_height: view_h + 330
+            }
+        );
+
+        let expected = slice_frame_with_fixed_bars(&page, 30, view_h + 330, 0, 0);
+        let actual = stitcher.take_final().unwrap();
+        assert_eq!(actual.height, expected.height);
+        assert_eq!(
+            actual
+                .pixels
+                .iter()
+                .zip(&expected.pixels)
+                .position(|(a, b)| a != b),
+            None
+        );
+    }
+
+    #[test]
     fn test_stitch_detects_scroll_too_fast_and_caps_max_height() {
         let page = make_synthetic_long_page(200, 900);
         let mut stitcher = ScrollStitcher::new(ScrollStitchConfig {
@@ -1215,29 +1664,6 @@ mod tests {
     }
 
     #[test]
-    fn test_stitch_detects_scroll_up_and_supports_undo() {
-        let page = make_synthetic_long_page(260, 900);
-        let mut stitcher = ScrollStitcher::new(ScrollStitchConfig::default());
-        let f0 = slice_frame_with_fixed_bars(&page, 0, 260, 0, 0);
-        let f1 = slice_frame_with_fixed_bars(&page, 80, 260, 0, 0);
-        let f2 = slice_frame_with_fixed_bars(&page, 160, 260, 0, 0);
-        let f_back = slice_frame_with_fixed_bars(&page, 100, 260, 0, 0);
-
-        stitcher.push_frame(f0);
-        stitcher.push_frame(f1);
-        stitcher.push_frame(f2);
-        assert_eq!(stitcher.total_height(), 420);
-        assert_eq!(
-            stitcher.push_frame(f_back),
-            StitchFrameOutcome::ScrolledUp { delta_y: 60 }
-        );
-        assert!(stitcher.can_undo());
-        assert!(stitcher.undo_last());
-        assert_eq!(stitcher.total_height(), 340);
-        assert_eq!(stitcher.frame_count, 2);
-    }
-
-    #[test]
     fn test_stitch_handles_delayed_sticky_header_and_dpi_scrollbar() {
         let cfg = ScrollStitchConfig::for_dpi(30_000, 2.0);
         assert_eq!(cfg.ignore_right_scrollbar_px, 40);
@@ -1246,7 +1672,6 @@ mod tests {
         let mut stitcher = ScrollStitcher::new(cfg);
         let f0 = slice_frame_with_fixed_bars(&page, 0, 280, 0, 0);
         let f1 = slice_frame_with_fixed_bars(&page, 70, 280, 0, 0);
-        // 第 3~5 帧出现 32px 延迟吸顶栏
         let f2 = slice_frame_with_fixed_bars(&page, 140, 280, 32, 0);
         let f3 = slice_frame_with_fixed_bars(&page, 210, 280, 32, 0);
         let f4 = slice_frame_with_fixed_bars(&page, 280, 280, 32, 0);
@@ -1284,7 +1709,6 @@ mod tests {
         ]);
         assert_eq!(merged, "第1行\n第2行\n重叠行A\n重叠行B\n第5行\n第6行");
 
-        // 近似行去重：分块边缘标点全半角或单字空格抖动也能准确合并
         let fuzzy = merge_chunked_ocr_text(&[
             "第一段内容\nLumiPin 滚动长截图支持自动拼接，测试一下！".to_string(),
             "LumiPin滚动长截图支持自动拼接,测试一下!\n第二段内容".to_string(),
@@ -1363,7 +1787,7 @@ mod tests {
         stitcher.push_frame(slice_frame_with_fixed_bars(&page, 100, 240, 0, 0));
         assert_eq!(stitcher.total_height(), 340);
 
-        let thumb = stitcher.render_live_thumbnail(120, 200).unwrap();
+        let thumb = stitcher.render_live_thumbnail_anchored(120, 200, true).unwrap();
         assert_eq!(thumb.width, 120);
         assert!(thumb.height > 0 && thumb.height <= 200);
 
