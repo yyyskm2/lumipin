@@ -427,17 +427,120 @@ impl AnnotationDoc {
         Some(next)
     }
 
-    /// 命中测试顶层矢量图元（从后向前，优先命中最新绘制元素；跳过透明橡皮擦笔触）。
+    /// 命中测试顶层矢量图元（遵循视觉渲染层级：优先命中顶层非马赛克矢量，其次命中底层马赛克；跳过透明橡皮擦）。
     pub fn hit_test(&self, x: f32, y: f32, tol: f32) -> Option<u64> {
         for item in self.items.iter().rev() {
-            if matches!(item.kind, AnnotationKind::EraserStroke { .. }) {
+            if matches!(
+                item.kind,
+                AnnotationKind::EraserStroke { .. }
+                    | AnnotationKind::MosaicRect { .. }
+                    | AnnotationKind::MosaicBrush { .. }
+            ) {
                 continue;
             }
             if hit_test_item(item, x, y, tol) {
                 return Some(item.id);
             }
         }
+        for item in self.items.iter().rev() {
+            if matches!(
+                item.kind,
+                AnnotationKind::MosaicRect { .. } | AnnotationKind::MosaicBrush { .. }
+            ) && hit_test_item(item, x, y, tol)
+            {
+                return Some(item.id);
+            }
+        }
         None
+    }
+
+    /// 工具感知命中测试：防止底层马赛克（或大面积实心图元）在切换为序号/文字/画笔/形状等绘图工具后抢占点击。
+    /// - 无工具 / `Select`：允许命中任意已有图元（顶层矢量优先于底层马赛克）。
+    /// - `Eraser` / `Pen` / `Highlighter`：直接起笔，不拦截命中已有图元。
+    /// - `StepNumber` / `Text` / `Arrow` / `Polyline`：仅命中同类已有图元（方便微调刚贴好的同类标注），点击马赛克或其他区域直接新建。
+    /// - `Rect` / `Ellipse`：仅命中同类图元边框，允许在实心框或马赛克内自由新建。
+    /// - `Mosaic`：仅命中 `MosaicRect` 边框（不命中实心内部，也不命中 `MosaicBrush`），既支持拖拽边框平移，也支持在马赛克上叠加新打码。
+    pub fn hit_test_for_tool(
+        &self,
+        tool: Option<AnnotationTool>,
+        x: f32,
+        y: f32,
+        tol: f32,
+    ) -> Option<u64> {
+        let Some(active) = tool else {
+            return self.hit_test(x, y, tol);
+        };
+        match active {
+            AnnotationTool::Select => self.hit_test(x, y, tol),
+            AnnotationTool::Eraser | AnnotationTool::Pen | AnnotationTool::Highlighter => None,
+            AnnotationTool::StepNumber => self
+                .items
+                .iter()
+                .rev()
+                .find(|it| {
+                    matches!(it.kind, AnnotationKind::StepNumber { .. })
+                        && hit_test_item(it, x, y, tol)
+                })
+                .map(|it| it.id),
+            AnnotationTool::Text => self
+                .items
+                .iter()
+                .rev()
+                .find(|it| {
+                    matches!(it.kind, AnnotationKind::Text { .. }) && hit_test_item(it, x, y, tol)
+                })
+                .map(|it| it.id),
+            AnnotationTool::Arrow => self
+                .items
+                .iter()
+                .rev()
+                .find(|it| {
+                    matches!(it.kind, AnnotationKind::Arrow { .. }) && hit_test_item(it, x, y, tol)
+                })
+                .map(|it| it.id),
+            AnnotationTool::Polyline => self
+                .items
+                .iter()
+                .rev()
+                .find(|it| {
+                    matches!(it.kind, AnnotationKind::Polyline { .. })
+                        && hit_test_item(it, x, y, tol)
+                })
+                .map(|it| it.id),
+            AnnotationTool::Rect => self
+                .items
+                .iter()
+                .rev()
+                .find(|it| match it.kind {
+                    AnnotationKind::Rect { x0, y0, x1, y1 } => {
+                        hit_test_rect_border(x0, y0, x1, y1, x, y, tol + it.style.stroke_width * 0.5)
+                    }
+                    _ => false,
+                })
+                .map(|it| it.id),
+            AnnotationTool::Ellipse => self
+                .items
+                .iter()
+                .rev()
+                .find(|it| match it.kind {
+                    AnnotationKind::Ellipse { x0, y0, x1, y1 } => {
+                        hit_test_ellipse_border(x0, y0, x1, y1, x, y, tol + it.style.stroke_width * 0.5)
+                    }
+                    _ => false,
+                })
+                .map(|it| it.id),
+            AnnotationTool::Mosaic => self
+                .items
+                .iter()
+                .rev()
+                .find(|it| match it.kind {
+                    AnnotationKind::MosaicRect { x0, y0, x1, y1 } => {
+                        hit_test_rect_border(x0, y0, x1, y1, x, y, tol)
+                    }
+                    _ => false,
+                })
+                .map(|it| it.id),
+        }
     }
 
     /// 命中测试当前选中图元的专属缩放/端点控点。
@@ -896,63 +999,110 @@ impl AnnotationDoc {
             std::borrow::Cow::Borrowed(base)
         }
     }
+    /// 判断图元是否为马赛克/模糊/纯色打码层。
+    pub fn is_mask_item(item: &AnnotationItem) -> bool {
+        matches!(
+            item.kind,
+            AnnotationKind::MosaicRect { .. } | AnnotationKind::MosaicBrush { .. }
+        )
+    }
+
+    /// 将单个打码或橡皮擦图元增量应用到 `out`（`base` 仅用于橡皮擦还原原图）。
+    pub fn apply_mask_item_to_image(item: &AnnotationItem, base: &BgraImage, out: &mut BgraImage) {
+        match &item.kind {
+            AnnotationKind::MosaicRect { x0, y0, x1, y1 } => {
+                let rc = RectPx::new(
+                    x0.min(*x1).floor() as i32,
+                    y0.min(*y1).floor() as i32,
+                    x0.max(*x1).ceil() as i32,
+                    y0.max(*y1).ceil() as i32,
+                );
+                match item.style.mosaic_mode {
+                    MosaicMode::Pixelate => {
+                        apply_mosaic_rect(out, rc, item.style.mosaic_block);
+                    }
+                    MosaicMode::Blur => {
+                        apply_blur_rect(out, rc, (item.style.mosaic_block / 2).max(2));
+                    }
+                    MosaicMode::Solid => {
+                        apply_solid_rect(out, rc, item.style.r, item.style.g, item.style.b);
+                    }
+                }
+            }
+            AnnotationKind::MosaicBrush { points, radius } => match item.style.mosaic_mode {
+                MosaicMode::Pixelate => {
+                    apply_mosaic_stroke(out, points, *radius, item.style.mosaic_block);
+                }
+                MosaicMode::Blur => {
+                    apply_blur_stroke(out, points, *radius, (item.style.mosaic_block / 2).max(2));
+                }
+                MosaicMode::Solid => {
+                    apply_solid_stroke(
+                        out,
+                        points,
+                        *radius,
+                        item.style.r,
+                        item.style.g,
+                        item.style.b,
+                    );
+                }
+            },
+            AnnotationKind::EraserStroke { points, radius } => {
+                restore_from_base_stroke(out, base, points, *radius);
+            }
+            _ => {}
+        }
+    }
+
+    /// 计算在 `target_id` 之前的打码底图，并返回 `target_id` 所在索引（用于拖拽已有马赛克时的局部脏区高速更新）。
+    pub fn apply_masks_before(&self, base: &BgraImage, target_id: u64) -> (BgraImage, Option<usize>) {
+        let mut out = base.clone();
+        for (idx, item) in self.items.iter().enumerate() {
+            if item.id == target_id {
+                return (out, Some(idx));
+            }
+            Self::apply_mask_item_to_image(item, base, &mut out);
+        }
+        (out, None)
+    }
+
+    /// 返回打码/橡皮擦图元在图像空间内的像素外接矩形（钳制到图像边界）。
+    pub fn mask_item_rect_px(item: &AnnotationItem, width: u32, height: u32) -> Option<RectPx> {
+        let (l, t, r, b) = match &item.kind {
+            AnnotationKind::MosaicRect { x0, y0, x1, y1 } => {
+                (x0.min(*x1), y0.min(*y1), x0.max(*x1), y0.max(*y1))
+            }
+            AnnotationKind::MosaicBrush { points, radius } => {
+                if points.is_empty() {
+                    return None;
+                }
+                let (bl, bt, br, bb) = Self::item_bounds(item);
+                let pad = radius.max(item.style.mosaic_block as f32) + 2.0;
+                (bl - pad, bt - pad, br + pad, bb + pad)
+            }
+            AnnotationKind::EraserStroke { points, radius } => {
+                if points.is_empty() {
+                    return None;
+                }
+                let (bl, bt, br, bb) = Self::item_bounds(item);
+                let pad = radius.max(2.0) + 2.0;
+                (bl - pad, bt - pad, br + pad, bb + pad)
+            }
+            _ => return None,
+        };
+        let rc = RectPx::new(
+            (l.floor() as i32).max(0),
+            (t.floor() as i32).max(0),
+            (r.ceil() as i32).min(width as i32),
+            (b.ceil() as i32).min(height as i32),
+        );
+        (!rc.is_empty()).then_some(rc)
+    }
+
     pub fn masked_preview(&self, base: &BgraImage, preview: Option<&AnnotationItem>) -> BgraImage {
         let mut out = base.clone();
         for item in self.items.iter().chain(preview) {
-            match &item.kind {
-                AnnotationKind::MosaicRect { x0, y0, x1, y1 } => {
-                    let rc = RectPx::new(
-                        x0.min(*x1).floor() as i32,
-                        y0.min(*y1).floor() as i32,
-                        x0.max(*x1).ceil() as i32,
-                        y0.max(*y1).ceil() as i32,
-                    );
-                    match item.style.mosaic_mode {
-                        MosaicMode::Pixelate => {
-                            apply_mosaic_rect(&mut out, rc, item.style.mosaic_block);
-                        }
-                        MosaicMode::Blur => {
-                            apply_blur_rect(&mut out, rc, (item.style.mosaic_block / 2).max(2));
-                        }
-                        MosaicMode::Solid => {
-                            apply_solid_rect(
-                                &mut out,
-                                rc,
-                                item.style.r,
-                                item.style.g,
-                                item.style.b,
-                            );
-                        }
-                    }
-                }
-                AnnotationKind::MosaicBrush { points, radius } => match item.style.mosaic_mode {
-                    MosaicMode::Pixelate => {
-                        apply_mosaic_stroke(&mut out, points, *radius, item.style.mosaic_block);
-                    }
-                    MosaicMode::Blur => {
-                        apply_blur_stroke(
-                            &mut out,
-                            points,
-                            *radius,
-                            (item.style.mosaic_block / 2).max(2),
-                        );
-                    }
-                    MosaicMode::Solid => {
-                        apply_solid_stroke(
-                            &mut out,
-                            points,
-                            *radius,
-                            item.style.r,
-                            item.style.g,
-                            item.style.b,
-                        );
-                    }
-                },
-                AnnotationKind::EraserStroke { points, radius } => {
-                    restore_from_base_stroke(&mut out, base, points, *radius);
-                }
-                _ => {}
-            }
+            Self::apply_mask_item_to_image(item, base, &mut out);
         }
         out
     }
@@ -1011,6 +1161,45 @@ fn estimate_text_bounds(x: f32, y: f32, text: &str, font_size: f32) -> (f32, f32
     (x, y, x + w, y + h)
 }
 
+fn hit_test_rect_border(
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    x: f32,
+    y: f32,
+    pad: f32,
+) -> bool {
+    let (l, t, r, b) = (x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1));
+    let outer = x >= l - pad && x <= r + pad && y >= t - pad && y <= b + pad;
+    let inner = x > l + pad && x < r - pad && y > t + pad && y < b - pad;
+    outer && !inner
+}
+
+fn hit_test_ellipse_border(
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    x: f32,
+    y: f32,
+    pad: f32,
+) -> bool {
+    let cx = (x0 + x1) * 0.5;
+    let cy = (y0 + y1) * 0.5;
+    let rx = ((x1 - x0).abs() * 0.5).max(1.0);
+    let ry = ((y1 - y0).abs() * 0.5).max(1.0);
+    let nx = (x - cx) / (rx + pad);
+    let ny = (y - cy) / (ry + pad);
+    let outer = nx * nx + ny * ny <= 1.0;
+    let irx = (rx - pad).max(0.1);
+    let iry = (ry - pad).max(0.1);
+    let inx = (x - cx) / irx;
+    let iny = (y - cy) / iry;
+    let inner = (rx > pad && ry > pad) && (inx * inx + iny * iny < 1.0);
+    outer && !inner
+}
+
 fn hit_test_item(item: &AnnotationItem, x: f32, y: f32, tol: f32) -> bool {
     let pad = tol + item.style.stroke_width * 0.5;
     match &item.kind {
@@ -1019,9 +1208,7 @@ fn hit_test_item(item: &AnnotationItem, x: f32, y: f32, tol: f32) -> bool {
             if item.style.filled {
                 x >= l - tol && x <= r + tol && y >= t - tol && y <= b + tol
             } else {
-                let outer = x >= l - pad && x <= r + pad && y >= t - pad && y <= b + pad;
-                let inner = x > l + pad && x < r - pad && y > t + pad && y < b - pad;
-                outer && !inner
+                hit_test_rect_border(*x0, *y0, *x1, *y1, x, y, pad)
             }
         }
         AnnotationKind::MosaicRect { x0, y0, x1, y1 } => {
@@ -1039,12 +1226,7 @@ fn hit_test_item(item: &AnnotationItem, x: f32, y: f32, tol: f32) -> bool {
             if item.style.filled {
                 outer
             } else {
-                let irx = (rx - pad).max(0.1);
-                let iry = (ry - pad).max(0.1);
-                let inx = (x - cx) / irx;
-                let iny = (y - cy) / iry;
-                let inner = (rx > pad && ry > pad) && (inx * inx + iny * iny < 1.0);
-                outer && !inner
+                hit_test_ellipse_border(*x0, *y0, *x1, *y1, x, y, pad)
             }
         }
         AnnotationKind::Arrow { x0, y0, x1, y1 } => {
@@ -1451,5 +1633,79 @@ mod tests {
         // 遮罩外区域与被橡皮擦还原区域保持 target 原内容
         assert_eq!(target.get_rgba(1, 1), Some((250, 250, 250, 255)));
         assert_eq!(target.get_rgba(16, 16), Some((250, 250, 250, 255)));
+    }
+
+    #[test]
+    fn test_tool_aware_hit_test_allows_step_number_and_other_tools_over_mosaic() {
+        let mut doc = AnnotationDoc::new();
+        // 先贴一个序号，再在下方补打一块覆盖该序号的大马赛克，验证视觉分层命中与工具防误触
+        let step_id = doc.push_item(
+            AnnotationStyle::default(),
+            AnnotationKind::StepNumber {
+                cx: 80.0,
+                cy: 80.0,
+                number: 1,
+                radius: 14.0,
+                tail: None,
+            },
+        );
+        let mosaic_id = doc.push_item(
+            AnnotationStyle::default(),
+            AnnotationKind::MosaicRect {
+                x0: 20.0,
+                y0: 20.0,
+                x1: 220.0,
+                y1: 220.0,
+            },
+        );
+
+        // 切换到序号工具后，点击马赛克内部和边框均不得被马赛克框拦截，可直接贴新序号
+        assert_eq!(
+            doc.hit_test_for_tool(Some(AnnotationTool::StepNumber), 150.0, 150.0, 8.0),
+            None
+        );
+        assert_eq!(
+            doc.hit_test_for_tool(Some(AnnotationTool::StepNumber), 20.0, 120.0, 8.0),
+            None
+        );
+        // 但点击已有序号本身仍允许选中微调位置
+        assert_eq!(
+            doc.hit_test_for_tool(Some(AnnotationTool::StepNumber), 80.0, 80.0, 8.0),
+            Some(step_id)
+        );
+
+        // 其他绘图工具（文字/画笔/荧光笔/箭头/矩形/椭圆/橡皮擦）在马赛克内部点击一律不被拦截
+        for tool in [
+            AnnotationTool::Text,
+            AnnotationTool::Pen,
+            AnnotationTool::Highlighter,
+            AnnotationTool::Arrow,
+            AnnotationTool::Rect,
+            AnnotationTool::Ellipse,
+            AnnotationTool::Eraser,
+        ] {
+            assert_eq!(
+                doc.hit_test_for_tool(Some(tool), 150.0, 150.0, 8.0),
+                None,
+                "工具 {tool:?} 在马赛克内部点击不应被拦截"
+            );
+        }
+
+        // 马赛克工具下：内部点击可叠加新马赛克，边框点击可平移旧马赛克
+        assert_eq!(
+            doc.hit_test_for_tool(Some(AnnotationTool::Mosaic), 150.0, 150.0, 8.0),
+            None
+        );
+        assert_eq!(
+            doc.hit_test_for_tool(Some(AnnotationTool::Mosaic), 20.0, 120.0, 8.0),
+            Some(mosaic_id)
+        );
+
+        // 无工具/选择态遵循视觉层级：顶层序号即使早于马赛克创建也优先被命中；空白马赛克区仍可命中马赛克
+        assert_eq!(doc.hit_test_for_tool(None, 80.0, 80.0, 8.0), Some(step_id));
+        assert_eq!(
+            doc.hit_test_for_tool(None, 150.0, 150.0, 8.0),
+            Some(mosaic_id)
+        );
     }
 }

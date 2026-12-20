@@ -221,6 +221,31 @@ impl SharedGpu {
     ) -> Result<ID2D1Bitmap1, String> {
         Self::upload_rows(dc, width, height, width, bgra)
     }
+
+    /// 分配可按脏矩形局部 `CopyFromMemory` 更新的空 BGRA32 D2D 位图（供局部预览贴片复用）。
+    pub fn create_empty_bitmap_bgra(
+        dc: &ID2D1DeviceContext,
+        width: u32,
+        height: u32,
+    ) -> Result<ID2D1Bitmap1, String> {
+        if width == 0 || height == 0 {
+            return Err("空位图尺寸不合法".to_string());
+        }
+        let props = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+            bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+            ..Default::default()
+        };
+        unsafe {
+            dc.CreateBitmap(D2D_SIZE_U { width, height }, None, 0, &props)
+                .map_err(|e| format!("CreateBitmap(empty) 失败: {e}"))
+        }
+    }
     /// 复用虚拟桌面的行距，避免每块显示器再裁剪一份像素。
     pub(crate) fn upload_rows(
         dc: &ID2D1DeviceContext,

@@ -57,13 +57,14 @@ pub fn apply_mosaic_rect(image: &mut BgraImage, rect: RectPx, block_size: u32) {
     }
 }
 
-/// 沿画笔路径遍历命中的网格对齐马赛克块（按分段局部包围框扫描并去重，避免长斜线全图遍历）。
-fn visit_mosaic_stroke_blocks(
+/// 沿画笔路径遍历命中的网格对齐马赛克块（支持外部复用去重位图，实现 O(新增笔段) 增量打码）。
+fn visit_mosaic_stroke_blocks_with_visited(
     width: u32,
     height: u32,
     points: &[(f32, f32)],
     brush_radius: f32,
     block_size: u32,
+    visited: &mut Vec<u64>,
     mut on_block: impl FnMut(RectPx),
 ) {
     if points.is_empty() || width == 0 || height == 0 {
@@ -76,7 +77,10 @@ fn visit_mosaic_stroke_blocks(
     let h = height as i32;
     let cols = (width as usize).div_ceil(bs as usize);
     let rows = (height as usize).div_ceil(bs as usize);
-    let mut visited = vec![0u64; (cols * rows).div_ceil(64)];
+    let needed = (cols * rows).div_ceil(64);
+    if visited.len() < needed {
+        visited.resize(needed, 0);
+    }
 
     let mut prev = points[0];
     for &end in points.iter().skip(usize::from(points.len() > 1)) {
@@ -116,6 +120,60 @@ fn visit_mosaic_stroke_blocks(
     }
 }
 
+/// 沿画笔路径遍历命中的网格对齐马赛克块（按分段局部包围框扫描并去重，避免长斜线全图遍历）。
+fn visit_mosaic_stroke_blocks(
+    width: u32,
+    height: u32,
+    points: &[(f32, f32)],
+    brush_radius: f32,
+    block_size: u32,
+    on_block: impl FnMut(RectPx),
+) {
+    let mut visited = Vec::new();
+    visit_mosaic_stroke_blocks_with_visited(
+        width,
+        height,
+        points,
+        brush_radius,
+        block_size,
+        &mut visited,
+        on_block,
+    );
+}
+
+/// 增量沿新增画笔路径执行局部块状马赛克涂抹，返回本次实际修改的脏矩形（供 GPU 局部上传）。
+pub fn apply_mosaic_stroke_incremental(
+    image: &mut BgraImage,
+    points: &[(f32, f32)],
+    brush_radius: f32,
+    block_size: u32,
+    visited: &mut Vec<u64>,
+) -> Option<RectPx> {
+    let (w, h) = (image.width, image.height);
+    let mut dirty: Option<RectPx> = None;
+    visit_mosaic_stroke_blocks_with_visited(
+        w,
+        h,
+        points,
+        brush_radius,
+        block_size,
+        visited,
+        |rect| {
+            apply_mosaic_rect(image, rect, block_size);
+            dirty = Some(match dirty {
+                Some(prev) => RectPx::new(
+                    prev.left.min(rect.left),
+                    prev.top.min(rect.top),
+                    prev.right.max(rect.right),
+                    prev.bottom.max(rect.bottom),
+                ),
+                None => rect,
+            });
+        },
+    );
+    dirty
+}
+
 /// 沿画笔路径执行局部块状马赛克涂抹（网格对齐避免重复涂抹产生漂移）。
 pub fn apply_mosaic_stroke(
     image: &mut BgraImage,
@@ -129,9 +187,9 @@ pub fn apply_mosaic_stroke(
     });
 }
 
-/// 对指定矩形区域执行 3 遍分离式盒模糊（视觉逼近高斯模糊，纯 Rust 零外部库、极低延迟）。
+/// 对指定矩形区域执行 3 遍 O(1) 滑动窗口分离式盒模糊（视觉逼近高斯模糊，与半径无关、极低延迟）。
 pub fn apply_blur_rect(image: &mut BgraImage, rect: RectPx, radius: u32) {
-    let rad = radius.clamp(1, 24) as i32;
+    let rad = radius.clamp(1, 24) as usize;
     let x0 = rect.left.clamp(0, image.width as i32);
     let y0 = rect.top.clamp(0, image.height as i32);
     let x1 = rect.right.clamp(0, image.width as i32);
@@ -143,62 +201,189 @@ pub fn apply_blur_rect(image: &mut BgraImage, rect: RectPx, radius: u32) {
     }
 
     let stride = image.width as usize;
-    let mut buf = vec![0u8; rw * rh * 4];
+    let row_bytes = rw * 4;
+    let mut buf = vec![0u8; rh * row_bytes];
     for row in 0..rh {
         let src = ((y0 as usize + row) * stride + x0 as usize) * 4;
-        buf[row * rw * 4..(row + 1) * rw * 4].copy_from_slice(&image.pixels[src..src + rw * 4]);
+        buf[row * row_bytes..(row + 1) * row_bytes]
+            .copy_from_slice(&image.pixels[src..src + row_bytes]);
     }
-    let mut tmp = vec![0u8; rw * rh * 4];
+    let mut tmp = vec![0u8; rh * row_bytes];
+    let mut col_sums = vec![[0u32; 4]; rw];
 
     for _ in 0..3 {
-        // 水平盒模糊
+        // 水平盒模糊：每行使用 O(1) 滑动窗口，避免内层 O(rad) 重复求和
+        let init_rx = rad.min(rw - 1);
         for y in 0..rh {
-            for x in 0..rw {
-                let lx = (x as i32 - rad).max(0) as usize;
-                let rx = (x as i32 + rad).min(rw as i32 - 1) as usize;
-                let count = (rx - lx + 1) as u32;
-                let (mut sb, mut sg, mut sr, mut sa) = (0u32, 0u32, 0u32, 0u32);
-                for kx in lx..=rx {
-                    let idx = (y * rw + kx) * 4;
-                    sb += buf[idx] as u32;
-                    sg += buf[idx + 1] as u32;
-                    sr += buf[idx + 2] as u32;
-                    sa += buf[idx + 3] as u32;
+            let src_row = &buf[y * row_bytes..(y + 1) * row_bytes];
+            let dst_row = &mut tmp[y * row_bytes..(y + 1) * row_bytes];
+            let (mut sb, mut sg, mut sr, mut sa) = (0u32, 0u32, 0u32, 0u32);
+            for kx in 0..=init_rx {
+                let idx = kx * 4;
+                sb += src_row[idx] as u32;
+                sg += src_row[idx + 1] as u32;
+                sr += src_row[idx + 2] as u32;
+                sa += src_row[idx + 3] as u32;
+            }
+            let mut count = (init_rx + 1) as u32;
+            dst_row[0] = (sb / count) as u8;
+            dst_row[1] = (sg / count) as u8;
+            dst_row[2] = (sr / count) as u8;
+            dst_row[3] = (sa / count) as u8;
+
+            for x in 1..rw {
+                if x + rad < rw {
+                    let add = (x + rad) * 4;
+                    sb += src_row[add] as u32;
+                    sg += src_row[add + 1] as u32;
+                    sr += src_row[add + 2] as u32;
+                    sa += src_row[add + 3] as u32;
+                    count += 1;
                 }
-                let out_idx = (y * rw + x) * 4;
-                tmp[out_idx] = (sb / count) as u8;
-                tmp[out_idx + 1] = (sg / count) as u8;
-                tmp[out_idx + 2] = (sr / count) as u8;
-                tmp[out_idx + 3] = (sa / count) as u8;
+                if x > rad {
+                    let sub = (x - rad - 1) * 4;
+                    sb -= src_row[sub] as u32;
+                    sg -= src_row[sub + 1] as u32;
+                    sr -= src_row[sub + 2] as u32;
+                    sa -= src_row[sub + 3] as u32;
+                    count -= 1;
+                }
+                let out = x * 4;
+                dst_row[out] = (sb / count) as u8;
+                dst_row[out + 1] = (sg / count) as u8;
+                dst_row[out + 2] = (sr / count) as u8;
+                dst_row[out + 3] = (sa / count) as u8;
             }
         }
-        // 垂直盒模糊
-        for y in 0..rh {
-            let ty = (y as i32 - rad).max(0) as usize;
-            let by = (y as i32 + rad).min(rh as i32 - 1) as usize;
-            let count = (by - ty + 1) as u32;
-            for x in 0..rw {
-                let (mut sb, mut sg, mut sr, mut sa) = (0u32, 0u32, 0u32, 0u32);
-                for ky in ty..=by {
-                    let idx = (ky * rw + x) * 4;
-                    sb += tmp[idx] as u32;
-                    sg += tmp[idx + 1] as u32;
-                    sr += tmp[idx + 2] as u32;
-                    sa += tmp[idx + 3] as u32;
+
+        // 垂直盒模糊：按行顺序累加到 col_sums，最大化 CPU 缓存局部性
+        col_sums.fill([0u32; 4]);
+        let init_by = rad.min(rh - 1);
+        for ky in 0..=init_by {
+            let row = &tmp[ky * row_bytes..(ky + 1) * row_bytes];
+            for (acc, px) in col_sums.iter_mut().zip(row.chunks_exact(4)) {
+                acc[0] += px[0] as u32;
+                acc[1] += px[1] as u32;
+                acc[2] += px[2] as u32;
+                acc[3] += px[3] as u32;
+            }
+        }
+        let mut count = (init_by + 1) as u32;
+        for (acc, px) in col_sums.iter().zip(buf[..row_bytes].chunks_exact_mut(4)) {
+            px[0] = (acc[0] / count) as u8;
+            px[1] = (acc[1] / count) as u8;
+            px[2] = (acc[2] / count) as u8;
+            px[3] = (acc[3] / count) as u8;
+        }
+
+        for y in 1..rh {
+            if y + rad < rh {
+                let add_row = &tmp[(y + rad) * row_bytes..(y + rad + 1) * row_bytes];
+                for (acc, px) in col_sums.iter_mut().zip(add_row.chunks_exact(4)) {
+                    acc[0] += px[0] as u32;
+                    acc[1] += px[1] as u32;
+                    acc[2] += px[2] as u32;
+                    acc[3] += px[3] as u32;
                 }
-                let out_idx = (y * rw + x) * 4;
-                buf[out_idx] = (sb / count) as u8;
-                buf[out_idx + 1] = (sg / count) as u8;
-                buf[out_idx + 2] = (sr / count) as u8;
-                buf[out_idx + 3] = (sa / count) as u8;
+                count += 1;
+            }
+            if y > rad {
+                let sub_row = &tmp[(y - rad - 1) * row_bytes..(y - rad) * row_bytes];
+                for (acc, px) in col_sums.iter_mut().zip(sub_row.chunks_exact(4)) {
+                    acc[0] -= px[0] as u32;
+                    acc[1] -= px[1] as u32;
+                    acc[2] -= px[2] as u32;
+                    acc[3] -= px[3] as u32;
+                }
+                count -= 1;
+            }
+            let dst_row = &mut buf[y * row_bytes..(y + 1) * row_bytes];
+            for (acc, px) in col_sums.iter().zip(dst_row.chunks_exact_mut(4)) {
+                px[0] = (acc[0] / count) as u8;
+                px[1] = (acc[1] / count) as u8;
+                px[2] = (acc[2] / count) as u8;
+                px[3] = (acc[3] / count) as u8;
             }
         }
     }
 
     for row in 0..rh {
         let dst = ((y0 as usize + row) * stride + x0 as usize) * 4;
-        image.pixels[dst..dst + rw * 4].copy_from_slice(&buf[row * rw * 4..(row + 1) * rw * 4]);
+        image.pixels[dst..dst + row_bytes]
+            .copy_from_slice(&buf[row * row_bytes..(row + 1) * row_bytes]);
     }
+}
+
+/// 计算笔刷轨迹在图像内的钳制包围框。
+pub fn stroke_dirty_rect(
+    width: u32,
+    height: u32,
+    points: &[(f32, f32)],
+    radius: f32,
+) -> Option<RectPx> {
+    if points.is_empty() || width == 0 || height == 0 {
+        return None;
+    }
+    let mut min_x = f32::MAX;
+    let mut min_y = f32::MAX;
+    let mut max_x = f32::MIN;
+    let mut max_y = f32::MIN;
+    for &(px, py) in points {
+        min_x = min_x.min(px - radius);
+        min_y = min_y.min(py - radius);
+        max_x = max_x.max(px + radius);
+        max_y = max_y.max(py + radius);
+    }
+    let rc = RectPx::new(
+        (min_x.floor() as i32).max(0),
+        (min_y.floor() as i32).max(0),
+        (max_x.ceil() as i32).min(width as i32),
+        (max_y.ceil() as i32).min(height as i32),
+    );
+    (!rc.is_empty()).then_some(rc)
+}
+
+/// 从未模糊基准图 `base` 增量计算新增画笔段的局部模糊并回写到 `image`，避免重复叠加模糊并仅处理新增小区域。
+pub fn apply_blur_stroke_from_base(
+    image: &mut BgraImage,
+    base: &BgraImage,
+    points: &[(f32, f32)],
+    brush_radius: f32,
+    blur_radius: u32,
+) -> Option<RectPx> {
+    if points.is_empty() || image.width != base.width || image.height != base.height {
+        return None;
+    }
+    let r = brush_radius.max(4.0);
+    let dirty = stroke_dirty_rect(image.width, image.height, points, r)?;
+    // 3 遍盒模糊的有效卷积核半径为 3 * blur_radius，采样窗口向外扩充此边距以消除分块接缝。
+    let pad = blur_radius.clamp(1, 24) as i32 * 3;
+    let sample_bounds = RectPx::new(
+        (dirty.left - pad).max(0),
+        (dirty.top - pad).max(0),
+        (dirty.right + pad).min(image.width as i32),
+        (dirty.bottom + pad).min(image.height as i32),
+    );
+    let Ok(mut blurred) = base.crop(sample_bounds) else {
+        return None;
+    };
+    apply_blur_rect(
+        &mut blurred,
+        RectPx::new(0, 0, sample_bounds.width(), sample_bounds.height()),
+        blur_radius,
+    );
+    let w = image.width as usize;
+    let bw = blurred.width as usize;
+    let ox = sample_bounds.left as usize;
+    let oy = sample_bounds.top as usize;
+    visit_stroke(image.width, image.height, points, r, |i| {
+        let p = i >> 2;
+        let x = p % w - ox;
+        let y = p / w - oy;
+        let j = (y * bw + x) * 4;
+        image.pixels[i..i + 4].copy_from_slice(&blurred.pixels[j..j + 4]);
+    });
+    Some(dirty)
 }
 
 /// 沿画笔路径对局部涂抹区域执行高斯近似模糊（仅回写笔刷覆盖像素）。
@@ -552,5 +737,154 @@ mod tests {
         assert_eq!(img.get_rgba(12, 12), base.get_rgba(12, 12));
         assert_eq!(img.get_rgba(4, 12), Some((15, 23, 42, 255)));
         assert_eq!(img.get_rgba(20, 12), Some((15, 23, 42, 255)));
+    }
+
+    #[test]
+    fn test_sliding_window_blur_matches_naive_reference() {
+        fn naive_blur_rect(image: &mut BgraImage, rect: RectPx, radius: u32) {
+            let rad = radius.clamp(1, 24) as i32;
+            let x0 = rect.left.clamp(0, image.width as i32);
+            let y0 = rect.top.clamp(0, image.height as i32);
+            let x1 = rect.right.clamp(0, image.width as i32);
+            let y1 = rect.bottom.clamp(0, image.height as i32);
+            let rw = (x1 - x0) as usize;
+            let rh = (y1 - y0) as usize;
+            if rw < 2 || rh < 2 {
+                return;
+            }
+            let stride = image.width as usize;
+            let mut buf = vec![0u8; rw * rh * 4];
+            for row in 0..rh {
+                let src = ((y0 as usize + row) * stride + x0 as usize) * 4;
+                buf[row * rw * 4..(row + 1) * rw * 4]
+                    .copy_from_slice(&image.pixels[src..src + rw * 4]);
+            }
+            let mut tmp = vec![0u8; rw * rh * 4];
+            for _ in 0..3 {
+                for y in 0..rh {
+                    for x in 0..rw {
+                        let lx = (x as i32 - rad).max(0) as usize;
+                        let rx = (x as i32 + rad).min(rw as i32 - 1) as usize;
+                        let count = (rx - lx + 1) as u32;
+                        let (mut sb, mut sg, mut sr, mut sa) = (0u32, 0u32, 0u32, 0u32);
+                        for kx in lx..=rx {
+                            let idx = (y * rw + kx) * 4;
+                            sb += buf[idx] as u32;
+                            sg += buf[idx + 1] as u32;
+                            sr += buf[idx + 2] as u32;
+                            sa += buf[idx + 3] as u32;
+                        }
+                        let out = (y * rw + x) * 4;
+                        tmp[out] = (sb / count) as u8;
+                        tmp[out + 1] = (sg / count) as u8;
+                        tmp[out + 2] = (sr / count) as u8;
+                        tmp[out + 3] = (sa / count) as u8;
+                    }
+                }
+                for y in 0..rh {
+                    let ty = (y as i32 - rad).max(0) as usize;
+                    let by = (y as i32 + rad).min(rh as i32 - 1) as usize;
+                    let count = (by - ty + 1) as u32;
+                    for x in 0..rw {
+                        let (mut sb, mut sg, mut sr, mut sa) = (0u32, 0u32, 0u32, 0u32);
+                        for ky in ty..=by {
+                            let idx = (ky * rw + x) * 4;
+                            sb += tmp[idx] as u32;
+                            sg += tmp[idx + 1] as u32;
+                            sr += tmp[idx + 2] as u32;
+                            sa += tmp[idx + 3] as u32;
+                        }
+                        let out = (y * rw + x) * 4;
+                        buf[out] = (sb / count) as u8;
+                        buf[out + 1] = (sg / count) as u8;
+                        buf[out + 2] = (sr / count) as u8;
+                        buf[out + 3] = (sa / count) as u8;
+                    }
+                }
+            }
+            for row in 0..rh {
+                let dst = ((y0 as usize + row) * stride + x0 as usize) * 4;
+                image.pixels[dst..dst + rw * 4]
+                    .copy_from_slice(&buf[row * rw * 4..(row + 1) * rw * 4]);
+            }
+        }
+
+        let mut base = BgraImage::new_solid(64, 48, 0, 0, 0, 255);
+        for y in 0..48u32 {
+            for x in 0..64u32 {
+                let i = ((y * 64 + x) * 4) as usize;
+                base.pixels[i] = ((x * 17 + y * 9) % 256) as u8;
+                base.pixels[i + 1] = ((x * 5 + y * 23) % 256) as u8;
+                base.pixels[i + 2] = ((x * 11 + y * 13) % 256) as u8;
+                base.pixels[i + 3] = 255;
+            }
+        }
+        for (rect, rad) in [
+            (RectPx::new(5, 3, 55, 41), 1),
+            (RectPx::new(7, 4, 58, 44), 6),
+            (RectPx::new(10, 10, 14, 13), 12), // 半径大于矩形宽高
+            (RectPx::new(0, 0, 64, 48), 9),
+        ] {
+            let mut fast = base.clone();
+            let mut expected = base.clone();
+            apply_blur_rect(&mut fast, rect, rad);
+            naive_blur_rect(&mut expected, rect, rad);
+            assert_eq!(fast.pixels, expected.pixels, "rect={rect:?}, rad={rad}");
+        }
+    }
+
+    #[test]
+    fn test_incremental_mosaic_stroke_matches_full_stroke() {
+        let mut base = BgraImage::new_solid(120, 80, 0, 0, 0, 255);
+        for y in 0..80u32 {
+            for x in 0..120u32 {
+                let i = ((y * 120 + x) * 4) as usize;
+                base.pixels[i] = ((x * 7 + y * 3) % 251) as u8;
+                base.pixels[i + 1] = ((x * 5 + y * 11) % 251) as u8;
+                base.pixels[i + 2] = ((x * 13 + y * 2) % 251) as u8;
+            }
+        }
+        let points = [
+            (8.0, 10.0),
+            (24.0, 22.0),
+            (55.0, 40.0),
+            (30.0, 28.0), // 回头反复涂抹同一区域
+            (108.0, 66.0),
+        ];
+        let mut inc = base.clone();
+        let mut visited = Vec::new();
+        for i in 0..points.len() {
+            let slice = if i == 0 {
+                &points[0..1]
+            } else {
+                &points[i - 1..=i]
+            };
+            let _ = apply_mosaic_stroke_incremental(&mut inc, slice, 11.0, 8, &mut visited);
+        }
+        let mut full = base.clone();
+        apply_mosaic_stroke(&mut full, &points, 11.0, 8);
+        assert_eq!(inc.pixels, full.pixels);
+    }
+
+    #[test]
+    fn test_blur_stroke_from_base_is_idempotent_on_overlap() {
+        let mut base = BgraImage::new_solid(60, 60, 0, 0, 0, 255);
+        for y in 0..60u32 {
+            for x in 0..60u32 {
+                let i = ((y * 60 + x) * 4) as usize;
+                let v = if x < 30 { 20 } else { 230 };
+                base.pixels[i] = v;
+                base.pixels[i + 1] = v;
+                base.pixels[i + 2] = v;
+            }
+        }
+        let mut once = base.clone();
+        let dirty1 = apply_blur_stroke_from_base(&mut once, &base, &[(30.0, 30.0)], 10.0, 4);
+        assert!(dirty1.is_some());
+        let mut twice = once.clone();
+        let dirty2 = apply_blur_stroke_from_base(&mut twice, &base, &[(30.0, 30.0)], 10.0, 4);
+        assert_eq!(dirty1, dirty2);
+        // 因为始终从基准图采样，重复划过同一位置不会越涂越糊
+        assert_eq!(once.pixels, twice.pixels);
     }
 }

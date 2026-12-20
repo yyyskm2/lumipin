@@ -46,7 +46,7 @@ use std::sync::{mpsc, Arc};
 use windows::core::PCWSTR;
 use windows::Foundation::Numerics::Matrix3x2;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
-use windows::Win32::Graphics::Direct2D::Common::{D2D_POINT_2F, D2D_RECT_F};
+use windows::Win32::Graphics::Direct2D::Common::{D2D_POINT_2F, D2D_RECT_F, D2D_RECT_U};
 use windows::Win32::Graphics::Direct2D::{
     ID2D1Bitmap1, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE,
     D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, D2D1_ROUNDED_RECT,
@@ -72,7 +72,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
     DispatchMessageW, GetCursorPos, GetMessageW, LoadCursorW, PostMessageW, RegisterClassW,
     SetCursor, SetForegroundWindow, ShowWindow, TrackPopupMenuEx, TranslateMessage, CS_DBLCLKS,
-    CS_HREDRAW, CS_VREDRAW, IDC_CROSS, IDC_HAND, IDC_IBEAM, MF_CHECKED, MF_SEPARATOR, MF_STRING,
+    CS_HREDRAW, CS_VREDRAW, IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_SIZEALL, IDC_SIZENESW,
+    IDC_SIZENWSE, MF_CHECKED, MF_SEPARATOR, MF_STRING,
     MSG, SW_SHOW, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_CHAR, WM_IME_COMPOSITION,
     WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WNDCLASSW,
@@ -209,11 +210,40 @@ impl Drop for WindowGuard {
 struct MonitorOverlayWindow {
     _guard: WindowGuard,
     mask_texture: Option<ID2D1Bitmap1>,
+    /// 矩形马赛克/模糊拖拽时的可复用局部小纹理（容量宽高 + 位图），松手即释放。
+    preview_patch_texture: Option<(u32, u32, ID2D1Bitmap1)>,
     hwnd: HWND,
     monitor: MonitorInfo,
     surface: WindowRenderSurface,
     bg_bitmap: ID2D1Bitmap1,
     hit_buttons: Vec<(RectDip, ToolbarBtn)>,
+}
+
+/// 矩形马赛克/模糊拖拽时的轻量局部预览贴片（仅覆盖正在拖动的矩形，避免整选区拷贝与纹理重建）。
+struct LiveMaskPatch {
+    rect: RectPx,
+    image: BgraImage,
+}
+
+/// 画笔打码（像素化/模糊/纯色）与局部橡皮擦共用的增量像素缓冲，每帧仅算新增笔段并局部刷新 GPU 纹理。
+struct LiveStrokeBuffer {
+    base: Option<BgraImage>,
+    image: BgraImage,
+    processed_points: usize,
+    visited_blocks: Vec<u64>,
+    style: AnnotationStyle,
+    tool: AnnotationTool,
+}
+
+/// 拖动或缩放已有马赛克图元时的增量脏区会话，避免拖动每帧重算全部历史打码与整图上传。
+struct DragMaskSession {
+    item_id: u64,
+    item_index: usize,
+    sel: RectPx,
+    raw_base: Option<BgraImage>,
+    before_item: BgraImage,
+    last_rect: Option<RectPx>,
+    has_following_mask_ops: bool,
 }
 
 struct ActiveTextEdit {
@@ -257,7 +287,8 @@ struct OverlayRuntime<'a> {
     text_edit: Option<ActiveTextEdit>,
     cached_mosaiced_sel: Option<(RectPx, BgraImage)>,
     cached_mask_sig: u64,
-    live_solid: Option<(BgraImage, usize, AnnotationStyle)>,
+    live_stroke: Option<LiveStrokeBuffer>,
+    drag_mask: Option<DragMaskSession>,
 
     // OCR 自由划词、二维码与原位翻译状态
     source_lang: String,
@@ -367,6 +398,7 @@ fn prepare_overlay<'a>(
         windows_vec.push(MonitorOverlayWindow {
             _guard: guard,
             mask_texture: None,
+            preview_patch_texture: None,
             hwnd,
             monitor: *mon,
             surface,
@@ -433,7 +465,8 @@ fn prepare_overlay<'a>(
         text_edit: None,
         cached_mosaiced_sel: None,
         cached_mask_sig: 0,
-        live_solid: None,
+        live_stroke: None,
+        drag_mask: None,
         source_lang: cfg.source_lang.clone(),
         target_lang: cfg.target_lang.clone(),
         ocr_mode_active: false,
@@ -618,7 +651,8 @@ pub fn run_capture_overlay(
     drop(rt.uia_worker);
     drop(rt.snapshot);
     drop(rt.cached_mosaiced_sel);
-    drop(rt.live_solid);
+    drop(rt.live_stroke);
+    drop(rt.drag_mask);
     if rt.during_recording {
         gpu.trim_graphics();
     } else {
@@ -654,13 +688,15 @@ impl<'a> OverlayRuntime<'a> {
     fn refresh_mosaic_cache_if_needed(&mut self) {
         if self.previous_selection != self.session.selection_px {
             self.previous_selection = self.session.selection_px;
-            self.live_solid = None;
+            self.live_stroke = None;
+            self.drag_mask = None;
             self.reset_recognition();
             self.cached_mosaiced_sel = None;
             self.cached_mask_sig = 0;
             self.toolbar_origin = None;
             for win in &mut self.windows {
                 win.mask_texture = None;
+                win.preview_patch_texture = None;
             }
         }
         let sel_opt = self.session.selection_px;
@@ -682,6 +718,9 @@ impl<'a> OverlayRuntime<'a> {
         } else {
             self.cached_mosaiced_sel = None;
             self.cached_mask_sig = 0;
+            for win in &mut self.windows {
+                win.mask_texture = None;
+            }
         }
     }
 
@@ -705,98 +744,385 @@ impl<'a> OverlayRuntime<'a> {
             .map(|m| m.bounds_px)
     }
 
-    fn build_live_mosaiced_preview(
+    /// 矩形马赛克/模糊拖拽时的轻量局部预览贴片：仅裁剪并计算当前拖拽的小矩形，零整选区拷贝与纹理重建。
+    /// 纯色遮盖直接由 Direct2D 预览层 `FillRectangle` 绘制，此处零开销跳过。
+    fn build_live_rect_patch(
         &self,
         preview: Option<&crate::annotate::AnnotationItem>,
-    ) -> Option<BgraImage> {
+    ) -> Option<LiveMaskPatch> {
         let prev = preview?;
         let sel = self.session.selection_px?;
-        let needs_pixel_preview = matches!(
-            prev.kind,
-            AnnotationKind::MosaicRect { .. }
-                | AnnotationKind::MosaicBrush { .. }
-                | AnnotationKind::EraserStroke { .. }
+        let AnnotationKind::MosaicRect { x0, y0, x1, y1 } = prev.kind else {
+            return None;
+        };
+        if prev.style.mosaic_mode == MosaicMode::Solid {
+            return None;
+        }
+        let rect = RectPx::new(
+            (x0.min(x1).floor() as i32).clamp(0, sel.width()),
+            (y0.min(y1).floor() as i32).clamp(0, sel.height()),
+            (x0.max(x1).ceil() as i32).clamp(0, sel.width()),
+            (y0.max(y1).ceil() as i32).clamp(0, sel.height()),
         );
-        if !needs_pixel_preview {
+        if rect.is_empty() {
             return None;
         }
-        // 如果是橡皮擦但文档里没有马赛克，无需重算底图马赛克副本
-        if matches!(prev.kind, AnnotationKind::EraserStroke { .. })
-            && self.cached_mosaiced_sel.is_none()
-        {
-            return None;
+        let mut patch = match &self.cached_mosaiced_sel {
+            Some((r, img)) if *r == sel => img.crop(rect).ok()?,
+            _ => {
+                let virtual_rect = RectPx::new(
+                    sel.left + rect.left,
+                    sel.top + rect.top,
+                    sel.left + rect.right,
+                    sel.top + rect.bottom,
+                );
+                self.snapshot.crop_virtual_rect(virtual_rect).ok()?
+            }
+        };
+        let local = RectPx::new(0, 0, patch.width as i32, patch.height as i32);
+        match prev.style.mosaic_mode {
+            MosaicMode::Pixelate => {
+                crate::annotate::mosaic::apply_mosaic_rect(
+                    &mut patch,
+                    local,
+                    prev.style.mosaic_block,
+                );
+            }
+            MosaicMode::Blur => {
+                crate::annotate::mosaic::apply_blur_rect(
+                    &mut patch,
+                    local,
+                    (prev.style.mosaic_block / 2).max(2),
+                );
+            }
+            MosaicMode::Solid => return None,
         }
-        let base = self.snapshot.crop_virtual_rect(sel).ok()?;
-        Some(self.annotations.masked_preview(&base, Some(prev)))
+        Some(LiveMaskPatch { rect, image: patch })
     }
 
-    /// 纯色笔刷只修改新增线段及其包围框，取消笔迹时丢弃临时像素。
-    fn update_solid(
+    /// 通用增量实时笔刷缓冲：统一加速画笔像素化/模糊/纯色以及含马赛克时的局部橡皮擦，每帧仅算新增笔段并返回脏矩形。
+    fn update_live_stroke(
         &mut self,
         preview: Option<&crate::annotate::AnnotationItem>,
-    ) -> Option<windows::Win32::Graphics::Direct2D::Common::D2D_RECT_U> {
-        let Some(item) = preview.filter(|p| {
-            p.style.mosaic_mode == MosaicMode::Solid
-                && matches!(p.kind, AnnotationKind::MosaicBrush { .. })
-        }) else {
-            if self.live_solid.take().is_some() {
+    ) -> Option<D2D_RECT_U> {
+        let sel = self.session.selection_px;
+        let stroke_item = preview.filter(|p| match p.kind {
+            AnnotationKind::MosaicBrush { .. } => true,
+            AnnotationKind::EraserStroke { .. } => self.annotations.has_masks(),
+            _ => false,
+        });
+        let Some(item) = stroke_item else {
+            if self.live_stroke.take().is_some() {
                 for win in &mut self.windows {
                     win.mask_texture = None;
                 }
             }
             return None;
         };
-        let AnnotationKind::MosaicBrush { points, radius } = &item.kind else {
-            return None;
+        let sel = sel?;
+        let (tool, points, radius) = match &item.kind {
+            AnnotationKind::MosaicBrush { points, radius } => {
+                (AnnotationTool::Mosaic, points.as_slice(), *radius)
+            }
+            AnnotationKind::EraserStroke { points, radius } => {
+                (AnnotationTool::Eraser, points.as_slice(), *radius)
+            }
+            _ => return None,
         };
         if points.is_empty() {
             return None;
         }
-        if self
-            .live_solid
-            .as_ref()
-            .is_none_or(|(_, n, style)| *n > points.len() || *style != item.style)
-        {
-            let img = match &self.cached_mosaiced_sel {
-                Some((_, img)) => img.clone(),
-                None => self
-                    .snapshot
-                    .crop_virtual_rect(self.session.selection_px?)
-                    .ok()?,
+        let need_reset = self.live_stroke.as_ref().is_none_or(|buf| {
+            buf.processed_points > points.len()
+                || buf.tool != tool
+                || (tool == AnnotationTool::Mosaic && buf.style != item.style)
+                || buf.image.width != sel.width() as u32
+                || buf.image.height != sel.height() as u32
+        });
+        if need_reset {
+            let committed = match &self.cached_mosaiced_sel {
+                Some((r, img)) if *r == sel => img.clone(),
+                _ => self.snapshot.crop_virtual_rect(sel).ok()?,
             };
-            self.live_solid = Some((img, 0, item.style));
-            for win in &mut self.windows {
-                win.mask_texture = None;
+            let base = match tool {
+                AnnotationTool::Eraser => Some(self.snapshot.crop_virtual_rect(sel).ok()?),
+                AnnotationTool::Mosaic if item.style.mosaic_mode == MosaicMode::Blur => {
+                    Some(committed.clone())
+                }
+                _ => None,
+            };
+            let had_prev_stroke = self.live_stroke.is_some();
+            self.live_stroke = Some(LiveStrokeBuffer {
+                base,
+                image: committed,
+                processed_points: 0,
+                visited_blocks: Vec::new(),
+                style: item.style,
+                tool,
+            });
+            // 仅当选区之前无复用纹理，或正在重置已有笔刷缓存时，才重建 mask_texture 避免残留旧临时像素。
+            if self.cached_mosaiced_sel.is_none() || had_prev_stroke {
+                for win in &mut self.windows {
+                    win.mask_texture = None;
+                }
             }
         }
-        let (img, n, st) = self.live_solid.as_mut()?;
-        if *n == points.len() {
+        let buf = self.live_stroke.as_mut()?;
+        if buf.processed_points == points.len() {
             return None;
         }
-        let added = &points[n.saturating_sub(1)..];
-        *n = points.len();
-        crate::annotate::mosaic::apply_solid_stroke(img, added, *radius, st.r, st.g, st.b);
-        let mut r = windows::Win32::Graphics::Direct2D::Common::D2D_RECT_U {
-            left: img.width,
-            top: img.height,
-            right: 0,
-            bottom: 0,
-        };
-        for &(x, y) in added {
-            r.left = r.left.min((x - radius).floor() as u32);
-            r.top = r.top.min((y - radius).floor() as u32);
-            r.right = r.right.max((x + radius).ceil() as u32).min(img.width);
-            r.bottom = r.bottom.max((y + radius).ceil() as u32).min(img.height);
-        }
-        (r.left < r.right && r.top < r.bottom).then_some(r)
+        let added = &points[buf.processed_points.saturating_sub(1)..];
+        buf.processed_points = points.len();
+        let dirty_px = match tool {
+            AnnotationTool::Mosaic => match buf.style.mosaic_mode {
+                MosaicMode::Solid => {
+                    crate::annotate::mosaic::apply_solid_stroke(
+                        &mut buf.image,
+                        added,
+                        radius,
+                        buf.style.r,
+                        buf.style.g,
+                        buf.style.b,
+                    );
+                    crate::annotate::mosaic::stroke_dirty_rect(
+                        buf.image.width,
+                        buf.image.height,
+                        added,
+                        radius.max(3.0),
+                    )
+                }
+                MosaicMode::Pixelate => crate::annotate::mosaic::apply_mosaic_stroke_incremental(
+                    &mut buf.image,
+                    added,
+                    radius,
+                    buf.style.mosaic_block,
+                    &mut buf.visited_blocks,
+                ),
+                MosaicMode::Blur => {
+                    let base = buf.base.as_ref()?;
+                    crate::annotate::mosaic::apply_blur_stroke_from_base(
+                        &mut buf.image,
+                        base,
+                        added,
+                        radius,
+                        (buf.style.mosaic_block / 2).max(2),
+                    )
+                }
+            },
+            AnnotationTool::Eraser => {
+                let base = buf.base.as_ref()?;
+                crate::annotate::mosaic::restore_from_base_stroke(
+                    &mut buf.image,
+                    base,
+                    added,
+                    radius,
+                );
+                crate::annotate::mosaic::stroke_dirty_rect(
+                    buf.image.width,
+                    buf.image.height,
+                    added,
+                    radius.max(2.0),
+                )
+            }
+            _ => None,
+        }?;
+        rect_px_to_d2d_u(dirty_px, buf.image.width, buf.image.height)
     }
+
+    /// 将当前增量实时笔刷缓冲直接转正为已提交缓存，避免松手瞬间全选区重算与 GPU 纹理重建。
+    fn commit_live_stroke_to_cache(&mut self, sel: RectPx) -> bool {
+        let Some(buf) = self.live_stroke.take() else {
+            return false;
+        };
+        if buf.image.width != sel.width() as u32 || buf.image.height != sel.height() as u32 {
+            return false;
+        }
+        let sig = self.annotations.mask_signature();
+        self.cached_mask_sig = sig;
+        self.reset_recognition();
+        self.cached_mosaiced_sel = Some((sel, buf.image));
+        true
+    }
+
+    /// 将刚刚提交的单条 `MosaicRect` 增量写入已有缓存与 GPU 纹理，避免松手瞬间重算历史打码。
+    fn commit_latest_mask_rect_to_cache(&mut self, sel: RectPx, item: &crate::annotate::AnnotationItem) -> bool {
+        if !matches!(item.kind, AnnotationKind::MosaicRect { .. }) {
+            return false;
+        }
+        let Some((cached_sel, ref mut cached_img)) = self.cached_mosaiced_sel else {
+            return false;
+        };
+        if cached_sel != sel {
+            return false;
+        }
+        let dummy_base = BgraImage {
+            width: 0,
+            height: 0,
+            pixels: Vec::new(),
+        };
+        AnnotationDoc::apply_mask_item_to_image(item, &dummy_base, cached_img);
+        if let Some(rc) = AnnotationDoc::mask_item_rect_px(item, cached_img.width, cached_img.height) {
+            if let Some(area) = rect_px_to_d2d_u(rc, cached_img.width, cached_img.height) {
+                upload_dirty_rect_to_textures(&mut self.windows, cached_img, area);
+            }
+        }
+        self.cached_mask_sig = self.annotations.mask_signature();
+        self.reset_recognition();
+        true
+    }
+
+    /// 在拖动/缩放已有马赛克前准备基准层，避免拖动过程每帧全图重算与纹理销毁。
+    fn prepare_drag_mask_session(&mut self, item_id: u64) {
+        let Some(sel) = self.session.selection_px else {
+            return;
+        };
+        let is_mask = self
+            .annotations
+            .get_item(item_id)
+            .is_some_and(AnnotationDoc::is_mask_item);
+        if !is_mask {
+            self.drag_mask = None;
+            return;
+        }
+        if self
+            .drag_mask
+            .as_ref()
+            .is_some_and(|s| s.item_id == item_id && s.sel == sel)
+        {
+            return;
+        }
+        self.refresh_mosaic_cache_if_needed();
+        let Ok(raw_base) = self.snapshot.crop_virtual_rect(sel) else {
+            return;
+        };
+        let last_rect = self
+            .annotations
+            .get_item(item_id)
+            .and_then(|it| AnnotationDoc::mask_item_rect_px(it, raw_base.width, raw_base.height));
+        let (before_item, Some(item_index)) =
+            self.annotations.apply_masks_before(&raw_base, item_id)
+        else {
+            return;
+        };
+        let has_following_mask_ops = self.annotations.items[item_index + 1..].iter().any(|it| {
+            AnnotationDoc::is_mask_item(it)
+                || matches!(it.kind, AnnotationKind::EraserStroke { .. })
+        });
+        let needs_raw_base = self.annotations.items[item_index + 1..]
+            .iter()
+            .any(|it| matches!(it.kind, AnnotationKind::EraserStroke { .. }));
+        self.drag_mask = Some(DragMaskSession {
+            item_id,
+            item_index,
+            sel,
+            raw_base: needs_raw_base.then_some(raw_base),
+            before_item,
+            last_rect,
+            has_following_mask_ops,
+        });
+    }
+
+    /// 拖动/缩放已有马赛克图元时，仅在旧新矩形并集的脏区内还原与重绘并局部刷入 GPU 纹理。
+    fn update_dragged_mask_or_invalidate(&mut self, item_id: u64) {
+        let Some(item) = self.annotations.get_item(item_id) else {
+            self.invalidate_mosaic_cache();
+            return;
+        };
+        if !AnnotationDoc::is_mask_item(item) {
+            return;
+        }
+        let Some(mut sess) = self.drag_mask.take() else {
+            self.invalidate_mosaic_cache();
+            return;
+        };
+        let updated = if let Some((cached_sel, ref mut cached_img)) = self.cached_mosaiced_sel {
+            if cached_sel == sess.sel && sess.item_id == item_id {
+                let cur_rect =
+                    AnnotationDoc::mask_item_rect_px(item, cached_img.width, cached_img.height);
+                let dirty = union_opt_rect(sess.last_rect, cur_rect);
+                sess.last_rect = cur_rect;
+                if let Some(dirty_rc) = dirty {
+                    if !sess.has_following_mask_ops {
+                        copy_rect_pixels(&sess.before_item, cached_img, dirty_rc);
+                        let dummy_base = BgraImage {
+                            width: 0,
+                            height: 0,
+                            pixels: Vec::new(),
+                        };
+                        AnnotationDoc::apply_mask_item_to_image(item, &dummy_base, cached_img);
+                        if let Some(area) =
+                            rect_px_to_d2d_u(dirty_rc, cached_img.width, cached_img.height)
+                        {
+                            upload_dirty_rect_to_textures(&mut self.windows, cached_img, area);
+                        }
+                    } else {
+                        // 存在后续打码/橡皮擦层时，先将所有相交后续项的外接矩形并入还原脏区，避免对模糊层重复叠加模糊。
+                        let mut expanded = dirty_rc;
+                        let mut affected_indices = Vec::new();
+                        for (rel_idx, later) in self.annotations.items[sess.item_index..].iter().enumerate() {
+                            if let Some(rc) = AnnotationDoc::mask_item_rect_px(
+                                later,
+                                cached_img.width,
+                                cached_img.height,
+                            ) {
+                                if rel_idx == 0 || !rc.intersect(expanded).is_empty() {
+                                    expanded = RectPx::new(
+                                        expanded.left.min(rc.left),
+                                        expanded.top.min(rc.top),
+                                        expanded.right.max(rc.right),
+                                        expanded.bottom.max(rc.bottom),
+                                    );
+                                    affected_indices.push(sess.item_index + rel_idx);
+                                }
+                            }
+                        }
+                        copy_rect_pixels(&sess.before_item, cached_img, expanded);
+                        let empty = BgraImage {
+                            width: 0,
+                            height: 0,
+                            pixels: Vec::new(),
+                        };
+                        let base_ref = sess.raw_base.as_ref().unwrap_or(&empty);
+                        for idx in affected_indices {
+                            AnnotationDoc::apply_mask_item_to_image(
+                                &self.annotations.items[idx],
+                                base_ref,
+                                cached_img,
+                            );
+                        }
+                        if let Some(area) =
+                            rect_px_to_d2d_u(expanded, cached_img.width, cached_img.height)
+                        {
+                            upload_dirty_rect_to_textures(&mut self.windows, cached_img, area);
+                        }
+                    }
+                }
+                self.cached_mask_sig = self.annotations.mask_signature();
+                self.reset_recognition();
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        self.drag_mask = Some(sess);
+        if !updated {
+            self.invalidate_mosaic_cache();
+        }
+    }
+
     fn repaint_one(&mut self, target: HWND) {
-        self.repaint(Some(target))
+        self.repaint(Some(target), false)
     }
     fn repaint_all(&mut self) {
-        self.repaint(None)
+        self.repaint(None, false)
     }
-    fn repaint(&mut self, target: Option<HWND>) {
+    /// 拖拽标注时仅重绘与当前选区相交的显示器，避免多屏场景下无关副屏白等 VSync 导致帧率砍半。
+    fn repaint_selection(&mut self) {
+        self.repaint(None, true)
+    }
+    fn repaint(&mut self, target: Option<HWND>, selection_only: bool) {
         self.refresh_mosaic_cache_if_needed();
         let host_bounds = self.toolbar_host_bounds();
         let preview = self
@@ -812,11 +1138,11 @@ impl<'a> OverlayRuntime<'a> {
                 )
             })
             .flatten();
-        let dirty = self.update_solid(preview.as_ref());
-        let live_mosaic = if self.live_solid.is_some() {
+        let dirty = self.update_live_stroke(preview.as_ref());
+        let live_patch = if self.live_stroke.is_some() {
             None
         } else {
-            self.build_live_mosaiced_preview(preview.as_ref())
+            self.build_live_rect_patch(preview.as_ref())
         };
         let ocr_sel_range = match (self.ocr_sel_anchor, self.ocr_sel_head) {
             (Some(a), Some(b)) => Some((a, b)),
@@ -830,29 +1156,22 @@ impl<'a> OverlayRuntime<'a> {
             (Some(a), Some(b)) => Some((a, b)),
             _ => None,
         };
+        let sel_px_opt = self.session.selection_px;
 
         for win in &mut self.windows {
+            if let Some(area) = dirty {
+                if let Some(buf) = &self.live_stroke {
+                    upload_dirty_rect_to_single_texture(win, &buf.image, area);
+                }
+            }
             if target.is_some_and(|t| t != win.hwnd) {
                 continue;
             }
-            if live_mosaic.is_some() {
-                win.mask_texture = None;
-            }
-            if let (Some(area), Some((img, _, _)), Some(tex)) =
-                (dirty, &self.live_solid, &win.mask_texture)
-            {
-                let offset = (area.top as usize * img.width as usize + area.left as usize) * 4;
-                // 包围框已裁至底图。行距为整幅图宽，源指针定位到包围框左上角。
-                if unsafe {
-                    tex.CopyFromMemory(
-                        Some(&area),
-                        img.pixels[offset..].as_ptr().cast(),
-                        img.width * 4,
-                    )
-                }
-                .is_err()
-                {
-                    win.mask_texture = None;
+            if selection_only {
+                if let Some(sel) = sel_px_opt {
+                    if sel.intersect(win.monitor.bounds_px).is_empty() {
+                        continue;
+                    }
                 }
             }
             win.hit_buttons.clear();
@@ -867,11 +1186,11 @@ impl<'a> OverlayRuntime<'a> {
                 self.active_style,
                 preview.as_ref(),
                 self.text_edit.as_ref(),
-                self.live_solid
+                self.live_stroke
                     .as_ref()
-                    .map(|v| &v.0)
-                    .or(live_mosaic.as_ref())
+                    .map(|v| &v.image)
                     .or_else(|| self.cached_mosaiced_sel.as_ref().map(|(_, img)| img)),
+                live_patch.as_ref(),
                 self.hover_btn,
                 self.hover_local_px,
                 self.ocr_mode_active,
@@ -895,24 +1214,23 @@ impl<'a> OverlayRuntime<'a> {
                 self.render_error = Some(e);
                 return;
             }
-            if live_mosaic.is_some() {
-                win.mask_texture = None;
-            }
         }
     }
 
     fn invalidate_mosaic_cache(&mut self) {
         let sig = self.annotations.mask_signature();
-        if sig == self.cached_mask_sig && self.live_solid.is_none() {
+        if sig == self.cached_mask_sig && self.live_stroke.is_none() && self.drag_mask.is_none() {
             return;
         }
-        self.live_solid = None;
+        self.live_stroke = None;
+        self.drag_mask = None;
         if sig != self.cached_mask_sig {
             self.cached_mask_sig = sig;
             self.reset_recognition();
             self.cached_mosaiced_sel = None;
             for win in &mut self.windows {
                 win.mask_texture = None;
+                win.preview_patch_texture = None;
             }
         }
     }
@@ -1773,6 +2091,83 @@ fn build_preview_item(
     Some(crate::annotate::AnnotationItem { id: 0, style, kind })
 }
 
+fn rect_px_to_d2d_u(rect: RectPx, width: u32, height: u32) -> Option<D2D_RECT_U> {
+    let left = rect.left.clamp(0, width as i32) as u32;
+    let top = rect.top.clamp(0, height as i32) as u32;
+    let right = rect.right.clamp(0, width as i32) as u32;
+    let bottom = rect.bottom.clamp(0, height as i32) as u32;
+    (left < right && top < bottom).then_some(D2D_RECT_U {
+        left,
+        top,
+        right,
+        bottom,
+    })
+}
+
+fn union_opt_rect(a: Option<RectPx>, b: Option<RectPx>) -> Option<RectPx> {
+    match (a, b) {
+        (Some(ra), Some(rb)) => Some(RectPx::new(
+            ra.left.min(rb.left),
+            ra.top.min(rb.top),
+            ra.right.max(rb.right),
+            ra.bottom.max(rb.bottom),
+        )),
+        (Some(r), None) | (None, Some(r)) => Some(r),
+        (None, None) => None,
+    }
+}
+
+fn copy_rect_pixels(src: &BgraImage, dst: &mut BgraImage, rect: RectPx) {
+    if src.width != dst.width || src.height != dst.height {
+        return;
+    }
+    let x0 = rect.left.clamp(0, dst.width as i32) as usize;
+    let y0 = rect.top.clamp(0, dst.height as i32) as usize;
+    let x1 = rect.right.clamp(0, dst.width as i32) as usize;
+    let y1 = rect.bottom.clamp(0, dst.height as i32) as usize;
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+    let stride = dst.width as usize * 4;
+    let row_bytes = (x1 - x0) * 4;
+    for y in y0..y1 {
+        let off = y * stride + x0 * 4;
+        dst.pixels[off..off + row_bytes].copy_from_slice(&src.pixels[off..off + row_bytes]);
+    }
+}
+
+fn upload_dirty_rect_to_single_texture(
+    win: &mut MonitorOverlayWindow,
+    img: &BgraImage,
+    area: D2D_RECT_U,
+) {
+    let Some(tex) = win.mask_texture.as_ref() else {
+        return;
+    };
+    let offset = (area.top as usize * img.width as usize + area.left as usize) * 4;
+    if unsafe {
+        tex.CopyFromMemory(
+            Some(&area),
+            img.pixels[offset..].as_ptr().cast(),
+            img.width * 4,
+        )
+    }
+    .is_err()
+    {
+        win.mask_texture = None;
+    }
+}
+
+fn upload_dirty_rect_to_textures(
+    windows: &mut [MonitorOverlayWindow],
+    img: &BgraImage,
+    area: D2D_RECT_U,
+) {
+    for win in windows {
+        upload_dirty_rect_to_single_texture(win, img, area);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_single_monitor_overlay(
     win: &mut MonitorOverlayWindow,
@@ -1785,6 +2180,7 @@ fn render_single_monitor_overlay(
     preview_item: Option<&crate::annotate::AnnotationItem>,
     text_edit: Option<&ActiveTextEdit>,
     mosaiced_sel_img: Option<&BgraImage>,
+    live_patch: Option<&LiveMaskPatch>,
     hover_btn: Option<(RectDip, ToolbarBtn)>,
     hover_local_px: Option<(f32, f32)>,
     ocr_mode_active: bool,
@@ -1931,6 +2327,65 @@ fn render_single_monitor_overlay(
                         None,
                     );
                 }
+            }
+
+            // 矩形马赛克/模糊拖拽时的局部贴片：按需扩容小纹理并只拷贝几十 KB 局部像素，松手立即释放。
+            if let Some(patch) = live_patch {
+                let pw = patch.image.width;
+                let ph = patch.image.height;
+                if pw > 0 && ph > 0 {
+                    let need_alloc = win
+                        .preview_patch_texture
+                        .as_ref()
+                        .is_none_or(|(cw, ch, _)| *cw < pw || *ch < ph);
+                    if need_alloc {
+                        let cap_w = pw.div_ceil(64).saturating_mul(64).max(64).min(sel_px.width().max(1) as u32);
+                        let cap_h = ph.div_ceil(64).saturating_mul(64).max(64).min(sel_px.height().max(1) as u32);
+                        win.preview_patch_texture =
+                            SharedGpu::create_empty_bitmap_bgra(dc, cap_w.max(pw), cap_h.max(ph))
+                                .ok()
+                                .map(|bmp| (cap_w.max(pw), cap_h.max(ph), bmp));
+                    }
+                    if let Some((_, _, pbmp)) = win.preview_patch_texture.as_ref() {
+                        let dst_u = D2D_RECT_U {
+                            left: 0,
+                            top: 0,
+                            right: pw,
+                            bottom: ph,
+                        };
+                        if pbmp
+                            .CopyFromMemory(
+                                Some(&dst_u),
+                                patch.image.pixels.as_ptr().cast(),
+                                pw * 4,
+                            )
+                            .is_ok()
+                        {
+                            let dst_f = D2D_RECT_F {
+                                left: patch.rect.left as f32,
+                                top: patch.rect.top as f32,
+                                right: patch.rect.right as f32,
+                                bottom: patch.rect.bottom as f32,
+                            };
+                            let src_f = D2D_RECT_F {
+                                left: 0.0,
+                                top: 0.0,
+                                right: pw as f32,
+                                bottom: ph as f32,
+                            };
+                            dc.DrawBitmap(
+                                pbmp,
+                                Some(&dst_f),
+                                1.0,
+                                D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                                Some(&src_f),
+                                None,
+                            );
+                        }
+                    }
+                }
+            } else {
+                win.preview_patch_texture = None;
             }
 
             if translate_mode_active && show_translated && !overlay_layouts.is_empty() {
@@ -3376,7 +3831,7 @@ unsafe extern "system" fn overlay_wnd_proc(
             let cursor_id = if rt.grip_offset.is_some()
                 || matches!(rt.hover_btn, Some((_, ToolbarBtn::Grip)))
             {
-                windows::Win32::UI::WindowsAndMessaging::IDC_SIZEALL
+                IDC_SIZEALL
             } else if rt.hover_btn.is_some() {
                 IDC_HAND
             } else if rt.active_tool.is_none() && (rt.ocr_mode_active || rt.translate_mode_active) {
@@ -3390,6 +3845,38 @@ unsafe extern "system" fn overlay_wnd_proc(
                 });
                 if over_text {
                     IDC_IBEAM
+                } else {
+                    IDC_CROSS
+                }
+            } else if !rt.dragging_new_anno
+                && rt.dragging_existing_id.is_none()
+                && rt.session.selection_px.is_some()
+                && !matches!(
+                    rt.active_tool,
+                    Some(
+                        AnnotationTool::Eraser | AnnotationTool::Pen | AnnotationTool::Highlighter
+                    )
+                )
+            {
+                let s = find_mon(rt, hwnd)
+                    .map(|m| m.scale_factor())
+                    .unwrap_or(1.0);
+                if let Some((lx, ly)) = rt.hover_local_px {
+                    if let Some(h) = rt.annotations.hit_test_selected_handle(lx, ly, 9.0 * s) {
+                        match h {
+                            EditHandle::TopLeft | EditHandle::BottomRight => IDC_SIZENWSE,
+                            EditHandle::TopRight | EditHandle::BottomLeft => IDC_SIZENESW,
+                            _ => IDC_SIZEALL,
+                        }
+                    } else if rt
+                        .annotations
+                        .hit_test_for_tool(rt.active_tool, lx, ly, 8.0 * s)
+                        .is_some()
+                    {
+                        IDC_SIZEALL
+                    } else {
+                        IDC_CROSS
+                    }
                 } else {
                     IDC_CROSS
                 }
@@ -3480,14 +3967,15 @@ unsafe extern "system" fn overlay_wnd_proc(
                         rt.annotations.begin_edit_snapshot();
                         rt.edit_snapshot_taken = true;
                     }
+                    rt.prepare_drag_mask_session(id);
                     rt.annotations.drag_handle(id, handle, lx, ly);
                     if let Some(item) = rt.annotations.get_item(id) {
                         if matches!(item.kind, AnnotationKind::Text { .. }) {
                             rt.active_style.font_size = item.style.font_size;
                         }
                     }
-                    rt.invalidate_mosaic_cache();
-                    rt.repaint_all();
+                    rt.update_dragged_mask_or_invalidate(id);
+                    rt.repaint_selection();
                     return LRESULT(0);
                 }
                 if let Some(id) = rt.dragging_existing_id {
@@ -3498,17 +3986,43 @@ unsafe extern "system" fn overlay_wnd_proc(
                             rt.annotations.begin_edit_snapshot();
                             rt.edit_snapshot_taken = true;
                         }
+                        rt.prepare_drag_mask_session(id);
                         rt.drag_prev_local = (lx, ly);
                         rt.annotations.translate_item(id, dx, dy);
-                        rt.invalidate_mosaic_cache();
-                        rt.repaint_all();
+                        rt.update_dragged_mask_or_invalidate(id);
+                        rt.repaint_selection();
                     }
                     return LRESULT(0);
                 }
                 if rt.dragging_new_anno {
-                    rt.anno_curr_local = (lx, ly);
-                    rt.anno_points.push((lx, ly));
-                    rt.repaint_all();
+                    let is_freehand = matches!(
+                        rt.active_tool,
+                        Some(
+                            AnnotationTool::Pen
+                                | AnnotationTool::Highlighter
+                                | AnnotationTool::Polyline
+                                | AnnotationTool::Eraser
+                        )
+                    ) || (rt.active_tool == Some(AnnotationTool::Mosaic)
+                        && rt.active_style.mosaic_brush);
+                    if is_freehand {
+                        let far_enough = rt.anno_points.last().is_none_or(|&(px, py)| {
+                            (lx - px).powi(2) + (ly - py).powi(2) >= 2.25
+                        });
+                        if !far_enough {
+                            return LRESULT(0);
+                        }
+                        rt.anno_curr_local = (lx, ly);
+                        rt.anno_points.push((lx, ly));
+                    } else {
+                        if (rt.anno_curr_local.0 - lx).abs() < 0.5
+                            && (rt.anno_curr_local.1 - ly).abs() < 0.5
+                        {
+                            return LRESULT(0);
+                        }
+                        rt.anno_curr_local = (lx, ly);
+                    }
+                    rt.repaint_selection();
                     return LRESULT(0);
                 }
                 // 悬停在选区态下：若启用橡皮擦（需跟着移动光标圆圈）或工具条 hover 变化则刷新
@@ -3627,22 +4141,28 @@ unsafe extern "system" fn overlay_wnd_proc(
                         return LRESULT(0);
                     }
 
-                    // 3a. 先命中选中图元的控制手柄 -> 拖拽变形（开始前规范化一次，延迟到首次移动再压 Undo 快照）
-                    if let Some(handle) = rt.annotations.hit_test_selected_handle(lx, ly, 9.0 * s) {
-                        let _ = SetCapture(hwnd);
-                        if let Some(sel_id) = rt.annotations.selected_id {
-                            rt.annotations.normalize_item_geometry(sel_id);
+                    // 3a. 先命中选中图元的控制手柄 -> 拖拽变形（自由画笔/荧光笔直接起笔不拦截）
+                    let allow_handle_hit = !matches!(
+                        rt.active_tool,
+                        Some(AnnotationTool::Pen | AnnotationTool::Highlighter)
+                    );
+                    if allow_handle_hit {
+                        if let Some(handle) = rt.annotations.hit_test_selected_handle(lx, ly, 9.0 * s) {
+                            let _ = SetCapture(hwnd);
+                            if let Some(sel_id) = rt.annotations.selected_id {
+                                rt.annotations.normalize_item_geometry(sel_id);
+                            }
+                            rt.dragging_existing_id = rt.annotations.selected_id;
+                            rt.dragging_handle = Some(handle);
+                            rt.drag_prev_local = (lx, ly);
+                            rt.edit_snapshot_taken = false;
+                            rt.repaint_all();
+                            return LRESULT(0);
                         }
-                        rt.dragging_existing_id = rt.annotations.selected_id;
-                        rt.dragging_handle = Some(handle);
-                        rt.drag_prev_local = (lx, ly);
-                        rt.edit_snapshot_taken = false;
-                        rt.repaint_all();
-                        return LRESULT(0);
                     }
 
-                    // 3b. 命中已有矢量图元 -> 选中并准备拖动平移（单击绝不压幽灵 Undo 快照）
-                    if let Some(hit_id) = rt.annotations.hit_test(lx, ly, tol) {
+                    // 3b. 工具感知命中测试：防止底层马赛克/实心框在切换到序号/文字/画笔等工具后抢占点击
+                    if let Some(hit_id) = rt.annotations.hit_test_for_tool(rt.active_tool, lx, ly, tol) {
                         let _ = SetCapture(hwnd);
                         rt.annotations.selected_id = Some(hit_id);
                         if let Some(item) = rt.annotations.get_item(hit_id) {
@@ -3750,22 +4270,64 @@ unsafe extern "system" fn overlay_wnd_proc(
                 if rt.dragging_handle.take().is_some() {
                     rt.annotations.normalize_item_geometry(edit_id);
                 }
+                rt.drag_mask = None;
                 rt.edit_snapshot_taken = false;
                 rt.repaint_all();
                 return LRESULT(0);
             }
             if rt.dragging_new_anno {
                 rt.dragging_new_anno = false;
+                let mut committed_stroke = false;
                 if let Some(sel) = rt.session.selection_px {
                     rt.anno_curr_local = ((vpt.x - sel.left) as f32, (vpt.y - sel.top) as f32);
+                    let is_freehand = matches!(
+                        rt.active_tool,
+                        Some(
+                            AnnotationTool::Pen
+                                | AnnotationTool::Highlighter
+                                | AnnotationTool::Polyline
+                                | AnnotationTool::Eraser
+                        )
+                    ) || (rt.active_tool == Some(AnnotationTool::Mosaic)
+                        && rt.active_style.mosaic_brush);
+                    if is_freehand
+                        && rt.anno_points.last().is_some_and(|&(px, py)| {
+                            (rt.anno_curr_local.0 - px).powi(2)
+                                + (rt.anno_curr_local.1 - py).powi(2)
+                                >= 0.25
+                        })
+                    {
+                        rt.anno_points.push(rt.anno_curr_local);
+                    }
                     if rt.active_tool == Some(AnnotationTool::Eraser) {
                         if !rt.anno_points.is_empty() {
+                            if let Some(prev) = build_preview_item(
+                                rt.active_tool,
+                                rt.active_style,
+                                rt.anno_start_local,
+                                rt.anno_curr_local,
+                                &rt.anno_points,
+                                false,
+                            ) {
+                                if let Some(area) = rt.update_live_stroke(Some(&prev)) {
+                                    if let Some(buf) = &rt.live_stroke {
+                                        upload_dirty_rect_to_textures(
+                                            &mut rt.windows,
+                                            &buf.image,
+                                            area,
+                                        );
+                                    }
+                                }
+                            }
                             rt.annotations.push_eraser_stroke(
                                 rt.anno_points.clone(),
                                 rt.active_style.eraser_radius,
                             );
                             rt.session.has_annotations = !rt.annotations.is_empty();
-                            rt.invalidate_mosaic_cache();
+                            committed_stroke = rt.commit_live_stroke_to_cache(sel);
+                            if !committed_stroke {
+                                rt.invalidate_mosaic_cache();
+                            }
                         }
                     } else {
                         let drag_dist = (rt.anno_curr_local.0 - rt.anno_start_local.0)
@@ -3787,11 +4349,43 @@ unsafe extern "system" fn overlay_wnd_proc(
                                 &rt.anno_points,
                                 is_key_down(VK_SHIFT.0),
                             ) {
+                                if matches!(item.kind, AnnotationKind::MosaicBrush { .. }) {
+                                    if let Some(area) = rt.update_live_stroke(Some(&item)) {
+                                        if let Some(buf) = &rt.live_stroke {
+                                            upload_dirty_rect_to_textures(
+                                                &mut rt.windows,
+                                                &buf.image,
+                                                area,
+                                            );
+                                        }
+                                    }
+                                }
+                                let is_rect_mask =
+                                    matches!(item.kind, AnnotationKind::MosaicRect { .. });
+                                let is_brush_mask =
+                                    matches!(item.kind, AnnotationKind::MosaicBrush { .. });
+                                let item_clone = is_rect_mask.then(|| item.clone());
                                 rt.annotations.push_item(item.style, item.kind);
                                 rt.session.has_annotations = true;
-                                rt.invalidate_mosaic_cache();
+                                if is_brush_mask {
+                                    committed_stroke = rt.commit_live_stroke_to_cache(sel);
+                                    if !committed_stroke {
+                                        rt.invalidate_mosaic_cache();
+                                    }
+                                } else if let Some(rect_item) = item_clone {
+                                    if !rt.commit_latest_mask_rect_to_cache(sel, &rect_item) {
+                                        rt.invalidate_mosaic_cache();
+                                    }
+                                } else {
+                                    rt.invalidate_mosaic_cache();
+                                }
                             }
                         }
+                    }
+                }
+                if !committed_stroke && rt.live_stroke.take().is_some() {
+                    for win in &mut rt.windows {
+                        win.mask_texture = None;
                     }
                 }
                 rt.anno_points.clear();
@@ -4319,10 +4913,10 @@ fn native_overlay_grip_and_cancellation() {
     .unwrap();
     let (_, base) = rt.selection_base_image().unwrap();
     let expected = rt.annotations.masked_preview(&base, Some(&preview));
-    assert!(rt.live_solid.as_ref().unwrap().0.pixels == expected.pixels);
+    assert!(rt.live_stroke.as_ref().unwrap().image.pixels == expected.pixels);
     rt.dragging_new_anno = false;
     rt.repaint_all();
-    assert!(rt.live_solid.is_none());
+    assert!(rt.live_stroke.is_none());
     let old = rt.latest_async_id.next();
     rt.translate_mode_active = true;
     rt.show_translated = true;
