@@ -5,9 +5,55 @@ use crate::ocr::custom_vision::strip_markdown_json_fence;
 use crate::translate::http::HttpTransport;
 use crate::translate::TranslateBackend;
 use serde_json::{json, Value};
-use std::sync::Arc;
+use std::collections::HashSet;
+use std::sync::{Arc, LazyLock, Mutex};
 
 const OPENAI_TIMEOUT_MS: u32 = 20_000;
+
+/// 记录运行期内拒绝 `reasoning_effort` 字段的 `(endpoint, model)`，避免重复 400/422 试探。
+static NO_REASONING_EFFORT_ENDPOINTS: LazyLock<Mutex<HashSet<(String, String)>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+
+fn endpoint_rejects_reasoning_effort(endpoint: &str, model: &str) -> bool {
+    NO_REASONING_EFFORT_ENDPOINTS
+        .lock()
+        .map(|s| s.contains(&(endpoint.to_string(), model.to_string())))
+        .unwrap_or(false)
+}
+
+fn mark_endpoint_rejects_reasoning_effort(endpoint: &str, model: &str) {
+    if let Ok(mut s) = NO_REASONING_EFFORT_ENDPOINTS.lock() {
+        s.insert((endpoint.to_string(), model.to_string()));
+    }
+}
+
+fn build_translate_payload(
+    model: &str,
+    sys_prompt: &str,
+    user_prompt: &str,
+    disable_reasoning: bool,
+) -> Value {
+    if disable_reasoning {
+        json!({
+            "model": model,
+            "temperature": 0.1,
+            "reasoning_effort": "none",
+            "messages": [
+                { "role": "system", "content": sys_prompt },
+                { "role": "user", "content": user_prompt }
+            ]
+        })
+    } else {
+        json!({
+            "model": model,
+            "temperature": 0.1,
+            "messages": [
+                { "role": "system", "content": sys_prompt },
+                { "role": "user", "content": user_prompt }
+            ]
+        })
+    }
+}
 
 /// OpenAI 兼容批量翻译引擎（支持 DeepSeek / 豆包 / Gemini / GPT / 任意兼容端点）。
 pub struct OpenAiCompatTranslateBackend<T: HttpTransport> {
@@ -90,28 +136,39 @@ impl<T: HttpTransport> TranslateBackend for OpenAiCompatTranslateBackend<T> {
         let user_prompt = serde_json::to_string(&json!({ "items": items_json }))
             .map_err(|e| format!("构造翻译载荷失败: {e}"))?;
 
-        let payload = json!({
-            "model": self.api.model,
-            "temperature": 0.1,
-            "messages": [
-                { "role": "system", "content": sys_prompt },
-                { "role": "user", "content": user_prompt }
-            ]
-        });
-        let body = serde_json::to_vec(&payload).map_err(|e| format!("序列化请求失败: {e}"))?;
         let auth = format!("Bearer {}", self.api.api_key.trim());
         let headers = [
             ("Content-Type", "application/json"),
             ("Authorization", auth.as_str()),
         ];
+        let timeout_ms =
+            OPENAI_TIMEOUT_MS + (texts.len().saturating_sub(1).min(20) as u32) * 2000;
 
-        let (status, bytes) = self.transport.request(
-            "POST",
-            &endpoint,
-            &headers,
-            Some(&body),
-            OPENAI_TIMEOUT_MS + (texts.len().saturating_sub(1).min(20) as u32) * 2000,
-        )?;
+        let mut try_disable_reasoning =
+            !endpoint_rejects_reasoning_effort(&endpoint, &self.api.model);
+        let (status, bytes) = loop {
+            let payload = build_translate_payload(
+                &self.api.model,
+                &sys_prompt,
+                &user_prompt,
+                try_disable_reasoning,
+            );
+            let body =
+                serde_json::to_vec(&payload).map_err(|e| format!("序列化请求失败: {e}"))?;
+            let (status, bytes) =
+                self.transport
+                    .request("POST", &endpoint, &headers, Some(&body), timeout_ms)?;
+            // 少数旧 OpenAI 兼容服务端不认识 reasoning_effort，收到 400/422 时记住并立即去字段重试一次。
+            if try_disable_reasoning
+                && matches!(status, 400 | 422)
+                && !self.transport.is_cancelled()
+            {
+                mark_endpoint_rejects_reasoning_effort(&endpoint, &self.api.model);
+                try_disable_reasoning = false;
+                continue;
+            }
+            break (status, bytes);
+        };
         if !(200..300).contains(&status) {
             return Err(format!("OpenAI 兼容翻译接口返回 HTTP {status}"));
         }
@@ -166,5 +223,113 @@ mod tests {
             "```json\n{\"items\":[{\"id\":1,\"text\":\"设置\"},{\"id\":0,\"text\":\"文件\"}]}\n```";
         let out = parse_openai_batch_json(raw, 2).unwrap();
         assert_eq!(out, vec!["文件".to_string(), "设置".to_string()]);
+    }
+
+    struct MockTransport {
+        reject_reasoning_status: Option<u16>,
+        bodies: Mutex<Vec<Value>>,
+    }
+
+    impl HttpTransport for MockTransport {
+        fn request(
+            &self,
+            _method: &str,
+            _url: &str,
+            _headers: &[(&str, &str)],
+            body: Option<&[u8]>,
+            _timeout_ms: u32,
+        ) -> Result<(u16, Vec<u8>), String> {
+            let parsed: Value = serde_json::from_slice(body.unwrap_or_default()).unwrap();
+            let has_reasoning = parsed.get("reasoning_effort").is_some();
+            self.bodies.lock().unwrap().push(parsed);
+            if has_reasoning {
+                if let Some(code) = self.reject_reasoning_status {
+                    return Ok((code, b"{\"error\":\"unknown field reasoning_effort\"}".to_vec()));
+                }
+            }
+            let ok = json!({
+                "choices": [{
+                    "message": {
+                        "content": "{\"items\":[{\"id\":0,\"text\":\"设置\"}]}"
+                    }
+                }]
+            });
+            Ok((200, serde_json::to_vec(&ok).unwrap()))
+        }
+    }
+
+    #[test]
+    fn default_request_disables_reasoning_effort() {
+        let transport = Arc::new(MockTransport {
+            reject_reasoning_status: None,
+            bodies: Mutex::new(Vec::new()),
+        });
+        let api = CustomApiConfig {
+            base_url: "http://127.0.0.1:3065/v1".into(),
+            model: "test-reasoning-ok".into(),
+            api_key: "sk-test".into(),
+            encrypted_api_key: String::new(),
+        };
+        let mut backend = OpenAiCompatTranslateBackend::new(api, Arc::clone(&transport));
+        let out = backend
+            .translate_batch(&["Settings".into()], "en", "zh-CN")
+            .unwrap();
+        assert_eq!(out, vec!["设置"]);
+        let bodies = transport.bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 1);
+        assert_eq!(bodies[0]["reasoning_effort"], "none");
+    }
+
+    #[test]
+    fn rejects_reasoning_effort_falls_back_and_remembers_endpoint() {
+        let transport = Arc::new(MockTransport {
+            reject_reasoning_status: Some(400),
+            bodies: Mutex::new(Vec::new()),
+        });
+        let api = CustomApiConfig {
+            base_url: "http://127.0.0.1:3066/v1".into(),
+            model: "test-legacy-model".into(),
+            api_key: "sk-test".into(),
+            encrypted_api_key: String::new(),
+        };
+        let mut backend = OpenAiCompatTranslateBackend::new(api, Arc::clone(&transport));
+
+        // 第一次：带 reasoning_effort 收到 400 -> 自动去掉后重试成功
+        let out1 = backend
+            .translate_batch(&["Settings".into()], "en", "zh-CN")
+            .unwrap();
+        assert_eq!(out1, vec!["设置"]);
+
+        // 第二次：记住该 (endpoint, model) 不支持，直接发无 reasoning_effort 请求，仅 1 次请求
+        let out2 = backend
+            .translate_batch(&["Settings".into()], "en", "zh-CN")
+            .unwrap();
+        assert_eq!(out2, vec!["设置"]);
+
+        let bodies = transport.bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 3);
+        assert_eq!(bodies[0]["reasoning_effort"], "none");
+        assert!(bodies[1].get("reasoning_effort").is_none());
+        assert!(bodies[2].get("reasoning_effort").is_none());
+    }
+
+    #[test]
+    fn auth_error_does_not_retry_without_reasoning_effort() {
+        let transport = Arc::new(MockTransport {
+            reject_reasoning_status: Some(401),
+            bodies: Mutex::new(Vec::new()),
+        });
+        let api = CustomApiConfig {
+            base_url: "http://127.0.0.1:3067/v1".into(),
+            model: "test-auth-fail".into(),
+            api_key: "sk-bad".into(),
+            encrypted_api_key: String::new(),
+        };
+        let mut backend = OpenAiCompatTranslateBackend::new(api, Arc::clone(&transport));
+        let err = backend
+            .translate_batch(&["Settings".into()], "en", "zh-CN")
+            .unwrap_err();
+        assert!(err.contains("401"));
+        assert_eq!(transport.bodies.lock().unwrap().len(), 1);
     }
 }
