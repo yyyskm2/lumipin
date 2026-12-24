@@ -27,6 +27,12 @@ fn mark_endpoint_rejects_reasoning_effort(endpoint: &str, model: &str) {
     }
 }
 
+fn build_system_prompt(source_lang: &str, target_lang: &str) -> String {
+    format!(
+        "You are a professional UI/document screenshot translator. Translate every item from {source_lang} into {target_lang} naturally and concisely so translations fit nicely back on the original image. If an item contains multiple languages (e.g., separated by ·, /, |, or spaces), translate every non-{target_lang} segment in order while preserving separators and punctuation; keep brand names, code identifiers, and numbers intact. Return ONLY valid JSON in the exact shape: {{\"items\":[{{\"id\":0,\"text\":\"translated\"}}]}}."
+    )
+}
+
 fn build_translate_payload(
     model: &str,
     sys_prompt: &str,
@@ -130,9 +136,7 @@ impl<T: HttpTransport> TranslateBackend for OpenAiCompatTranslateBackend<T> {
             .enumerate()
             .map(|(i, t)| json!({ "id": i, "text": t }))
             .collect();
-        let sys_prompt = format!(
-            "You are a professional UI/document screenshot translator. Translate every item from {source_lang} into {target_lang} naturally and concisely so translations fit nicely back on the original image. Return ONLY valid JSON in the exact shape: {{\"items\":[{{\"id\":0,\"text\":\"translated\"}}]}}."
-        );
+        let sys_prompt = build_system_prompt(source_lang, target_lang);
         let user_prompt = serde_json::to_string(&json!({ "items": items_json }))
             .map_err(|e| format!("构造翻译载荷失败: {e}"))?;
 
@@ -256,6 +260,14 @@ mod tests {
             });
             Ok((200, serde_json::to_vec(&ok).unwrap()))
         }
+    }
+
+    #[test]
+    fn system_prompt_instructs_full_multilingual_translation() {
+        let prompt = build_system_prompt("auto", "zh-CN");
+        assert!(prompt.contains("multiple languages"));
+        assert!(prompt.contains("non-zh-CN"));
+        assert!(prompt.contains("preserving separators"));
     }
 
     #[test]
