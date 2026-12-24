@@ -176,7 +176,11 @@ pub fn layout_translation_overlay(
             .unwrap_or(blk.text.as_str())
             .to_string();
 
-        let bg = sample_block_background(image, blk.rect_px);
+        let r = blk.rect_px.intersect(RectPx::new(0, 0, img_w, img_h));
+        if r.is_empty() {
+            continue;
+        }
+        let bg = sample_block_background(image, r);
         let (br, bg_g, bb) = match bg {
             BackgroundStyle::SolidSeamless { r, g, b } => (r, g, b),
             BackgroundStyle::SoftCard { r, g, b, .. } => (r, g, b),
@@ -184,21 +188,20 @@ pub fn layout_translation_overlay(
         let text_rgb = contrast_text_color(br, bg_g, bb);
 
         // OCR 框包围字形，首尾没有完整行距。以行数还原行高，避免单行正文被二次缩小。
-        let r = blk.rect_px;
         let lines = blk.line_indices.len().max(1) as f32;
         let em = (r.height() as f32 / (1.36 * lines - 0.43)).clamp(10.5, 64.0);
         let pad = (em * 0.24).ceil() as i32;
         let mut top = (r.top - pad).max(0);
         let mut bottom = (r.bottom + pad).min(img_h);
         let mut limit_bottom = (bottom + (em * 1.35) as i32).min(img_h);
-        let left = (r.left - 2).max(0);
+        let mut left = (r.left - 2).max(0);
         let mut right = (r.right + 4).min(img_w);
         // 短标题可借用右侧同色留白，遇到图标、栏线或异色立即停止。
-        if lines == 1.0
-            && r.width() < (em * 8.0) as i32
+        if translated != blk.text
+            && translated.chars().count() as f32 * em > r.width() as f32
             && matches!(bg, BackgroundStyle::SolidSeamless { .. })
         {
-            let limit = (right + (em * 2.0) as i32).min(img_w);
+            let limit = (right + (em * 5.0) as i32).min(img_w);
             while right < limit
                 && (top..bottom).all(|y| {
                     image
@@ -220,16 +223,34 @@ pub fn layout_translation_overlay(
                 top = top.max(o.bottom + (r.top - o.bottom + 1) / 2);
             } else if o.top >= r.bottom && o.left < right && o.right > left {
                 bottom = bottom.min(r.bottom + (o.top - r.bottom) / 2);
-                limit_bottom = limit_bottom.min(o.top - pad - 1);
-            } else if o.left >= r.right && o.top < limit_bottom && o.bottom > top {
-                right = right.min((o.left - 2).max(r.right));
+                // 上下段共享同一条安全边界，避免大标题的上边距遮盖正文。
+                limit_bottom = limit_bottom.min(o.top - ((o.top - r.bottom + 1) / 2).min(16));
+            } else if o.left >= r.right {
+                right = right.min(o.left - ((o.left - r.right + 1) / 2).min(2));
+            } else if o.right <= r.left {
+                left = left.max(o.right + (r.left - o.right) / 2);
+            }
+        }
+        // 已排好的段落可能借用了空白。只允许新段落使用剩余空间。
+        for prev in &out {
+            let prev: &OverlayBlockLayout = prev;
+            let p = prev.render_rect_px;
+            if p.right <= r.left {
+                left = left.max(p.right);
+            } else if p.left >= r.right {
+                right = right.min(p.left);
+            } else if p.bottom <= r.top {
+                top = top.max(p.bottom);
+            } else if p.top >= r.bottom {
+                bottom = bottom.min(p.top);
+                limit_bottom = limit_bottom.min(p.top);
             }
         }
         let render_rect_px = RectPx::new(left, top, right, bottom);
 
         let mut item = OverlayBlockLayout {
             block_id: blk.id,
-            orig_rect_px: blk.rect_px,
+            orig_rect_px: r,
             render_rect_px,
             original_text: blk.text.clone(),
             translated_text: translated,
@@ -251,6 +272,17 @@ pub fn layout_translation_overlay(
                         })
                     {
                         bottom += 1;
+                    }
+                    // 只占用刚好够排版的高度，避免较短译文在大色块中向下漂移。
+                    let mut lo = item.render_rect_px.bottom;
+                    while lo < bottom {
+                        let mid = (lo + bottom) / 2;
+                        item.render_rect_px.bottom = mid;
+                        if fits_box(factory, &item) {
+                            bottom = mid;
+                        } else {
+                            lo = mid + 1;
+                        }
                     }
                     item.render_rect_px.bottom = bottom;
                 }
@@ -278,8 +310,14 @@ fn fit_font(factory: &IDWriteFactory, item: &mut OverlayBlockLayout) {
     if fits_box(factory, item) {
         return;
     }
-    let (mut low, mut high) = (10.5, item.font_size_px);
-    for _ in 0..7 {
+    let mut high = item.font_size_px;
+    let mut low = 10.5;
+    item.font_size_px = low;
+    if !fits_box(factory, item) {
+        high = low;
+        low = 3.0;
+    }
+    for _ in 0..9 {
         item.font_size_px = (low + high) * 0.5;
         if fits_box(factory, item) {
             low = item.font_size_px;
@@ -534,6 +572,40 @@ mod tests {
             glyphs.len(),
             trans.iter().map(|t| t.chars().count()).sum::<usize>()
         );
+    }
+
+    #[test]
+    fn adjacent_columns_and_dense_translation() {
+        let img = BgraImage::new_solid(260, 60, 255, 255, 255, 255);
+        let blocks = [(0, 100), (101, 190), (192, 270)]
+            .into_iter()
+            .enumerate()
+            .map(|(id, (x, y))| OcrBlock {
+                id,
+                rect_px: RectPx::new(x, 5, y, 23),
+                text: "Source".into(),
+                line_indices: vec![id],
+            })
+            .collect::<Vec<_>>();
+        let items = layout_translation_overlay(
+            &img,
+            &blocks,
+            &[
+                "这是一段很长的译文".repeat(3),
+                "第二栏".into(),
+                "第三栏".into(),
+            ],
+        );
+        assert!(items
+            .windows(2)
+            .all(|w| w[0].render_rect_px.right <= w[1].render_rect_px.left));
+        assert!(items[2].render_rect_px.right <= 260);
+        use windows::Win32::Graphics::DirectWrite::{
+            DWriteCreateFactory, DWRITE_FACTORY_TYPE_SHARED,
+        };
+        let factory =
+            unsafe { DWriteCreateFactory::<IDWriteFactory>(DWRITE_FACTORY_TYPE_SHARED) }.unwrap();
+        assert!(items.iter().all(|i| fits_box(&factory, i)));
     }
 
     #[test]

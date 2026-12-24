@@ -341,10 +341,8 @@ pub trait OcrBackend: Send + Sync {
 /// 当用户启用了 RapidOCR 且模型已就绪时优先使用 PP-OCRv5；否则自动回退 Windows.Media.Ocr。
 pub fn recognize_local_offline(image: &BgraImage, cfg: &AppConfig) -> Result<OcrDocument, String> {
     if cfg.ocr_engine == OcrEngineKind::RapidOcr {
-        let rapid = rapid_ocr::RapidOcrBackend::from_config(
-            cfg.rapid_ocr_tier,
-            cfg.rapid_ocr_accelerator,
-        );
+        let rapid =
+            rapid_ocr::RapidOcrBackend::from_config(cfg.rapid_ocr_tier, cfg.rapid_ocr_accelerator);
         if rapid.is_local_offline() && rapid.is_ready() {
             if let Ok(doc) = rapid.recognize(image, &cfg.source_lang) {
                 return Ok(doc);
@@ -352,7 +350,7 @@ pub fn recognize_local_offline(image: &BgraImage, cfg: &AppConfig) -> Result<Ocr
         }
     }
     let winrt = winrt_ocr::WinRtOcrBackend;
-    winrt.recognize(image, "auto")
+    winrt.recognize(image, &cfg.source_lang)
 }
 
 /// 按用户配置执行 OCR（截屏 OCR、贴图手动 OCR/翻译、长截图分段 OCR 共用）。
@@ -379,12 +377,10 @@ pub fn recognize_with_config<T: HttpTransport>(
                 winrt_ocr::WinRtOcrBackend.recognize(image, source_lang)
             }
         }
-        kind => custom_vision::CustomVisionOcrBackend::new(
-            kind,
-            cfg.vision_ocr_api.clone(),
-            transport,
-        )
-        .recognize(image, source_lang),
+        kind => {
+            custom_vision::CustomVisionOcrBackend::new(kind, cfg.vision_ocr_api.clone(), transport)
+                .recognize(image, source_lang)
+        }
     }
 }
 
@@ -448,7 +444,7 @@ pub fn cluster_lines_to_blocks(lines: &[OcrLine]) -> Vec<OcrBlock> {
             let last_r = block_last_line_rect[bi];
             let avg_h = block_avg_h[bi];
             let height_ratio = lh / avg_h.max(1.0);
-            if !(0.60..=1.65).contains(&height_ratio) {
+            if !(0.74..=1.35).contains(&height_ratio) {
                 continue;
             }
             // 垂直行距必须在紧邻范围内（不可同行并排跨栏，也不可隔太远）。
@@ -462,6 +458,18 @@ pub fn cluster_lines_to_blocks(lines: &[OcrLine]) -> Vec<OcrBlock> {
             let min_w = (lr.width().min(blk.rect_px.width())).max(1) as f32;
             let left_aligned = (lr.left - blk.rect_px.left).abs() as f32 <= avg_h * 1.8;
             if overlap <= 0.0 || (!left_aligned && overlap / min_w < 0.35) {
+                continue;
+            }
+            // 列表、独立按钮、标题与正文应分别排版。避免跨列宽标题吞掉下方两栏。
+            let ratio = min_w / lr.width().max(blk.rect_px.width()).max(1) as f32;
+            if (!left_aligned && ratio < 0.66)
+                || (ratio < 0.58 && last_r.width() < lr.width())
+                || trimmed.starts_with(['•', '●', '▪', '◆'])
+                || trimmed.starts_with("- ")
+                || ((last_r.width() as f32) < avg_h * 6.0
+                    && (lr.width() as f32) < avg_h * 6.0
+                    && v_gap > avg_h * 0.32)
+            {
                 continue;
             }
             if v_gap < best_gap {
@@ -514,6 +522,16 @@ mod tests {
         }
     }
 
+    #[test]
+    fn headings_and_list_items_stay_separate() {
+        let lines = [
+            mk_line(0, 0, 240, 30, "Title"),
+            mk_line(0, 32, 240, 50, "Text"),
+            mk_line(0, 53, 240, 71, "• A"),
+            mk_line(0, 74, 240, 92, "• B"),
+        ];
+        assert_eq!(cluster_lines_to_blocks(&lines).len(), 4);
+    }
     #[test]
     fn test_cluster_merges_multiline_paragraph_but_keeps_two_columns_separate() {
         let lines = vec![

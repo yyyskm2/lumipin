@@ -12,7 +12,7 @@ type Job = Box<dyn FnOnce() + Send + 'static>;
 struct State {
     running: bool,
     active: bool,
-    queue: VecDeque<(Option<Ticket>, Job)>,
+    queue: VecDeque<(Option<Ticket>, Job, bool)>,
 }
 pub struct Queue {
     name: &'static str,
@@ -21,6 +21,8 @@ pub struct Queue {
     changed: Condvar,
 }
 pub static OCR: Queue = Queue::with_timeout("LumiPin-OCR", DEFAULT_IDLE_TIMEOUT);
+// 快译不排在尚未返回的 AI 网络请求之后。
+pub static QUICK: Queue = Queue::with_timeout("LumiPin-Quick", DEFAULT_IDLE_TIMEOUT);
 pub static TRANSLATE: Queue = Queue::with_timeout("LumiPin-Trans", DEFAULT_IDLE_TIMEOUT);
 pub static IO: Queue = Queue::with_timeout("LumiPin-IO", DEFAULT_IDLE_TIMEOUT);
 impl Queue {
@@ -49,19 +51,34 @@ impl Queue {
         }
     }
     pub fn submit(&'static self, f: impl FnOnce() + Send + 'static) -> Result<(), String> {
-        self.enqueue(None, Box::new(f))
+        self.enqueue(None, Box::new(f), false)
     }
     pub fn latest(
         &'static self,
         ticket: &Ticket,
         f: impl FnOnce() + Send + 'static,
     ) -> Result<(), String> {
-        self.enqueue(Some(ticket.clone()), Box::new(f))
+        self.enqueue(Some(ticket.clone()), Box::new(f), false)
     }
-    fn enqueue(&'static self, ticket: Option<Ticket>, job: Job) -> Result<(), String> {
+    pub fn background(
+        &'static self,
+        ticket: &Ticket,
+        f: impl FnOnce() + Send + 'static,
+    ) -> Result<(), String> {
+        self.enqueue(Some(ticket.clone()), Box::new(f), true)
+    }
+    fn enqueue(
+        &'static self,
+        ticket: Option<Ticket>,
+        job: Job,
+        background: bool,
+    ) -> Result<(), String> {
         let mut s = self.state.lock().map_err(|_| "后台队列不可用")?;
         s.queue
-            .retain(|(t, _)| t.as_ref().is_none_or(Ticket::valid));
+            .retain(|(t, _, _)| t.as_ref().is_none_or(Ticket::valid));
+        if !background && s.queue.len() >= 4 && s.queue.back().is_some_and(|entry| entry.2) {
+            s.queue.pop_back();
+        }
         if s.queue.len() >= 4 {
             return Err("后台队列已满，请稍后重试".into());
         }
@@ -72,14 +89,19 @@ impl Queue {
                 .map_err(|e| e.to_string())?;
             s.running = true;
         }
-        s.queue.push_back((ticket, job));
+        let i = if background {
+            s.queue.len()
+        } else {
+            s.queue.iter().position(|e| e.2).unwrap_or(s.queue.len())
+        };
+        s.queue.insert(i, (ticket, job, background));
         self.changed.notify_all();
         Ok(())
     }
     fn run(&self) {
         let mut s = self.state.lock().unwrap();
         loop {
-            if let Some((t, job)) = s.queue.pop_front() {
+            if let Some((t, job, _)) = s.queue.pop_front() {
                 s.active = true;
                 drop(s);
                 if t.as_ref().is_none_or(Ticket::valid) {

@@ -4,14 +4,9 @@
 //! - 采集中可折叠实时缩略长图侧边条 + 完成后可滚动/上下裁剪预览画布（零整图内存拷贝）
 //! - 后台复用抓帧器 + 高频手动变化探测 + 避开自身窗口的智能多级自动滚动 + 异步分块进度 OCR
 
-use crate::capture::scroll::{
-    long_image_chunks, merge_chunked_ocr_text, ScrollStitchConfig, ScrollStitcher,
-    StitchFrameOutcome,
-};
+use crate::capture::scroll::{ScrollStitchConfig, ScrollStitcher, StitchFrameOutcome};
 use crate::capture::RegionCapturer;
-use crate::config::{
-    default_long_capture_filename, save_config, AppConfig, DataPaths,
-};
+use crate::config::{default_long_capture_filename, save_config, AppConfig, DataPaths};
 use crate::coords::{clamp_floating_rect, PointPx, RectDip, RectPx};
 use crate::translate::http::CurrentTransport;
 use crate::win::clipboard::{
@@ -36,7 +31,9 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{BOOL, COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{
+    BOOL, COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+};
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_POINT_2F, D2D_RECT_F};
 use windows::Win32::Graphics::Direct2D::{
     D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
@@ -62,10 +59,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, EnumWindows, GetAncestor, GetClientRect,
-    GetCursorPos, GetWindowRect, GetWindowThreadProcessId, IsWindowVisible, LoadCursorW,
+    GetCursorPos, GetWindowRect, GetWindowThreadProcessId, IsWindowVisible, KillTimer, LoadCursorW,
     PostMessageW, RegisterClassW, SetCursor, SetTimer, SetWindowDisplayAffinity, SetWindowPos,
     ShowWindow, WindowFromPoint, GA_ROOT, HTCLIENT, IDC_ARROW, IDC_HAND, IDC_SIZEALL, IDC_SIZENS,
-    KillTimer, SB_LINEDOWN, SB_LINEUP, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW,
+    SB_LINEDOWN, SB_LINEUP, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW,
     SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_CAPTURECHANGED, WM_CLOSE,
     WM_DPICHANGED, WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
     WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SETCURSOR, WM_TIMER, WM_VSCROLL, WNDCLASSW,
@@ -265,9 +262,48 @@ enum WorkerEvent {
     CaptureError(String),
 }
 
+const PART_HEIGHT: u32 = 2400;
+const PART_STEP: u32 = 2260;
+type OcrPart = Vec<(RectPx, String)>;
+
+fn join_ocr_parts(parts: Vec<Option<OcrPart>>) -> String {
+    let mut rows: OcrPart = Vec::new();
+    for part in parts.into_iter().flatten() {
+        let prior = rows.len();
+        for (r, text) in part {
+            // 只比较跨分块且物理位置重复的同一行，保留不同数字和原文中的重复行。
+            if !r.is_empty()
+                && rows[..prior].iter().rev().any(|(p, t)| {
+                    let common = r.intersect(*p);
+                    !common.is_empty()
+                        && common.height() * 2 >= r.height().min(p.height())
+                        && common.width() * 2 >= r.width().min(p.width())
+                        && t.trim() == text.trim()
+                })
+            {
+                continue;
+            }
+            rows.push((r, text));
+        }
+    }
+    rows.into_iter()
+        .map(|(_, t)| t)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn keep_rows_outside_actual_overlap() {
+    let row = |y, t: &str| (RectPx::new(0, y, 180, y + 20), t.to_owned());
+    let s = join_ocr_parts(vec![
+        Some(vec![row(0, "1"), row(40, "2")]),
+        Some(vec![row(41, "2"), row(70, "2"), row(90, "3")]),
+    ]);
+    assert_eq!(s, "1\n2\n2\n3");
+}
 enum OcrMsg {
     Progress { done: usize, total: usize },
-    Finished(Vec<Option<String>>),
+    Finished(Vec<Option<OcrPart>>),
 }
 
 /// 窗口过程与外层会话共享的轻量化只读/队列状态（杜绝 RefCell 重入风险）。
@@ -526,7 +562,12 @@ struct LiveStripWindow {
 }
 
 impl LiveStripWindow {
-    unsafe fn new(gpu: &SharedGpu, region_px: RectPx, work: RectPx, dpi_scale: f32) -> Option<Self> {
+    unsafe fn new(
+        gpu: &SharedGpu,
+        region_px: RectPx,
+        work: RectPx,
+        dpi_scale: f32,
+    ) -> Option<Self> {
         let hinst: HINSTANCE = GetModuleHandleW(None).ok()?.into();
         let cls = to_wide_null(SCROLL_STRIP_CLASS);
         RegisterClassW(&WNDCLASSW {
@@ -655,8 +696,7 @@ impl LiveStripWindow {
             if let Ok(bmp) = SharedGpu::create_bitmap_bgra(dc, img.width, img.height, &img.pixels) {
                 let inner_w = (body.width() - 4.0).max(1.0);
                 let inner_h = (body.height() - 4.0).max(1.0);
-                let s = (inner_w / img.width.max(1) as f32)
-                    .min(inner_h / img.height.max(1) as f32);
+                let s = (inner_w / img.width.max(1) as f32).min(inner_h / img.height.max(1) as f32);
                 let dw = img.width as f32 * s;
                 let dh = img.height as f32 * s;
                 let dx = body.left + (body.width() - dw) * 0.5;
@@ -773,7 +813,7 @@ pub struct ScrollSession {
     ocr_busy: bool,
     ocr_progress: Option<(usize, usize)>,
     ocr_rx: Option<mpsc::Receiver<OcrMsg>>,
-    ocr_retry: Vec<Option<String>>,
+    ocr_retry: Vec<Option<OcrPart>>,
     jobs: Generation,
 
     pending_end: Option<ScrollSessionEnd>,
@@ -827,8 +867,13 @@ impl ScrollSession {
 
             let init_w_px = (470.0 * dpi_scale).round() as i32;
             let init_h_px = (BAR_HEIGHT * dpi_scale).round() as i32;
-            let bar_rc =
-                clamp_floating_rect(region_px, init_w_px, init_h_px, (10.0 * dpi_scale).round() as i32, work);
+            let bar_rc = clamp_floating_rect(
+                region_px,
+                init_w_px,
+                init_h_px,
+                (10.0 * dpi_scale).round() as i32,
+                work,
+            );
 
             let hwnd = CreateWindowExW(
                 WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP,
@@ -1097,8 +1142,12 @@ impl ScrollSession {
                 self.frame_count = frame_count;
                 self.can_undo = can_undo;
                 self.last_grew_up = false;
-                self.status_text =
-                    format!("↓ {}×{} · {}帧", self.region_px.width(), total_height, frame_count);
+                self.status_text = format!(
+                    "↓ {}×{} · {}帧",
+                    self.region_px.width(),
+                    total_height,
+                    frame_count
+                );
                 self.pulse_until = Some(Instant::now() + Duration::from_millis(360));
                 self.arm_ui_refresh_timer();
                 self.set_tone(OutlineTone::Appended);
@@ -1114,8 +1163,12 @@ impl ScrollSession {
                 self.frame_count = frame_count;
                 self.can_undo = can_undo;
                 self.last_grew_up = true;
-                self.status_text =
-                    format!("↑ {}×{} · {}帧", self.region_px.width(), total_height, frame_count);
+                self.status_text = format!(
+                    "↑ {}×{} · {}帧",
+                    self.region_px.width(),
+                    total_height,
+                    frame_count
+                );
                 self.pulse_until = Some(Instant::now() + Duration::from_millis(360));
                 self.arm_ui_refresh_timer();
                 self.set_tone(OutlineTone::Appended);
@@ -1190,7 +1243,7 @@ impl ScrollSession {
                     let failed = parts.iter().filter(|p| p.is_none()).count();
                     let merged = if failed == 0 {
                         self.ocr_retry.clear();
-                        merge_chunked_ocr_text(&parts.into_iter().flatten().collect::<Vec<_>>())
+                        join_ocr_parts(parts)
                     } else {
                         self.ocr_retry = parts;
                         String::new()
@@ -1389,7 +1442,8 @@ impl ScrollSession {
                         let item = &self.layout.items[idx];
                         if !item.tip.is_empty() {
                             if let Some(ref mut tip) = self.tip {
-                                let cx = ((item.rc.left + item.rc.right) * 0.5 * scale).round() as i32;
+                                let cx =
+                                    ((item.rc.left + item.rc.right) * 0.5 * scale).round() as i32;
                                 let top = (item.rc.top * scale).round() as i32;
                                 unsafe {
                                     tip.show(&self.gpu, self.bar_hwnd, cx, top, &item.tip);
@@ -1444,6 +1498,13 @@ impl ScrollSession {
         Some((ty, by))
     }
 
+    fn invalidate_crop_ocr(&mut self) {
+        self.jobs.cancel();
+        self.ocr_rx = None;
+        self.ocr_busy = false;
+        self.ocr_progress = None;
+        self.ocr_retry.clear();
+    }
     fn apply_preview_drag(&mut self, drag: DragTarget, y_dip: f32) {
         let Some(ir) = self.preview_img_rect_dip else {
             return;
@@ -1452,28 +1513,27 @@ impl ScrollSession {
             DragTarget::Scrollbar => {
                 let pr = self.preview_rect_dip.unwrap_or(ir);
                 let ratio = ((y_dip - pr.top) / pr.height().max(1.0)).clamp(0.0, 1.0);
-                let max_scroll =
-                    (self.total_height as f32 - self.preview_visible_src_h).max(0.0);
+                let max_scroll = (self.total_height as f32 - self.preview_visible_src_h).max(0.0);
                 self.preview_scroll_src_y = ratio * max_scroll;
                 self.need_render = true;
             }
             DragTarget::CropTop => {
                 let rel = ((y_dip - ir.top) / ir.height().max(1.0)).clamp(0.0, 1.0);
-                let px = (self.preview_scroll_src_y + rel * self.preview_visible_src_h).round()
-                    as u32;
+                let px =
+                    (self.preview_scroll_src_y + rel * self.preview_visible_src_h).round() as u32;
                 let max_top = self.crop_bottom_px.saturating_sub(24);
                 self.crop_top_px = px.min(max_top);
-                self.ocr_retry.clear();
+                self.invalidate_crop_ocr();
                 self.need_render = true;
                 self.rebuild_layout_and_resize(false);
             }
             DragTarget::CropBottom => {
                 let rel = ((y_dip - ir.top) / ir.height().max(1.0)).clamp(0.0, 1.0);
-                let px = (self.preview_scroll_src_y + rel * self.preview_visible_src_h).round()
-                    as u32;
+                let px =
+                    (self.preview_scroll_src_y + rel * self.preview_visible_src_h).round() as u32;
                 let min_bot = (self.crop_top_px + 24).min(self.total_height);
                 self.crop_bottom_px = px.clamp(min_bot, self.total_height);
-                self.ocr_retry.clear();
+                self.invalidate_crop_ocr();
                 self.need_render = true;
                 self.rebuild_layout_and_resize(false);
             }
@@ -1499,7 +1559,9 @@ impl ScrollSession {
                 self.worker_ctrl
                     .auto_scroll
                     .store(self.auto_scroll, Ordering::Relaxed);
-                self.worker_ctrl.no_change_streak.store(0, Ordering::Relaxed);
+                self.worker_ctrl
+                    .no_change_streak
+                    .store(0, Ordering::Relaxed);
                 if self.auto_scroll {
                     let dir = if self.scroll_up { "向上" } else { "向下" };
                     self.status_text = format!(
@@ -1524,7 +1586,9 @@ impl ScrollSession {
                 self.worker_ctrl
                     .scroll_up
                     .store(self.scroll_up, Ordering::Relaxed);
-                self.worker_ctrl.no_change_streak.store(0, Ordering::Relaxed);
+                self.worker_ctrl
+                    .no_change_streak
+                    .store(0, Ordering::Relaxed);
                 self.show_toast(
                     if self.scroll_up {
                         "自动滚动方向：↑ 向上（手动双向均支持）"
@@ -1548,7 +1612,9 @@ impl ScrollSession {
                 self.worker_ctrl
                     .compat_mode
                     .store(self.compat_mode, Ordering::Relaxed);
-                self.worker_ctrl.no_change_streak.store(0, Ordering::Relaxed);
+                self.worker_ctrl
+                    .no_change_streak
+                    .store(0, Ordering::Relaxed);
                 self.show_toast(
                     if self.compat_mode {
                         "已切兼容滚轮（适用 Electron/UWP）"
@@ -1563,7 +1629,8 @@ impl ScrollSession {
                 self.strip_enabled = !self.strip_enabled;
                 if let Some(ref mut strip) = self.live_strip {
                     unsafe {
-                        strip.set_visible(self.strip_enabled && self.mode == SessionMode::Capturing);
+                        strip
+                            .set_visible(self.strip_enabled && self.mode == SessionMode::Capturing);
                     }
                 }
                 self.need_strip_render = self.strip_enabled;
@@ -1602,7 +1669,7 @@ impl ScrollSession {
             BarAction::ResetCrop => {
                 self.crop_top_px = 0;
                 self.crop_bottom_px = self.total_height;
-                self.ocr_retry.clear();
+                self.invalidate_crop_ocr();
                 self.show_toast("已重置裁剪范围", 2);
                 self.rebuild_layout_and_resize(false);
             }
@@ -1634,10 +1701,8 @@ impl ScrollSession {
                                     cfg.last_save_dir = dir.to_string_lossy().to_string();
                                     let _ = save_config(paths, cfg);
                                 }
-                                let fname = path
-                                    .file_name()
-                                    .and_then(|s| s.to_str())
-                                    .unwrap_or("PNG");
+                                let fname =
+                                    path.file_name().and_then(|s| s.to_str()).unwrap_or("PNG");
                                 self.show_toast(format!("✓ 已保存 {fname}"), 4);
                                 tray.show_balloon("滚动长截图", &format!("长图已保存：{fname}"));
                             }
@@ -1656,13 +1721,18 @@ impl ScrollSession {
             }
             BarAction::RunOcr => {
                 if self.ocr_busy {
+                    self.invalidate_crop_ocr();
+                    self.show_toast("已取消本次识别", 2);
+                    self.rebuild_layout_and_resize(false);
                     return;
                 }
-                let Some(img) = self.export_cropped_image().map(Arc::new) else {
-                    return;
-                };
+                let st = self.stitcher.clone();
+                let top = self.crop_top_px;
+                let bottom = self.crop_bottom_px;
+                let total =
+                    1 + bottom.saturating_sub(top + PART_HEIGHT).div_ceil(PART_STEP) as usize;
                 self.ocr_busy = true;
-                self.ocr_progress = Some((0, 1));
+                self.ocr_progress = Some((0, total));
                 let cfg_clone = cfg.clone();
                 let (tx, rx) = mpsc::channel();
                 self.ocr_rx = Some(rx);
@@ -1670,26 +1740,44 @@ impl ScrollSession {
                 let ticket = self.jobs.next();
                 let prior = self.ocr_retry.clone();
                 if let Err(e) = OCR.latest(&ticket.clone(), move || {
-                    let chunks: Vec<_> = long_image_chunks(&img, 2400, 140).collect();
-                    let total = chunks.len().max(1);
-                    let mut pieces = Vec::with_capacity(chunks.len());
-                    for (index, part) in chunks.into_iter().enumerate() {
+                    let mut pieces = Vec::with_capacity(total);
+                    for index in 0..total {
                         if !ticket.valid() {
                             return;
                         }
-                        if let Some(Some(s)) = prior.get(index) {
-                            pieces.push(Some(s.clone()));
-                        } else if let Ok(part) = part {
-                            let res = crate::ocr::recognize_with_config(
-                                &part,
-                                &cfg_clone.source_lang,
-                                &cfg_clone,
-                                Arc::new(CurrentTransport(ticket.clone())),
-                            );
-                            pieces.push(res.ok().map(|doc| doc.full_text()));
+                        let y = top + index as u32 * PART_STEP;
+                        let end = (y + PART_HEIGHT).min(bottom);
+                        let part = if let Some(Some(done)) = prior.get(index) {
+                            Some(done.clone())
                         } else {
-                            pieces.push(None);
-                        }
+                            // 每次只复制当前分块，推理和网络请求期间不占用拼接器锁。
+                            let image = st.lock().ok().and_then(|st| st.finalize_cropped(y, end));
+                            image
+                                .and_then(|img| {
+                                    crate::ocr::recognize_with_config(
+                                        &img,
+                                        &cfg_clone.source_lang,
+                                        &cfg_clone,
+                                        Arc::new(CurrentTransport(ticket.clone())),
+                                    )
+                                    .ok()
+                                })
+                                .map(|doc| {
+                                    if doc.lines.is_empty() {
+                                        return vec![(RectPx::default(), doc.full_text())];
+                                    }
+                                    doc.lines
+                                        .into_iter()
+                                        .map(|l| {
+                                            let mut r = l.rect_px;
+                                            r.top += y as i32;
+                                            r.bottom += y as i32;
+                                            (r, l.text)
+                                        })
+                                        .collect()
+                                })
+                        };
+                        pieces.push(part);
                         let _ = tx.send(OcrMsg::Progress {
                             done: index + 1,
                             total,
@@ -1751,7 +1839,7 @@ impl ScrollSession {
         self.crop_top_px = 0;
         self.crop_bottom_px = self.total_height;
         self.preview_scroll_src_y = 0.0;
-        self.ocr_retry.clear();
+        self.invalidate_crop_ocr();
 
         if let Some(ref mut outline) = self.outline {
             unsafe {
@@ -1777,7 +1865,7 @@ impl ScrollSession {
         self.worker_ctrl.auto_scroll.store(false, Ordering::Relaxed);
         self.worker_ctrl.reset_fp.store(true, Ordering::Relaxed);
         self.worker_ctrl.capturing.store(true, Ordering::Relaxed);
-        self.ocr_retry.clear();
+        self.invalidate_crop_ocr();
 
         unsafe {
             let _ = SetWindowDisplayAffinity(self.bar_hwnd, WDA_EXCLUDEFROMCAPTURE);
@@ -1853,11 +1941,8 @@ impl ScrollSession {
             self.status_text.clone()
         } else {
             let crop_h = self.crop_bottom_px.saturating_sub(self.crop_top_px);
-            if self.crop_top_px > 0 || self.crop_bottom_px < self.total_height {
-                format!("裁剪后 {}×{}", self.region_px.width(), crop_h)
-            } else {
-                format!("{}×{} · {}帧", self.region_px.width(), self.total_height, self.frame_count)
-            }
+            let mib = (self.region_px.width() as u64 * crop_h as u64 * 4).div_ceil(1 << 20);
+            format!("{}×{} · {} MiB", self.region_px.width(), crop_h, mib)
         };
 
         let status_w = (status_label
@@ -1867,8 +1952,24 @@ impl ScrollSession {
             + 26.0)
             .clamp(124.0, 230.0);
 
-        push(status_w, BarFace::Status, None, status_label, "拖动左侧圆点可移动控制条", false, true);
-        push(SEPARATOR, BarFace::Separator, None, String::new(), "", false, true);
+        push(
+            status_w,
+            BarFace::Status,
+            None,
+            status_label,
+            "拖动左侧圆点可移动控制条",
+            false,
+            true,
+        );
+        push(
+            SEPARATOR,
+            BarFace::Separator,
+            None,
+            String::new(),
+            "",
+            false,
+            true,
+        );
 
         match self.mode {
             SessionMode::Capturing => {
@@ -1946,7 +2047,15 @@ impl ScrollSession {
                     false,
                     self.can_undo,
                 );
-                push(SEPARATOR, BarFace::Separator, None, String::new(), "", false, true);
+                push(
+                    SEPARATOR,
+                    BarFace::Separator,
+                    None,
+                    String::new(),
+                    "",
+                    false,
+                    true,
+                );
                 push(
                     70.0,
                     BarFace::PrimaryFinish,
@@ -1996,7 +2105,15 @@ impl ScrollSession {
                         true,
                     );
                 }
-                push(SEPARATOR, BarFace::Separator, None, String::new(), "", false, true);
+                push(
+                    SEPARATOR,
+                    BarFace::Separator,
+                    None,
+                    String::new(),
+                    "",
+                    false,
+                    true,
+                );
                 push(
                     BUTTON,
                     BarFace::Icon(ToolbarIcon::CopyConfirm),
@@ -2029,15 +2146,25 @@ impl ScrollSession {
                     BarFace::Icon(ToolbarIcon::ExtractOcr),
                     Some(BarAction::RunOcr),
                     String::new(),
-                    if !self.ocr_retry.is_empty() {
+                    if self.ocr_busy {
+                        "取消正在进行的识别"
+                    } else if !self.ocr_retry.is_empty() {
                         "重试失败的 OCR 分块"
                     } else {
                         "分块识别长图文字并复制"
                     },
                     self.ocr_busy || !self.ocr_retry.is_empty(),
-                    !self.ocr_busy,
+                    true,
                 );
-                push(SEPARATOR, BarFace::Separator, None, String::new(), "", false, true);
+                push(
+                    SEPARATOR,
+                    BarFace::Separator,
+                    None,
+                    String::new(),
+                    "",
+                    false,
+                    true,
+                );
                 push(
                     BUTTON,
                     BarFace::Icon(ToolbarIcon::Close),
@@ -2133,7 +2260,9 @@ impl ScrollSession {
             self.bar_pos = PointPx::new(nx, ny);
             self.bar_size_px = (new_w, new_h);
             unsafe {
-                let _ = self.bar_surface.resize(new_w as u32, new_h as u32, self.dpi);
+                let _ = self
+                    .bar_surface
+                    .resize(new_w as u32, new_h as u32, self.dpi);
                 let _ = SetWindowPos(
                     self.bar_hwnd,
                     None,
@@ -2171,15 +2300,14 @@ impl ScrollSession {
                 let scale = self.scale();
                 if let Some(ref mut strip) = self.live_strip {
                     let thumb_w = ((STRIP_W_DIP - 20.0) * scale).round().max(80.0) as u32;
-                    let thumb_h = (strip.height_px as f32 - (STRIP_HEADER_DIP + STRIP_FOOTER_DIP) * scale)
+                    let thumb_h = (strip.height_px as f32
+                        - (STRIP_HEADER_DIP + STRIP_FOOTER_DIP) * scale)
                         .round()
                         .max(80.0) as u32;
                     let anchor_top = self.last_grew_up;
-                    let thumb = self
-                        .stitcher
-                        .lock()
-                        .ok()
-                        .and_then(|st| st.render_live_thumbnail_anchored(thumb_w, thumb_h, anchor_top));
+                    let thumb = self.stitcher.lock().ok().and_then(|st| {
+                        st.render_live_thumbnail_anchored(thumb_w, thumb_h, anchor_top)
+                    });
                     unsafe {
                         strip.render(
                             &self.gpu,
@@ -2260,12 +2388,12 @@ impl ScrollSession {
                             &db,
                         );
                     }
-                    let txt_col = if self.status_tone == OutlineTone::Warning && self.toast.is_none()
-                    {
-                        rgba(220, 38, 38, 0.96)
-                    } else {
-                        rgba(30, 41, 59, 0.92)
-                    };
+                    let txt_col =
+                        if self.status_tone == OutlineTone::Warning && self.toast.is_none() {
+                            rgba(220, 38, 38, 0.96)
+                        } else {
+                            rgba(30, 41, 59, 0.92)
+                        };
                     draw_text(
                         &dc,
                         &self.gpu,
@@ -2396,7 +2524,12 @@ impl ScrollSession {
             dc.DrawRoundedRectangle(&rr, &bd, 1.0, None);
         }
 
-        let content_area = RectDip::new(pr.left + 6.0, pr.top + 6.0, pr.right - 16.0, pr.bottom - 6.0);
+        let content_area = RectDip::new(
+            pr.left + 6.0,
+            pr.top + 6.0,
+            pr.right - 16.0,
+            pr.bottom - 6.0,
+        );
         let src_w = self.region_px.width().max(1) as f32;
         let src_h = self.total_height.max(1) as f32;
 
@@ -2525,7 +2658,8 @@ impl ScrollSession {
             let track_top = pr.top + 8.0;
             let track_h = (pr.height() - 16.0).max(20.0);
             let thumb_h = ((visible_src_h / src_h) * track_h).clamp(24.0, track_h);
-            let thumb_y = track_top + (self.preview_scroll_src_y / max_scroll) * (track_h - thumb_h);
+            let thumb_y =
+                track_top + (self.preview_scroll_src_y / max_scroll) * (track_h - thumb_h);
             if let (Ok(tr), Ok(th)) = (
                 dc.CreateSolidColorBrush(&rgba(15, 23, 42, 0.08), None),
                 dc.CreateSolidColorBrush(&rgba(71, 85, 105, 0.55), None),
@@ -2681,7 +2815,9 @@ fn spawn_capture_worker(
                     }
                 }
                 Ok(None) => {
-                    if auto && last_auto_pulse.elapsed() >= Duration::from_millis(speed.interval_ms()) {
+                    if auto
+                        && last_auto_pulse.elapsed() >= Duration::from_millis(speed.interval_ms())
+                    {
                         let streak = ctrl.no_change_streak.fetch_add(1, Ordering::Relaxed) + 1;
                         if streak >= 5 {
                             ctrl.auto_scroll.store(false, Ordering::Relaxed);
@@ -2707,13 +2843,7 @@ fn spawn_capture_worker(
                 let scroll_up = ctrl.scroll_up.load(Ordering::Relaxed);
                 let wheel_delta = adaptive_wheel_delta(region_px.height(), speed, scroll_up);
                 unsafe {
-                    send_smart_auto_scroll(
-                        region_px,
-                        &exclude_hwnds,
-                        wheel_delta,
-                        streak,
-                        compat,
-                    );
+                    send_smart_auto_scroll(region_px, &exclude_hwnds, wheel_delta, streak, compat);
                 }
                 last_auto_pulse = Instant::now();
             }
@@ -2751,7 +2881,11 @@ fn adaptive_wheel_delta(region_h: i32, speed: AutoSpeed, scroll_up: bool) -> i16
     } else {
         120
     };
-    if scroll_up { mag } else { -mag }
+    if scroll_up {
+        mag
+    } else {
+        -mag
+    }
 }
 
 #[cfg(test)]
@@ -2775,7 +2909,9 @@ unsafe fn find_external_scroll_target(
             return true;
         }
         let root = GetAncestor(h, GA_ROOT);
-        if exclude_hwnds.iter().any(|&ex| ex != 0 && (ex == h.0 as isize || ex == root.0 as isize))
+        if exclude_hwnds
+            .iter()
+            .any(|&ex| ex != 0 && (ex == h.0 as isize || ex == root.0 as isize))
         {
             return true;
         }
@@ -2898,6 +3034,7 @@ unsafe fn send_smart_auto_scroll(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 unsafe fn draw_text(
     dc: &windows::Win32::Graphics::Direct2D::ID2D1DeviceContext,
     gpu: &SharedGpu,
@@ -2956,10 +3093,7 @@ fn complete_ocr(
         return Err("未检测到文字".into());
     }
     copy(text)?;
-    Ok(format!(
-        "✓ 已合并 {n} 块并复制 {} 字",
-        text.chars().count()
-    ))
+    Ok(format!("✓ 已合并 {n} 块并复制 {} 字", text.chars().count()))
 }
 
 unsafe extern "system" fn strip_wnd_proc(
@@ -3028,12 +3162,12 @@ unsafe extern "system" fn scroll_bar_wnd_proc(
                 let x = pt.x as f32 / b.scale.max(1.0);
                 let y = pt.y as f32 / b.scale.max(1.0);
                 if let Some(pr) = b.preview_rect {
-                    if pr.contains(x, y) && x < pr.right - 14.0 {
-                        if b.crop_top_y.is_some_and(|ty| (y - ty).abs() <= 8.0)
-                            || b.crop_bottom_y.is_some_and(|by| (y - by).abs() <= 8.0)
-                        {
-                            return IDC_SIZENS;
-                        }
+                    if pr.contains(x, y)
+                        && x < pr.right - 14.0
+                        && (b.crop_top_y.is_some_and(|ty| (y - ty).abs() <= 8.)
+                            || b.crop_bottom_y.is_some_and(|by| (y - by).abs() <= 8.))
+                    {
+                        return IDC_SIZENS;
                     }
                 }
                 if let Some(idx) = b.layout.hit(x, y) {

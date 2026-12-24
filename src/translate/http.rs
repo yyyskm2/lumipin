@@ -382,12 +382,13 @@ pub fn download_file_to_path(
             let _ = std::fs::remove_file(&tmp_path);
             return Err(err);
         }
+        if total_len.is_some_and(|n| n != downloaded) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err("下载不完整，请重试".into());
+        }
         if downloaded == 0 {
             let _ = std::fs::remove_file(&tmp_path);
             return Err("下载文件为空".to_string());
-        }
-        if dest.exists() {
-            let _ = std::fs::remove_file(dest);
         }
         std::fs::rename(&tmp_path, dest)
             .map_err(|e| format!("替换目标文件失败 {}: {e}", dest.display()))?;

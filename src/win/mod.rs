@@ -152,3 +152,5 @@ mod tests {
         .unwrap();
     }
 }
+
+pub(crate) mod reader;

@@ -500,41 +500,59 @@ pub fn copy_text_to_clipboard(owner: HWND, text: &str) -> Result<(), String> {
 /// 在打开剪贴板前准备数据，至少一种格式写入成功才返回成功。
 pub fn copy_image_to_clipboard(owner: HWND, image: &BgraImage) -> Result<(), String> {
     let png_fmt = unsafe { RegisterClipboardFormatW(PCWSTR(to_wide_null("PNG").as_ptr())) };
-    let png = if png_fmt != 0 {
-        encode_png_wic(image).ok().and_then(|bytes| {
-            OwnedGlobal::fill(bytes.len(), |dst| dst.copy_from_slice(&bytes)).ok()
-        })
-    } else {
-        None
-    };
-    let header_size = std::mem::size_of::<BITMAPINFOHEADER>();
-    let row_bytes = image.width as usize * 4;
-    let dib_size = header_size + image.pixels.len();
-    let header = BITMAPINFOHEADER {
-        biSize: header_size as u32,
-        biWidth: image.width as i32,
-        biHeight: image.height as i32,
-        biPlanes: 1,
-        biBitCount: 32,
-        biCompression: BI_RGB.0,
-        biSizeImage: (row_bytes * image.height as usize) as u32,
-        ..Default::default()
-    };
-    let dib = OwnedGlobal::fill(dib_size, |dib| {
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                &header as *const BITMAPINFOHEADER as *const u8,
-                dib.as_mut_ptr(),
-                header_size,
-            );
+    let make_png = || {
+        if png_fmt != 0 {
+            encode_png_wic(image).ok()
+        } else {
+            None
         }
-        for y in 0..image.height as usize {
-            let src_row = (image.height as usize - 1 - y) * row_bytes;
-            let dst_row = header_size + y * row_bytes;
-            dib[dst_row..dst_row + row_bytes]
-                .copy_from_slice(&image.pixels[src_row..src_row + row_bytes]);
-        }
+    };
+    // 大图 PNG 压缩与 DIB 反向行复制可并行，所有数据就绪后才清空剪贴板。
+    let (dib, bytes) = std::thread::scope(|scope| {
+        let worker = if image.pixels.len() >= 8 * 1024 * 1024 && png_fmt != 0 {
+            std::thread::Builder::new()
+                .name("lumipin-clipboard-png".into())
+                .spawn_scoped(scope, make_png)
+                .ok()
+        } else {
+            None
+        };
+        let header_size = std::mem::size_of::<BITMAPINFOHEADER>();
+        let row_bytes = image.width as usize * 4;
+        let dib_size = header_size + image.pixels.len();
+        let header = BITMAPINFOHEADER {
+            biSize: header_size as u32,
+            biWidth: image.width as i32,
+            biHeight: image.height as i32,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            biSizeImage: (row_bytes * image.height as usize) as u32,
+            ..Default::default()
+        };
+        let dib = OwnedGlobal::fill(dib_size, |dib| {
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    &header as *const BITMAPINFOHEADER as *const u8,
+                    dib.as_mut_ptr(),
+                    header_size,
+                );
+            }
+            for y in 0..image.height as usize {
+                let src_row = (image.height as usize - 1 - y) * row_bytes;
+                let dst_row = header_size + y * row_bytes;
+                dib[dst_row..dst_row + row_bytes]
+                    .copy_from_slice(&image.pixels[src_row..src_row + row_bytes]);
+            }
+        });
+        let bytes = match worker {
+            Some(job) => job.join().ok().flatten(),
+            None => make_png(),
+        };
+        (dib, bytes)
     });
+    let png = bytes
+        .and_then(|bytes| OwnedGlobal::fill(bytes.len(), |dst| dst.copy_from_slice(&bytes)).ok());
     if dib.is_err() && png.is_none() {
         return Err("剪贴板内存分配失败".into());
     }

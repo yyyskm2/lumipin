@@ -398,23 +398,6 @@ impl AppHost {
         }
     }
 
-    fn apply_translation_fallback(&mut self) {
-        if !lumipin::translate::should_use_free_default(&self.config) {
-            return;
-        }
-        self.config.translate_engine = lumipin::config::TranslateEngineKind::FreeMulti;
-        let title = &format!("翻译模型连续失败 {} 次", lumipin::translate::FALLBACK_LIMIT);
-        match save_config(&self.paths, &self.config) {
-            Ok(()) => self.tray.show_balloon(
-                title,
-                "已改用默认免费多源。模型配置已保留，可在设置中测试并重新启用。",
-            ),
-            Err(e) => self
-                .tray
-                .show_balloon(title, &format!("本次运行改用免费源，保存失败：{e}")),
-        }
-    }
-
     fn record(&mut self) {
         if let Some(r) = &self.recorder {
             r.action(RecordAction::Primary)
@@ -465,8 +448,7 @@ impl AppHost {
                     Err("图形设备不可用".to_string())
                 };
                 if let Err(e) = pin_res {
-                    let dir =
-                        lumipin::config::resolve_default_save_dir(&self.config.last_save_dir);
+                    let dir = lumipin::config::resolve_default_save_dir(&self.config.last_save_dir);
                     match lumipin::win::clipboard::encode_png_wic(&fallback_img)
                         .and_then(|bytes| lumipin::config::save_new_png(&dir, &bytes))
                     {
@@ -474,10 +456,9 @@ impl AppHost {
                             "贴图创建失败，已自动保存长图",
                             &format!("{e}\n长图已兜底保存至 {}", saved.display()),
                         ),
-                        Err(se) => self.tray.show_balloon(
-                            "贴图创建失败",
-                            &format!("{e}（兜底保存失败：{se}）"),
-                        ),
+                        Err(se) => self
+                            .tray
+                            .show_balloon("贴图创建失败", &format!("{e}（兜底保存失败：{se}）")),
                     }
                 }
             }
@@ -489,10 +470,8 @@ impl AppHost {
     }
     fn start_capture(&mut self, quick_translate: bool, record_mode: bool) {
         if self.scroll_session.is_some() {
-            self.tray.show_balloon(
-                "长截图会话进行中",
-                "请先完成或关闭当前滚动长截图窗口。",
-            );
+            self.tray
+                .show_balloon("长截图会话进行中", "请先完成或关闭当前滚动长截图窗口。");
             return;
         }
         let mode = match self.recorder.as_ref() {
@@ -589,10 +568,11 @@ impl AppHost {
                 layouts,
                 show_translated,
                 ocr_doc,
+                translation: (source, from, to),
             }) => {
                 self.push_recent_selection(last_selection);
                 let mut doc = PinDocument::new(PinId(0), image, screen_pos_px);
-                doc.annotations = annotations;
+                doc.annotations = *annotations;
                 doc.ocr_doc = ocr_doc;
                 doc.show_translated = show_translated;
                 doc.translated_blocks = layouts
@@ -605,7 +585,10 @@ impl AppHost {
                     })
                     .collect();
                 if let Some(ref gpu) = self.gpu {
-                    if let Err(e) = self.pin_mgr.spawn_pin(gpu, &self.config, doc, layouts) {
+                    let mut local = source.request(&self.config);
+                    local.source_lang = from;
+                    local.target_lang = to;
+                    if let Err(e) = self.pin_mgr.spawn_pin(gpu, &local, doc, layouts) {
                         self.tray.show_balloon("贴图创建失败", &e);
                     }
                 }
@@ -633,7 +616,8 @@ impl AppHost {
                         Err(e) => self.tray.show_balloon("滚动长截图启动失败", &e),
                     }
                 } else {
-                    self.tray.show_balloon("滚动长截图启动失败", "图形设备不可用");
+                    self.tray
+                        .show_balloon("滚动长截图启动失败", "图形设备不可用");
                 }
             }
             Err(e) => {
@@ -646,9 +630,9 @@ impl AppHost {
         }
 
         if self.pin_mgr.active_count() == 0
-                        && self.recorder.is_none()
-                        && self.scroll_session.is_none()
-                    {
+            && self.recorder.is_none()
+            && self.scroll_session.is_none()
+        {
             // 每次截屏结束后重置闲置休眠倒计时，保持连续操作期间热态 <20ms 呼出。
             self.disarm_gpu_idle_timer();
             if let Some(ref gpu) = self.gpu {
@@ -749,7 +733,7 @@ impl AppHost {
                 self.exit_application();
             }
             SettingsDialogOutcome::Saved(settings) => {
-                let mut new_cfg = *settings;
+                let new_cfg = *settings;
                 let old_cfg = self.config.clone();
                 let auto_changed = new_cfg.auto_start != old_cfg.auto_start;
 
@@ -770,36 +754,45 @@ impl AppHost {
                     &new_cfg.hotkey_record,
                     &new_cfg.hotkey_record_pause,
                 ];
-                if let Err(e) = change_keys(&old, &new, |id, spec| match spec {
-                    Some(s) => register_global_hotkey(self.hwnd, id, s),
+                let hwnd = self.hwnd;
+                let apply = |id, s: Option<&str>| match s {
+                    Some(spec) => register_global_hotkey(hwnd, id, spec),
                     None => {
-                        unregister_global_hotkey(self.hwnd, id);
+                        unregister_global_hotkey(hwnd, id);
                         Ok(())
                     }
-                }) {
-                    new_cfg.hotkey_record = old_cfg.hotkey_record;
-                    new_cfg.hotkey_record_pause = old_cfg.hotkey_record_pause;
-                    new_cfg.hotkey_translate = old_cfg.hotkey_translate;
-                    new_cfg.hotkey_capture = old_cfg.hotkey_capture;
-                    new_cfg.hotkey_pin = old_cfg.hotkey_pin;
-                    new_cfg.hotkey_toggle_pins = old_cfg.hotkey_toggle_pins;
-                    self.tray.show_balloon("未更改热键", &e);
+                };
+                if let Err(e) = change_keys(&old, &new, apply) {
+                    self.tray.show_balloon("未应用设置", &e);
+                    return;
                 }
-                if new_cfg.translate_engine != old_cfg.translate_engine
-                    || new_cfg.translate_api != old_cfg.translate_api
-                    || new_cfg.translate_fallback_to_free != old_cfg.translate_fallback_to_free
-                {
-                    lumipin::translate::reset_model_failures();
+                let startup = |enabled: bool| -> Result<(), String> {
+                    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+                    set_auto_start(enabled, &exe)?;
+                    if is_auto_start_enabled() != enabled {
+                        return Err("开机启动状态与预期不符".into());
+                    }
+                    Ok(())
+                };
+                let result = if auto_changed {
+                    startup(new_cfg.auto_start)
+                } else {
+                    Ok(())
+                }
+                .and_then(|_| save_config(&self.paths, &new_cfg));
+                if let Err(mut error) = result {
+                    if let Err(e) = change_keys(&new, &old, apply) {
+                        error.push_str(&format!("，恢复热键失败 {e}"));
+                    }
+                    if auto_changed {
+                        if let Err(e) = startup(old_cfg.auto_start) {
+                            error.push_str(&format!("，恢复开机启动失败 {e}"));
+                        }
+                    }
+                    self.tray.show_balloon("设置保存失败", &error);
+                    return;
                 }
                 self.config = new_cfg;
-                if let Err(e) = save_config(&self.paths, &self.config) {
-                    self.tray.show_balloon("配置保存失败", &e);
-                }
-                if auto_changed {
-                    if let Ok(exe) = std::env::current_exe() {
-                        let _ = set_auto_start(self.config.auto_start, &exe);
-                    }
-                }
             }
         }
     }
@@ -1074,7 +1067,7 @@ fn main() {
             host.process_pending_commands();
             host.update_recorder();
             host.update_scroll();
-            host.apply_translation_fallback();
+
             HOST_BUSY.with(|b| b.set(false));
             host.sync_gpu_idle_timer();
         }

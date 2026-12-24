@@ -43,14 +43,24 @@ impl ScrollStitchConfig {
 pub enum StitchFrameOutcome {
     Initialized,
     /// 向下滚动并向长图底部追加了新内容。
-    Appended { delta_y: u32, total_height: u32 },
+    Appended {
+        delta_y: u32,
+        total_height: u32,
+    },
     /// 向上滚动并向长图顶部前置了新内容。
-    Prepended { delta_y: u32, total_height: u32 },
+    Prepended {
+        delta_y: u32,
+        total_height: u32,
+    },
     /// 在已拼接画布范围内回滚或来回浏览（已同步更新锚点，继续越界即可无缝续拼）。
-    MovedInCanvas { total_height: u32 },
+    MovedInCanvas {
+        total_height: u32,
+    },
     NoChange,
     ScrolledTooFast,
-    ReachedHeightLimit { total_height: u32 },
+    ReachedHeightLimit {
+        total_height: u32,
+    },
 }
 
 struct UndoEntry {
@@ -424,7 +434,8 @@ impl ScrollStitcher {
         self.sticky_header_h = next_sticky_h as u32;
         self.sticky_candidate = next_sticky_cand;
 
-        let frame_dyn_span = h.saturating_sub(self.fixed_header_h as usize + self.fixed_footer_h as usize);
+        let frame_dyn_span =
+            h.saturating_sub(self.fixed_header_h as usize + self.fixed_footer_h as usize);
         let max_dyn = self
             .config
             .max_height_px
@@ -496,8 +507,8 @@ impl ScrollStitcher {
                     self.bottom_pixels
                         .extend_from_slice(&frame.pixels[src_byte_start..src_byte_end]);
                     self.bottom_height += append_rows as u32;
-                    self.viewport_dyn_y = (self.dyn_total_height() as usize)
-                        .saturating_sub(frame_dyn_span) as u32;
+                    self.viewport_dyn_y =
+                        (self.dyn_total_height() as usize).saturating_sub(frame_dyn_span) as u32;
 
                     self.push_undo(
                         was_first_split,
@@ -570,8 +581,8 @@ impl ScrollStitcher {
                     let seam_end_in_curr =
                         (dyn_top + delta_y + (overlap * 5) / 6).min(match_bottom);
                     if seam_end_in_curr > src_overlap_start {
-                        let replace_rows =
-                            (seam_end_in_curr - src_overlap_start).min(self.dyn_total_height() as usize);
+                        let replace_rows = (seam_end_in_curr - src_overlap_start)
+                            .min(self.dyn_total_height() as usize);
                         if !was_first_split {
                             overwritten_start_dyn = 0;
                             overwritten_bytes = self.snapshot_dyn_range(0, replace_rows as u32);
@@ -590,9 +601,8 @@ impl ScrollStitcher {
                     let copy_start = src_new_start + (need_prepend - prepend_rows);
                     let copy_end = src_new_start + need_prepend;
                     for sy in (copy_start..copy_end).rev() {
-                        self.top_rows_rev.extend_from_slice(
-                            &frame.pixels[sy * row_bytes..(sy + 1) * row_bytes],
-                        );
+                        self.top_rows_rev
+                            .extend_from_slice(&frame.pixels[sy * row_bytes..(sy + 1) * row_bytes]);
                     }
                     self.top_height += prepend_rows as u32;
                     self.viewport_dyn_y = 0;
@@ -820,7 +830,12 @@ pub fn crop_vertical(image: &BgraImage, top_px: u32, bottom_px: u32) -> Option<B
     let top = top_px.min(image.height.saturating_sub(1));
     let bottom = bottom_px.clamp(top + 1, image.height);
     image
-        .crop(RectPx::new(0, top as i32, image.width as i32, bottom as i32))
+        .crop(RectPx::new(
+            0,
+            top as i32,
+            image.width as i32,
+            bottom as i32,
+        ))
         .ok()
 }
 
@@ -901,18 +916,16 @@ fn build_row_signatures(
     let span = active_right.saturating_sub(active_left).max(1);
     let w = img.width as usize;
     let mut sig = vec![0u8; dyn_h * ROW_SIG_LEN];
-    let x_offsets: [usize; ROW_SIG_LEN] = std::array::from_fn(|k| {
-        active_left + ((k * span + span / 2) / ROW_SIG_LEN).min(span - 1)
-    });
+    let x_offsets: [usize; ROW_SIG_LEN] =
+        std::array::from_fn(|k| active_left + ((k * span + span / 2) / ROW_SIG_LEN).min(span - 1));
     for r in 0..dyn_h {
         let row_base = (dyn_top + r) * w * 4;
         let dst = &mut sig[r * ROW_SIG_LEN..(r + 1) * ROW_SIG_LEN];
         for (k, &x) in x_offsets.iter().enumerate() {
             let i = row_base + x * 4;
-            let luma = (img.pixels[i] as u32
-                + (img.pixels[i + 1] as u32) * 2
-                + img.pixels[i + 2] as u32)
-                >> 2;
+            let luma =
+                (img.pixels[i] as u32 + (img.pixels[i + 1] as u32) * 2 + img.pixels[i + 2] as u32)
+                    >> 2;
             dst[k] = luma as u8;
         }
     }
@@ -1334,27 +1347,16 @@ fn ocr_lines_similar(a: &str, b: &str) -> bool {
     if na == nb {
         return true;
     }
-    let ca: Vec<char> = na.chars().collect();
-    let cb: Vec<char> = nb.chars().collect();
-    let max_len = ca.len().max(cb.len());
-    if max_len < 4 {
-        return false;
-    }
-    if ca.len().abs_diff(cb.len()) * 5 > max_len {
-        return false;
-    }
-    let mut prev: Vec<usize> = (0..=cb.len()).collect();
-    let mut curr = vec![0usize; cb.len() + 1];
-    for (i, &ch_a) in ca.iter().enumerate() {
-        curr[0] = i + 1;
-        for (j, &ch_b) in cb.iter().enumerate() {
-            let cost = usize::from(ch_a != ch_b);
-            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
-        }
-        std::mem::swap(&mut prev, &mut curr);
-    }
-    let dist = prev[cb.len()];
-    (max_len - dist) as f32 / max_len as f32 >= 0.85
+    // 相似编号、金额、日志不能按编辑距离合并。
+    false
+}
+
+#[test]
+fn distinct_serials_are_not_duplicates() {
+    assert_eq!(
+        merge_chunked_ocr_text(&["Order 20261224001".into(), "Order 20261224002".into()]),
+        "Order 20261224001\nOrder 20261224002"
+    );
 }
 
 /// 将分块 OCR 提取的文本按重叠边界行（精确匹配优先 + 近似行容错去重）拼接为干净全文。
@@ -1787,7 +1789,9 @@ mod tests {
         stitcher.push_frame(slice_frame_with_fixed_bars(&page, 100, 240, 0, 0));
         assert_eq!(stitcher.total_height(), 340);
 
-        let thumb = stitcher.render_live_thumbnail_anchored(120, 200, true).unwrap();
+        let thumb = stitcher
+            .render_live_thumbnail_anchored(120, 200, true)
+            .unwrap();
         assert_eq!(thumb.width, 120);
         assert!(thumb.height > 0 && thumb.height <= 200);
 

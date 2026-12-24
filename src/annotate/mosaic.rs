@@ -261,7 +261,7 @@ pub fn apply_blur_rect(image: &mut BgraImage, rect: RectPx, radius: u32) {
         let init_by = rad.min(rh - 1);
         for ky in 0..=init_by {
             let row = &tmp[ky * row_bytes..(ky + 1) * row_bytes];
-            for (acc, px) in col_sums.iter_mut().zip(row.chunks_exact(4)) {
+            for (acc, px) in col_sums.iter_mut().zip(row.as_chunks::<4>().0) {
                 acc[0] += px[0] as u32;
                 acc[1] += px[1] as u32;
                 acc[2] += px[2] as u32;
@@ -269,7 +269,7 @@ pub fn apply_blur_rect(image: &mut BgraImage, rect: RectPx, radius: u32) {
             }
         }
         let mut count = (init_by + 1) as u32;
-        for (acc, px) in col_sums.iter().zip(buf[..row_bytes].chunks_exact_mut(4)) {
+        for (acc, px) in col_sums.iter().zip(buf[..row_bytes].as_chunks_mut::<4>().0) {
             px[0] = (acc[0] / count) as u8;
             px[1] = (acc[1] / count) as u8;
             px[2] = (acc[2] / count) as u8;
@@ -279,7 +279,7 @@ pub fn apply_blur_rect(image: &mut BgraImage, rect: RectPx, radius: u32) {
         for y in 1..rh {
             if y + rad < rh {
                 let add_row = &tmp[(y + rad) * row_bytes..(y + rad + 1) * row_bytes];
-                for (acc, px) in col_sums.iter_mut().zip(add_row.chunks_exact(4)) {
+                for (acc, px) in col_sums.iter_mut().zip(add_row.as_chunks::<4>().0) {
                     acc[0] += px[0] as u32;
                     acc[1] += px[1] as u32;
                     acc[2] += px[2] as u32;
@@ -289,7 +289,7 @@ pub fn apply_blur_rect(image: &mut BgraImage, rect: RectPx, radius: u32) {
             }
             if y > rad {
                 let sub_row = &tmp[(y - rad - 1) * row_bytes..(y - rad) * row_bytes];
-                for (acc, px) in col_sums.iter_mut().zip(sub_row.chunks_exact(4)) {
+                for (acc, px) in col_sums.iter_mut().zip(sub_row.as_chunks::<4>().0) {
                     acc[0] -= px[0] as u32;
                     acc[1] -= px[1] as u32;
                     acc[2] -= px[2] as u32;
@@ -298,7 +298,7 @@ pub fn apply_blur_rect(image: &mut BgraImage, rect: RectPx, radius: u32) {
                 count -= 1;
             }
             let dst_row = &mut buf[y * row_bytes..(y + 1) * row_bytes];
-            for (acc, px) in col_sums.iter().zip(dst_row.chunks_exact_mut(4)) {
+            for (acc, px) in col_sums.iter().zip(dst_row.as_chunks_mut::<4>().0) {
                 px[0] = (acc[0] / count) as u8;
                 px[1] = (acc[1] / count) as u8;
                 px[2] = (acc[2] / count) as u8;

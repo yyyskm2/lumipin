@@ -75,11 +75,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetCursor, SetForegroundWindow, SetLayeredWindowAttributes, SetWindowLongW, SetWindowPos,
     ShowWindow, TrackPopupMenuEx, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, GWL_EXSTYLE, HWND_NOTOPMOST,
     HWND_TOPMOST, IDC_ARROW, IDC_CROSS, IDC_IBEAM, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS,
-    IDC_SIZENWSE, IDC_SIZEWE, LWA_ALPHA, MF_CHECKED, MF_POPUP,
-    MF_SEPARATOR, MF_STRING, SWP_NOACTIVATE, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, TPM_LEFTALIGN,
-    TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR,
-    WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    IDC_SIZENWSE, IDC_SIZEWE, LWA_ALPHA, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING,
+    SWP_NOACTIVATE, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, TPM_LEFTALIGN, TPM_RETURNCMD,
+    TPM_RIGHTBUTTON, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WNDCLASSW,
+    WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 const REBUILD_SURFACE: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 51;
@@ -104,6 +104,7 @@ pub enum PinAsyncEvent {
         layouts: Vec<OverlayBlockLayout>,
         blocks: Vec<PinTranslatedBlock>,
         provider: String,
+        fallback: bool,
     },
     TranslateFailed {
         pin_id: PinId,
@@ -123,6 +124,10 @@ struct LivePinWindow {
     target_lang: String,
     requests: Generation,
     orientation: PinTransform,
+    source: crate::translate::SessionSource,
+    source_label: &'static str,
+    source_lang: String,
+    translating: bool,
     focused: bool,
     text_input: Option<MultilineTextInput>,
     last_transform: PinTransform,
@@ -130,6 +135,7 @@ struct LivePinWindow {
     active_tool: AnnotationTool,
     active_style: AnnotationStyle,
     dragging_window: bool,
+    guides: Vec<RectPx>,
     drag_start_screen: POINT,
     drag_start_win_pos: PointPx,
     resizing_edge: Option<PinResizeEdge>,
@@ -432,6 +438,12 @@ impl PinWindowManager {
             base_bitmap,
             mosaiced_bitmap,
             cached_mask_sig,
+            source: crate::translate::SessionSource(
+                (!initial_layouts.is_empty()).then_some(cfg.translate_engine),
+            ),
+            source_label: crate::translate::SessionSource::default().label(cfg),
+            source_lang: cfg.source_lang.clone(),
+            translating: false,
             overlay_layouts: initial_layouts,
             target_lang: cfg.target_lang.clone(),
             requests: Generation::default(),
@@ -443,6 +455,7 @@ impl PinWindowManager {
             active_tool: AnnotationTool::Arrow,
             active_style: AnnotationStyle::default(),
             dragging_window: false,
+            guides: Vec::new(),
             drag_start_screen: POINT::default(),
             drag_start_win_pos: PointPx::default(),
             resizing_edge: None,
@@ -509,7 +522,7 @@ impl PinWindowManager {
             let tx = self.async_tx.clone();
             let host = self.host_hwnd.0 as isize;
             let bg_cfg = cfg.clone();
-            let _ = OCR.latest(&ticket.clone(), move || {
+            let _ = OCR.background(&ticket.clone(), move || {
                 if !ticket.valid() {
                     return;
                 }
@@ -599,10 +612,16 @@ impl PinWindowManager {
                     layouts,
                     blocks,
                     provider,
+                    fallback,
                 } => {
                     if let Some(pin) = self.pins.values_mut().find(|p| p.doc.id == pin_id) {
                         if request_id != pin.requests.current() {
                             continue;
+                        }
+                        pin.translating = false;
+                        if fallback {
+                            pin.source.0 = Some(crate::config::TranslateEngineKind::FreeMulti);
+                            pin.source_label = "免费 → AI";
                         }
                         pin.target_lang = target_lang;
                         pin.orientation = orientation;
@@ -640,6 +659,7 @@ impl PinWindowManager {
                         if request_id != pin.requests.current() {
                             continue;
                         }
+                        pin.translating = false;
                         pin.status_badge = Some(format!("识别或翻译失败 {error}"));
                         if let Some(gpu) = gpu {
                             render_pin_window(pin, gpu);
@@ -779,10 +799,32 @@ impl PinWindowManager {
         orientation.scale = 1.;
         let (w, h) = (pin.doc.base_image.width, pin.doc.base_image.height);
         let img = recognition_snapshot(&pin.doc);
-        let cfg = cfg.clone();
+        pin.translating = !is_ocr_only;
+        if let PinOcrAction::Translate(ref lang) = action {
+            pin.target_lang = lang.clone();
+        }
+        pin.source_label = pin.source.label(cfg);
+        let mut cfg = pin.source.request(cfg);
+        cfg.source_lang = pin.source_lang.clone();
+        let cached = (!is_ocr_only
+            && orientation.rotation_quarter_turns == 0
+            && !orientation.flip_h
+            && !orientation.flip_v
+            && pin.orientation.rotation_quarter_turns == 0
+            && !pin.orientation.flip_h
+            && !pin.orientation.flip_v
+            && !pin.overlay_layouts.is_empty())
+        .then(|| pin.doc.ocr_doc.clone())
+        .flatten();
         let tx = self.async_tx.clone();
         let host = self.host_hwnd.0 as isize;
-        let queue = if is_ocr_only { &OCR } else { &TRANSLATE };
+        let queue = if is_ocr_only {
+            &OCR
+        } else if cfg.translate_engine == crate::config::TranslateEngineKind::FreeMulti {
+            &crate::win::jobs::QUICK
+        } else {
+            &TRANSLATE
+        };
         let dispatcher = (!is_ocr_only)
             .then(|| TranslateDispatcher::new_shared(Arc::new(CurrentTransport(ticket.clone()))));
         pin.status_badge = Some(
@@ -799,12 +841,16 @@ impl PinWindowManager {
             }
             let base = orient(img, orientation);
             let result = (|| {
-                let mut doc = crate::ocr::recognize_with_config(
-                    &base,
-                    &cfg.source_lang,
-                    &cfg,
-                    Arc::new(CurrentTransport(ticket.clone())),
-                )?;
+                let mut doc = if let Some(doc) = cached {
+                    doc
+                } else {
+                    crate::ocr::recognize_with_config(
+                        &base,
+                        &cfg.source_lang,
+                        &cfg,
+                        Arc::new(CurrentTransport(ticket.clone())),
+                    )?
+                };
                 if !ticket.valid() {
                     return Err("已取消".to_string());
                 }
@@ -861,6 +907,7 @@ impl PinWindowManager {
                     layouts,
                     blocks,
                     provider: out.provider,
+                    fallback: out.used_fallback,
                 })
             })();
             if ticket.valid() {
@@ -874,6 +921,7 @@ impl PinWindowManager {
                 notify(host);
             }
         }) {
+            pin.translating = false;
             pin.status_badge = Some(e);
         }
     }
@@ -955,6 +1003,117 @@ fn apply_window_opacity(hwnd: HWND, opacity: f32) {
     }
 }
 
+fn snap_origin(p: PointPx, size: (u32, u32), guides: &[RectPx], limit: i32) -> PointPx {
+    let (w, h) = (size.0 as i32, size.1 as i32);
+    let mut result = p;
+    let mut best = [limit + 1; 2];
+    for r in guides {
+        if p.y <= r.bottom + limit && p.y + h >= r.top - limit {
+            for x in [
+                r.left,
+                r.right,
+                r.left - w,
+                r.right - w,
+                r.left + (r.width() - w) / 2,
+            ] {
+                if (x - p.x).abs() < best[0] {
+                    best[0] = (x - p.x).abs();
+                    result.x = x;
+                }
+            }
+        }
+        if p.x <= r.right + limit && p.x + w >= r.left - limit {
+            for y in [
+                r.top,
+                r.bottom,
+                r.top - h,
+                r.bottom - h,
+                r.top + (r.height() - h) / 2,
+            ] {
+                if (y - p.y).abs() < best[1] {
+                    best[1] = (y - p.y).abs();
+                    result.y = y;
+                }
+            }
+        }
+    }
+    result
+}
+#[test]
+fn snap_edges_respect_distance() {
+    let bounds = [RectPx::new(-120, 30, 0, 180)];
+    assert_eq!(
+        snap_origin(PointPx::new(4, 28), (100, 100), &bounds, 6),
+        PointPx::new(0, 30)
+    );
+    assert_eq!(
+        snap_origin(PointPx::new(14, 16), (100, 100), &bounds, 6),
+        PointPx::new(14, 16)
+    );
+}
+
+fn compare_pins(mgr: &mut PinWindowManager, key: isize, gpu: &SharedGpu, vertical: bool) {
+    let Some(first) = mgr.pins.get(&key) else {
+        return;
+    };
+    let desktop = crate::win::enumerate_virtual_desktop();
+    let Some(mon) = desktop.monitor_at(first.doc.screen_pos_px) else {
+        return;
+    };
+    let wa = mon.work_area_px;
+    let Some(other) = mgr
+        .pins
+        .iter()
+        .filter(|(id, p)| **id != key && !p.doc.transform.collapsed)
+        .max_by_key(|(_, p)| p.doc.id.0)
+        .map(|(id, _)| *id)
+    else {
+        if let Some(p) = mgr.pins.get_mut(&key) {
+            p.status_badge = Some("还需要一张展开的贴图".into());
+            render_pin_window(p, gpu);
+        }
+        return;
+    };
+    let gap = 8;
+    let w = if vertical {
+        wa.width()
+    } else {
+        (wa.width() - gap) / 2
+    };
+    let h = if vertical {
+        (wa.height() - gap) / 2
+    } else {
+        wa.height()
+    };
+    for (i, k) in [key, other].into_iter().enumerate() {
+        let Some(p) = mgr.pins.get_mut(&k) else {
+            continue;
+        };
+        let t = &mut p.doc.transform;
+        t.collapsed = false;
+        let (ow, oh) = t.oriented_size(p.doc.base_image.width, p.doc.base_image.height);
+        t.scale = (w as f32 / ow as f32).min(h as f32 / oh as f32);
+        p.doc.constrain_scale();
+        let (pw, ph) = p.doc.window_pixel_size();
+        let x = if vertical {
+            (w - pw as i32) / 2
+        } else if i == 0 {
+            w - pw as i32
+        } else {
+            w + gap
+        };
+        let y = if !vertical {
+            (h - ph as i32) / 2
+        } else if i == 0 {
+            h - ph as i32
+        } else {
+            h + gap
+        };
+        p.doc.screen_pos_px = PointPx::new(wa.left + x, wa.top + y);
+        sync_pin_window_geometry(p, None);
+        render_pin_window(p, gpu);
+    }
+}
 fn sync_pin_window_geometry(pin: &mut LivePinWindow, anchor_cursor: Option<POINT>) {
     pin.doc.constrain_scale();
     let (new_w, new_h) = pin.doc.window_pixel_size();
@@ -1015,6 +1174,8 @@ fn rebuild_mosaiced_bitmap(pin: &mut LivePinWindow) {
     }
     pin.cached_mask_sig = sig;
     pin.requests.cancel();
+    pin.translating = false;
+    pin.source = Default::default();
     pin.doc.set_ocr_doc(None);
     pin.doc
         .set_translation_layouts(&[], PinTransform::default());
@@ -1471,8 +1632,25 @@ fn render_pin_window(pin: &LivePinWindow, gpu: &SharedGpu) {
             }
         }
 
-        if let Some(badge) = pin.status_badge.as_ref().filter(|_| !tf.collapsed) {
-            draw_pin_status_pill(dc, &gpu.dwrite_factory, w_dip, badge);
+        let switch = show_source_button(pin);
+        if switch {
+            draw_pin_status_pill(dc, &gpu.dwrite_factory, 100., pin.source_label);
+        }
+        if let Some(badge) = pin
+            .status_badge
+            .as_ref()
+            .filter(|_| !tf.collapsed && (!switch || w_dip > 260.))
+        {
+            if switch {
+                dc.SetTransform(&Matrix3x2::translation(100., 0.));
+            }
+            draw_pin_status_pill(
+                dc,
+                &gpu.dwrite_factory,
+                if switch { w_dip - 100. } else { w_dip },
+                badge,
+            );
+            dc.SetTransform(&Matrix3x2::identity());
         }
 
         if dc.EndDraw(None, None).is_err() || pin.surface.present(gpu).is_err() {
@@ -1521,6 +1699,14 @@ fn build_pin_d2d_transform(
         M31: tx,
         M32: ty,
     }
+}
+
+fn show_source_button(pin: &LivePinWindow) -> bool {
+    !pin.source_label.is_empty()
+        && !pin.doc.transform.collapsed
+        && !pin.doc.editing_annotations
+        && (pin.translating || !pin.overlay_layouts.is_empty())
+        && pin.surface.width_px as f32 >= 100. * pin.surface.dpi / 96.
 }
 
 unsafe fn draw_pin_status_pill(
@@ -1616,6 +1802,8 @@ fn show_pin_context_menu(snap: &PinMenuSnapshot) -> i32 {
             },
         );
         let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+        add(215, "与最近贴图左右对比", MF_STRING);
+        add(216, "与最近贴图上下对比", MF_STRING);
         add(204, "原位翻译当前贴图", MF_STRING);
         if snap.has_layouts {
             add(
@@ -1937,7 +2125,8 @@ unsafe extern "system" fn pin_wnd_proc(
                         "复制全部原文"
                     } else if matches!(
                         cfg.ocr_engine,
-                        crate::config::OcrEngineKind::WinRt | crate::config::OcrEngineKind::RapidOcr
+                        crate::config::OcrEngineKind::WinRt
+                            | crate::config::OcrEngineKind::RapidOcr
                     ) {
                         "本机识别并复制文字"
                     } else {
@@ -2014,6 +2203,10 @@ unsafe extern "system" fn pin_wnd_proc(
                     }
                 }
                 204 => {
+                    if let Some(p) = mgr.pins.get_mut(&key) {
+                        p.source = Default::default();
+                        p.source_lang = cfg.source_lang.clone();
+                    }
                     let lang = mgr
                         .pins
                         .get(&key)
@@ -2098,6 +2291,7 @@ unsafe extern "system" fn pin_wnd_proc(
                         render_pin_window(pin, gpu);
                     }
                 }
+                action @ (215 | 216) => compare_pins(mgr, key, gpu, action == 216),
                 213 => mgr.close_pin(key, gpu),
                 c if c >= 400 && (c - 400) < TARGET_LANGUAGES.len() as i32 => {
                     let (code, _) = TARGET_LANGUAGES[(c - 400) as usize];
@@ -2179,7 +2373,30 @@ unsafe extern "system" fn pin_wnd_proc(
         WM_LBUTTONDOWN => {
             let (vx, vy) = lparam_xy(lparam);
             let mgr = &mut *mgr_ptr;
+            let guides = mgr
+                .pins
+                .iter()
+                .filter(|(id, _)| **id != key)
+                .map(|(_, p)| {
+                    let pos = p.doc.screen_pos_px;
+                    let (w, h) = p.doc.window_pixel_size();
+                    RectPx::new(pos.x, pos.y, pos.x + w as i32, pos.y + h as i32)
+                })
+                .collect::<Vec<_>>();
             if let Some(pin) = mgr.pins.get_mut(&key) {
+                let scale = pin.surface.dpi / 96.;
+                if show_source_button(pin)
+                    && (6.0..=94.).contains(&(vx / scale))
+                    && (6.0..=28.).contains(&(vy / scale))
+                {
+                    pin.source.toggle(cfg);
+                    let lang = pin.target_lang.clone();
+                    mgr.trigger_pin_ocr_or_translate(key, cfg, PinOcrAction::Translate(lang));
+                    if let Some(p) = mgr.pins.get(&key) {
+                        render_pin_window(p, gpu);
+                    }
+                    return LRESULT(0);
+                }
                 commit_pin_text(pin);
                 pin.focused = true;
                 let edge_px = 7.0 * (pin.surface.dpi / 96.0).max(1.0);
@@ -2212,6 +2429,13 @@ unsafe extern "system" fn pin_wnd_proc(
                         let mut pt = POINT::default();
                         let _ = GetCursorPos(&mut pt);
                         pin.drag_start_screen = pt;
+                        pin.guides = guides;
+                        pin.guides.extend(
+                            crate::win::enumerate_virtual_desktop()
+                                .monitors
+                                .into_iter()
+                                .map(|m| m.work_area_px),
+                        );
                         pin.drag_start_win_pos = pin.doc.screen_pos_px;
                     }
                     PinHitZone::SelectText => {
@@ -2316,6 +2540,17 @@ unsafe extern "system" fn pin_wnd_proc(
                     let _ = GetCursorPos(&mut pt);
                     let nx = pin.drag_start_win_pos.x + (pt.x - pin.drag_start_screen.x);
                     let ny = pin.drag_start_win_pos.y + (pt.y - pin.drag_start_screen.y);
+                    let raw = PointPx::new(nx, ny);
+                    let PointPx { x: nx, y: ny } = if is_key_down(VK_MENU.0) {
+                        raw
+                    } else {
+                        snap_origin(
+                            raw,
+                            pin.doc.window_pixel_size(),
+                            &pin.guides,
+                            (6. * pin.surface.dpi / 96.) as i32,
+                        )
+                    };
                     pin.doc.screen_pos_px = PointPx::new(nx, ny);
                     let _ = SetWindowPos(
                         hwnd,
@@ -2405,6 +2640,14 @@ unsafe extern "system" fn pin_wnd_proc(
         WM_MOUSEWHEEL => {
             let delta = ((wparam.0 >> 16) as i16) as f32 / 120.0;
             let mgr = &mut *mgr_ptr;
+            if is_key_down(VK_SHIFT.0) && is_key_down(VK_CONTROL.0) {
+                for pin in mgr.pins.values_mut().filter(|p| !p.doc.transform.collapsed) {
+                    pin.doc.transform.scale *= if delta > 0. { 1.1 } else { 1. / 1.1 };
+                    sync_pin_window_geometry(pin, None);
+                    render_pin_window(pin, gpu);
+                }
+                return LRESULT(0);
+            }
             if let Some(pin) = mgr.pins.get_mut(&key) {
                 if is_key_down(VK_CONTROL.0) {
                     pin.doc.transform.adjust_opacity(delta * 0.08);
@@ -2438,13 +2681,19 @@ unsafe extern "system" fn pin_wnd_proc(
                         render_pin_window(pin, gpu);
                     } else {
                         let factor = if delta > 0.0 { 1.1 } else { 1.0 / 1.1 };
-                        pin.doc.transform.scale *= factor;
+                        let next = pin.doc.transform.scale * factor;
+                        pin.doc.transform.scale = [0.5f32, 1., 1.5, 2.]
+                            .into_iter()
+                            .find(|v| (next / v - 1.).abs() < 0.035)
+                            .unwrap_or(next);
                         let mut cur = POINT::default();
                         let _ = GetCursorPos(&mut cur);
                         sync_pin_window_geometry(pin, Some(cur));
                         pin.status_badge = Some(format!(
-                            "{}%",
-                            (pin.doc.transform.scale * 100.0).round() as i32
+                            "{}% · {} × {}",
+                            (pin.doc.transform.scale * 100.0).round() as i32,
+                            pin.surface.width_px,
+                            pin.surface.height_px
                         ));
                         render_pin_window(pin, gpu);
                     }
@@ -2488,7 +2737,13 @@ unsafe extern "system" fn pin_wnd_proc(
             let mgr = &mut *mgr_ptr;
             if vk == VK_ESCAPE.0 as u32 {
                 let handled = mgr.pins.get_mut(&key).is_some_and(|p| {
-                    if p.doc.editing_annotations {
+                    if p.translating {
+                        p.requests.cancel();
+                        p.translating = false;
+                        p.status_badge = Some("翻译已取消".into());
+                        render_pin_window(p, gpu);
+                        true
+                    } else if p.doc.editing_annotations {
                         p.doc.editing_annotations = false;
                         p.status_badge = None;
                         render_pin_window(p, gpu);

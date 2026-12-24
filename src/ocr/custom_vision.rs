@@ -57,6 +57,7 @@ pub fn parse_vision_ocr_json(raw: &str, img_w: u32, img_h: u32) -> Result<OcrDoc
             .map(|s| s.to_string());
         if let Some(arr) = val.get("blocks").and_then(|v| v.as_array()) {
             let mut blocks = Vec::new();
+            let mut missing = Vec::new();
             let mut lines = Vec::new();
             for item in arr {
                 let text = item
@@ -67,7 +68,14 @@ pub fn parse_vision_ocr_json(raw: &str, img_w: u32, img_h: u32) -> Result<OcrDoc
                 if text.is_empty() {
                     continue;
                 }
-                let rect = if let Some(b) = item.get("box").and_then(|v| v.as_array()) {
+                let coords = item
+                    .get("box")
+                    .and_then(|v| v.as_array())
+                    .filter(|b| b.len() == 4 && b.iter().all(|n| n.as_f64().is_some()));
+                if coords.is_none() {
+                    missing.push(lines.len());
+                }
+                let rect = if let Some(b) = coords {
                     if b.len() == 4 {
                         let ymin = b[0].as_f64().unwrap_or(0.0).clamp(0.0, 1000.0);
                         let xmin = b[1].as_f64().unwrap_or(0.0).clamp(0.0, 1000.0);
@@ -103,6 +111,42 @@ pub fn parse_vision_ocr_json(raw: &str, img_w: u32, img_h: u32) -> Result<OcrDoc
                     text: text.to_string(),
                     line_indices: vec![idx],
                 });
+            }
+            // 无坐标的段落不能全部画在中心。优先选择未被已知文字框占用的最大纵向空白。
+            if missing.len() > 1 || (!missing.is_empty() && lines.len() > 1) {
+                let area = fallback_center_rect(img_w, img_h);
+                let mut intervals: Vec<_> = lines
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| !missing.contains(i))
+                    .map(|(_, l)| (l.rect_px.top, l.rect_px.bottom))
+                    .collect();
+                intervals.sort_unstable();
+                intervals.push((area.bottom, area.bottom));
+                let mut start = area.top;
+                let mut best = (start, start);
+                for (t, b) in intervals {
+                    if t.min(area.bottom) - start > best.1 - best.0 {
+                        best = (start, t.min(area.bottom));
+                    }
+                    start = start.max(b);
+                }
+                let n = missing.len() as i64;
+                if best.1 - best.0 < n as i32 {
+                    return Err("文字定位不完整，请缩小选区或使用本地 OCR".into());
+                }
+                let boundary = |i: i64| best.0 + (((best.1 - best.0) as i64 * i) / n) as i32;
+                for (j, i) in missing.into_iter().enumerate() {
+                    let r = RectPx::new(
+                        area.left,
+                        boundary(j as i64),
+                        area.right,
+                        boundary(j as i64 + 1),
+                    );
+                    lines[i].rect_px = r;
+                    lines[i].words[0].rect_px = r;
+                    blocks[i].rect_px = r;
+                }
             }
             return Ok(OcrDocument {
                 blocks,
@@ -318,6 +362,18 @@ impl<T: HttpTransport> OcrBackend for CustomVisionOcrBackend<T> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn missing_boxes_do_not_stack() {
+        let d = parse_vision_ocr_json(
+            r#"{"blocks":[{"text":"One"},{"text":"Two"},{"text":"Three","box":[0,0,200,500]}]}"#,
+            500,
+            400,
+        )
+        .unwrap();
+        assert_eq!(d.blocks.len(), 3);
+        assert!(d.blocks[0].rect_px.bottom <= d.blocks[1].rect_px.top);
+        assert!(d.blocks[2].rect_px.bottom <= d.blocks[0].rect_px.top);
+    }
     #[test]
     fn test_parse_vision_ocr_json_with_fenced_normalized_coords() {
         let raw = "```json\n{\"detected_lang\":\"ja\",\"blocks\":[{\"box\":[100,200,250,800],\"text\":\"こんにちは世界\"}]}\n```";

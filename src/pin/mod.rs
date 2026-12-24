@@ -1362,7 +1362,7 @@ mod tests {
         assert!(doc.is_scroll_reading());
         let (w, h) = doc.window_pixel_size();
         assert_eq!(w, 600, "长图贴图应保持清晰可读宽度，不压成细长条");
-        assert!(h <= 1040 && h >= 800);
+        assert!((800..=1040).contains(&h));
         assert_eq!(doc.scroll_offset_y, 0.0);
         doc.scroll_by(300.0);
         assert_eq!(doc.scroll_offset_y, 300.0);

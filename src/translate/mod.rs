@@ -9,23 +9,91 @@ use crate::config::{AppConfig, TranslateEngineKind};
 use crate::translate::free_multi::FreeMultiTranslateBackend;
 use crate::translate::http::HttpTransport;
 use crate::translate::openai_compat::OpenAiCompatTranslateBackend;
-use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
-use std::sync::{Arc, LazyLock, Mutex};
+#[cfg(test)]
+use std::sync::atomic::AtomicU8;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
-pub const FALLBACK_LIMIT: u8 = 3;
+/// 一次翻译独立选择来源，配置和密钥均留在原处。
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SessionSource(pub Option<TranslateEngineKind>);
 
-// 截图和贴图都在同一翻译队列中执行。每次换配置时换一个计数器，旧请求不会影响新配置。
-static MODEL_FAILURES: LazyLock<Mutex<Arc<AtomicU8>>> =
-    LazyLock::new(|| Mutex::new(Arc::default()));
-
-pub fn reset_model_failures() {
-    *MODEL_FAILURES.lock().unwrap() = Arc::default();
+impl SessionSource {
+    /// 仅当当前默认选了 OpenAI 或已填好模型与地址时，才允许一键切换 AI ↔ 免费。
+    pub fn can_toggle(cfg: &AppConfig) -> bool {
+        cfg.translate_engine == TranslateEngineKind::OpenAiCompat
+            || (!cfg.translate_api.base_url.trim().is_empty()
+                && !cfg.translate_api.model.trim().is_empty())
+    }
+    pub fn engine(self, cfg: &AppConfig) -> TranslateEngineKind {
+        self.0.unwrap_or(cfg.translate_engine)
+    }
+    pub fn toggle(&mut self, cfg: &AppConfig) {
+        self.0 = Some(match self.engine(cfg) {
+            TranslateEngineKind::OpenAiCompat => TranslateEngineKind::FreeMulti,
+            TranslateEngineKind::FreeMulti => TranslateEngineKind::OpenAiCompat,
+        });
+    }
+    pub fn label(self, cfg: &AppConfig) -> &'static str {
+        if !Self::can_toggle(cfg) {
+            return "";
+        }
+        match self.engine(cfg) {
+            TranslateEngineKind::OpenAiCompat => "AI → 免费",
+            TranslateEngineKind::FreeMulti => "免费 → AI",
+        }
+    }
+    pub fn request(self, cfg: &AppConfig) -> AppConfig {
+        let mut local = cfg.clone();
+        local.translate_engine = self.engine(cfg);
+        if self.0.is_some() {
+            local.translate_fallback_to_free = false;
+        }
+        local
+    }
 }
 
-pub fn should_use_free_default(config: &AppConfig) -> bool {
-    config.translate_engine == TranslateEngineKind::OpenAiCompat
-        && config.translate_fallback_to_free
-        && MODEL_FAILURES.lock().unwrap().load(Ordering::Acquire) >= FALLBACK_LIMIT
+#[test]
+fn can_toggle_requires_configured_ai_or_ai_default() {
+    let mut cfg = AppConfig {
+        translate_engine: TranslateEngineKind::FreeMulti,
+        ..Default::default()
+    };
+    cfg.translate_api.base_url.clear();
+    cfg.translate_api.model.clear();
+    assert!(!SessionSource::can_toggle(&cfg));
+    assert_eq!(SessionSource::default().label(&cfg), "");
+
+    cfg.translate_api.base_url = "https://api.openai.com/v1".into();
+    cfg.translate_api.model = "gpt-4o-mini".into();
+    assert!(SessionSource::can_toggle(&cfg));
+    assert_eq!(SessionSource::default().label(&cfg), "免费 → AI");
+
+    cfg.translate_engine = TranslateEngineKind::OpenAiCompat;
+    assert!(SessionSource::can_toggle(&cfg));
+    assert_eq!(SessionSource::default().label(&cfg), "AI → 免费");
+}
+
+#[test]
+fn manual_switch_is_private_to_one_session() {
+    let cfg = AppConfig {
+        translate_engine: TranslateEngineKind::OpenAiCompat,
+        translate_fallback_to_free: true,
+        ..Default::default()
+    };
+    let mut source = SessionSource::default();
+    source.toggle(&cfg);
+    assert_eq!(
+        source.request(&cfg).translate_engine,
+        TranslateEngineKind::FreeMulti
+    );
+    assert_eq!(
+        SessionSource::default().engine(&cfg),
+        TranslateEngineKind::OpenAiCompat
+    );
+    source.toggle(&cfg);
+    assert!(!source.request(&cfg).translate_fallback_to_free);
+    assert!(cfg.translate_fallback_to_free);
 }
 
 /// 内置常用语言条目 `(code, display_label)`。
@@ -86,7 +154,6 @@ pub trait TranslateBackend: Send + Sync {
 /// 带单调 `request_id` 防并发乱序与双轨回退的翻译调度器。
 pub struct TranslateDispatcher<T: HttpTransport> {
     latest_request_id: Arc<AtomicU64>,
-    failures: Arc<AtomicU8>,
     free: FreeMultiTranslateBackend<T>,
     transport: Arc<T>,
 }
@@ -135,7 +202,6 @@ impl<T: HttpTransport> TranslateDispatcher<T> {
     pub fn new(transport: Arc<T>) -> Self {
         Self {
             latest_request_id: Arc::new(AtomicU64::new(0)),
-            failures: Arc::default(),
             free: FreeMultiTranslateBackend::new(Arc::clone(&transport)),
             transport,
         }
@@ -145,7 +211,6 @@ impl<T: HttpTransport> TranslateDispatcher<T> {
     pub fn new_shared(transport: Arc<T>) -> Self {
         Self {
             latest_request_id: Arc::new(AtomicU64::new(0)),
-            failures: MODEL_FAILURES.lock().unwrap().clone(),
             free: FreeMultiTranslateBackend::new_shared(Arc::clone(&transport)),
             transport,
         }
@@ -221,10 +286,7 @@ impl<T: HttpTransport> TranslateDispatcher<T> {
         if self.transport.is_cancelled() {
             return Err("任务已取消".into());
         }
-        if model
-            && (!config.translate_fallback_to_free
-                || self.failures.load(Ordering::Acquire) < FALLBACK_LIMIT)
-        {
+        if model {
             let mut ai = OpenAiCompatTranslateBackend::new(
                 config.translate_api.clone(),
                 Arc::clone(&self.transport),
@@ -235,7 +297,6 @@ impl<T: HttpTransport> TranslateDispatcher<T> {
             }
             match result {
                 Ok(translations) => {
-                    self.failures.store(0, Ordering::Release);
                     return Ok(BatchTranslateOutput {
                         request_id,
                         translations,
@@ -244,16 +305,13 @@ impl<T: HttpTransport> TranslateDispatcher<T> {
                     });
                 }
                 Err(error) if !config.translate_fallback_to_free => return Err(error),
-                Err(_) => {
-                    self.failures.fetch_add(1, Ordering::AcqRel);
-                }
+                Err(_) => {}
             }
         }
 
         let translations = self.free.translate_batch(texts, source_lang, target_lang)?;
         let provider = if model {
-            let count = self.failures.load(Ordering::Acquire);
-            format!("免费源 · 自动回退 {count}/{FALLBACK_LIMIT}")
+            "免费源 · 本次自动回退".to_owned()
         } else {
             self.free.name().to_string()
         };
@@ -341,40 +399,41 @@ mod tests {
     }
 
     #[test]
-    fn consecutive_failures_switch_to_free_across_jobs_until_reconfigured() {
-        reset_model_failures();
+    fn fallback_does_not_change_the_next_request() {
         let transport = Arc::new(ModelSequence::default());
         let mut cfg = AppConfig {
             translate_engine: TranslateEngineKind::OpenAiCompat,
-            ..AppConfig::default()
+            ..Default::default()
         };
         cfg.translate_api.api_key = "test".into();
-        let run = |cfg: &AppConfig| {
-            let mut job = TranslateDispatcher::new_shared(transport.clone());
-            job.translate_blocks(1, &["Fallback sequence".into()], "en", "zh-CN", cfg)
+        let run = |c: &AppConfig| {
+            TranslateDispatcher::new_shared(transport.clone()).translate_blocks(
+                1,
+                &["Fallback sequence".into()],
+                "en",
+                "zh-CN",
+                c,
+            )
         };
         assert!(run(&cfg).unwrap().used_fallback);
-        assert_eq!(run(&cfg).unwrap().translations, ["模型译文"]);
-        for _ in 0..2 {
+        let mut current = SessionSource::default();
+        current.toggle(&cfg);
+        assert!(!run(&current.request(&cfg)).unwrap().used_fallback);
+        assert_eq!(transport.calls.load(Ordering::Acquire), 1);
+        current.toggle(&cfg);
+        assert_eq!(
+            run(&current.request(&cfg)).unwrap().translations,
+            ["模型译文"]
+        );
+        for _ in 0..5 {
             assert!(run(&cfg).unwrap().used_fallback);
-            assert!(!should_use_free_default(&cfg));
         }
+        assert_eq!(transport.calls.load(Ordering::Acquire), 7);
+        assert!(run(&current.request(&cfg)).is_err());
+        assert_eq!(cfg.translate_engine, TranslateEngineKind::OpenAiCompat);
         transport.cancelled.store(true, Ordering::Release);
         assert!(run(&cfg).is_err());
-        assert!(!should_use_free_default(&cfg));
-        transport.cancelled.store(false, Ordering::Release);
-        assert!(run(&cfg).unwrap().used_fallback);
-        assert!(should_use_free_default(&cfg));
-        assert_eq!(run(&cfg).unwrap().translations, ["回退译文"]);
-        assert_eq!(transport.calls.load(Ordering::Acquire), 5);
-
-        cfg.translate_fallback_to_free = false;
-        assert!(!should_use_free_default(&cfg));
-        assert!(run(&cfg).is_err());
-        assert_eq!(transport.calls.load(Ordering::Acquire), 6);
-        reset_model_failures();
-        cfg.translate_fallback_to_free = true;
-        assert!(!should_use_free_default(&cfg));
+        assert_eq!(transport.calls.load(Ordering::Acquire), 8);
     }
 
     #[test]

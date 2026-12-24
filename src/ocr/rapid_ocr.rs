@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 /// 空闲超过该时长后自动卸载 ONNX Session，释放内存。
 const IDLE_UNLOAD_SECS: u64 = 60;
 
-/// NuGet 官方 CDN Microsoft.ML.OnnxRuntime.DirectML 包（约 17.9 MB，含 win-x64 `onnxruntime.dll` 与 `DirectML.dll`）。
+/// NuGet 官方 CDN Microsoft.ML.OnnxRuntime.DirectML 包（固定版本，DirectML 由系统或独立运行时提供）。
 const ORT_DIRECTML_NUGET_URL: &str =
     "https://globalcdn.nuget.org/packages/microsoft.ml.onnxruntime.directml.1.22.1.nupkg";
 
@@ -57,7 +57,15 @@ impl RapidOcrStatus {
             RapidOcrModelTier::Server => "PP-OCRv5 Server",
         };
         if self.is_tier_ready(tier) {
-            format!("已就绪（{tier_name} · 支持 DirectML GPU / CPU）")
+            let latest = LAST_RUN.lock().ok().and_then(|s| {
+                s.as_ref()
+                    .filter(|(t, _)| *t == tier)
+                    .map(|(_, s)| s.clone())
+            });
+            format!(
+                "{tier_name} · {}",
+                latest.as_deref().unwrap_or("已安装，加载时校验")
+            )
         } else if !self.runtime_dll_ready {
             "未就绪：缺少 ONNX Runtime，点击下方按钮一键下载（约 39 MB）".to_string()
         } else {
@@ -86,8 +94,75 @@ pub fn model_paths(runtime_dir: &Path, tier: RapidOcrModelTier) -> (PathBuf, Pat
     }
 }
 
+// 固定官方发行件的字节数和摘要，远端版本变化需先复核清单。
+fn manifest(path: &Path) -> Option<(u64, &'static str)> {
+    Some(match path.file_name()?.to_str()? {
+        "onnxruntime.dll" => (
+            16468024,
+            "f722dd91a311b9fa4b7f2341d22c379a72fb7bc5b639df18b64821f23cdde14b",
+        ),
+        "ort_directml.nupkg" => (
+            17564884,
+            "210823f9932f81f222e2d05d04531d948a4d75dbf527dfb94195ad61371ab728",
+        ),
+        "ch_PP-OCRv5_det_mobile.onnx" => (
+            4819576,
+            "4d97c44a20d30a81aad087d6a396b08f786c4635742afc391f6621f5c6ae78ae",
+        ),
+        "ch_PP-OCRv5_rec_mobile.onnx" => (
+            16631306,
+            "5825fc7ebf84ae7a412be049820b4d86d77620f204a041697b0494669b1742c5",
+        ),
+        "ch_PP-OCRv5_det_server.onnx" => (
+            88118768,
+            "0f8846b1d4bba223a2a2f9d9b44022fbc22cc019051a602b41a7fda9667e4cad",
+        ),
+        "ch_PP-OCRv5_rec_server.onnx" => (
+            84577022,
+            "e09385400eaaaef34ceff54aeb7c4f0f1fe014c27fa8b9905d4709b65746562a",
+        ),
+        _ => return None,
+    })
+}
 fn non_empty_file(path: &Path) -> bool {
-    fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() > 1024)
+    manifest(path)
+        .is_some_and(|(len, _)| fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() == len))
+}
+fn verify(path: &Path, expected: &Path) -> Result<(), String> {
+    let (size, hash) = manifest(expected).ok_or("没有对应的模型清单")?;
+    if fs::metadata(path).map_err(|e| e.to_string())?.len() != size {
+        return Err("文件大小异常，请检查并修复模型".into());
+    }
+    let bytes = fs::read(path).map_err(|e| e.to_string())?;
+    let mut digest = [0u8; 32];
+    let mut n = 32;
+    unsafe {
+        windows::Win32::Security::Cryptography::CryptHashCertificate2(
+            windows::core::w!("SHA256"),
+            0,
+            None,
+            Some(&bytes),
+            Some(digest.as_mut_ptr()),
+            &mut n,
+        )
+    }
+    .map_err(|e| e.to_string())?;
+    let actual: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    if actual != hash {
+        return Err(format!(
+            "{} 完整性校验失败，请检查并修复模型",
+            expected.display()
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn reject_truncated_runtime() {
+    let file = std::env::temp_dir().join(format!("lumipin-test-{}.tmp", std::process::id()));
+    fs::write(&file, [0; 2048]).unwrap();
+    assert!(verify(&file, Path::new("onnxruntime.dll")).is_err());
+    fs::remove_file(file).unwrap();
 }
 
 /// 检查本地运行时与模型文件是否就绪。
@@ -110,7 +185,8 @@ fn download_with_progress(
     on_status: &mut impl FnMut(&str),
 ) -> Result<(), String> {
     let mut last_pct = u64::MAX;
-    download_file_to_path(url, dest, timeout_ms, |done, total| {
+    let tmp = dest.with_extension("verified-download");
+    download_file_to_path(url, &tmp, timeout_ms, |done, total| {
         if let Some(pct) = total.and_then(|tot| (done * 100).checked_div(tot)) {
             let pct = pct.min(100);
             if pct != last_pct && (pct % 5 == 0 || pct == 100) {
@@ -119,7 +195,11 @@ fn download_with_progress(
             }
         }
     })?;
-    Ok(())
+    let result = verify(&tmp, dest).and_then(|_| fs::rename(&tmp, dest).map_err(|e| e.to_string()));
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
 }
 
 /// 一键下载并解压 ONNX Runtime（DirectML）以及指定档位的 PP-OCRv5 模型。
@@ -128,11 +208,15 @@ pub fn download_runtime_and_models(
     tier: RapidOcrModelTier,
     mut on_status: impl FnMut(&str),
 ) -> Result<(), String> {
-    fs::create_dir_all(runtime_dir)
-        .map_err(|e| format!("创建 ocr_runtime 目录失败: {e}"))?;
+    static DOWNLOAD: Mutex<()> = Mutex::new(());
+    let _guard = DOWNLOAD
+        .try_lock()
+        .map_err(|_| "已有模型正在下载，请稍后检查进度")?;
+    on_status("正在检查文件完整性…");
+    fs::create_dir_all(runtime_dir).map_err(|e| format!("创建 ocr_runtime 目录失败: {e}"))?;
 
     let ort_dll = runtime_dir.join("onnxruntime.dll");
-    if !non_empty_file(&ort_dll) {
+    if verify(&ort_dll, &ort_dll).is_err() {
         on_status("正在下载 ONNX Runtime (DirectML) 运行时…");
         let nupkg_path = runtime_dir.join("ort_directml.nupkg");
         download_with_progress(
@@ -143,7 +227,7 @@ pub fn download_runtime_and_models(
             &mut on_status,
         )?;
 
-        on_status("正在解压 onnxruntime.dll 与 DirectML.dll…");
+        on_status("正在安装已验证的 ONNX Runtime…");
         let extract_res = extract_ort_dlls_from_zip(&nupkg_path, runtime_dir);
         let _ = fs::remove_file(&nupkg_path);
         extract_res?;
@@ -163,7 +247,7 @@ pub fn download_runtime_and_models(
         ),
     };
 
-    if !non_empty_file(&det_path) {
+    if verify(&det_path, &det_path).is_err() {
         let msg = format!("正在下载 {label} 检测模型 (det)…");
         on_status(&msg);
         download_with_progress(
@@ -175,7 +259,7 @@ pub fn download_runtime_and_models(
         )?;
     }
 
-    if !non_empty_file(&rec_path) {
+    if verify(&rec_path, &rec_path).is_err() {
         let msg = format!("正在下载 {label} 识别模型 (rec)…");
         on_status(&msg);
         download_with_progress(
@@ -187,6 +271,9 @@ pub fn download_runtime_and_models(
         )?;
     }
 
+    if let Ok(mut s) = LAST_RUN.lock() {
+        *s = Some((tier, "已验证 SHA-256".to_string()));
+    }
     on_status(&format!("{label} 运行时与模型已准备就绪"));
     Ok(())
 }
@@ -205,17 +292,16 @@ fn extract_ort_dlls_from_zip(zip_path: &Path, target_dir: &Path) -> Result<(), S
             .map_err(|e| format!("读取压缩包条目失败: {e}"))?;
         let name = entry.name().replace('\\', "/");
         let lower = name.to_ascii_lowercase();
-        let target_name = if lower.ends_with("/win-x64/native/onnxruntime.dll")
-            || lower == "onnxruntime.dll"
-        {
-            found_ort = true;
-            Some("onnxruntime.dll")
-        } else if lower.ends_with("/win-x64/native/directml.dll") || lower == "directml.dll" {
-            found_dml = true;
-            Some("DirectML.dll")
-        } else {
-            None
-        };
+        let target_name =
+            if lower.ends_with("/win-x64/native/onnxruntime.dll") || lower == "onnxruntime.dll" {
+                found_ort = true;
+                Some("onnxruntime.dll")
+            } else if lower.ends_with("/win-x64/native/directml.dll") || lower == "directml.dll" {
+                found_dml = true;
+                Some("DirectML.dll")
+            } else {
+                None
+            };
 
         if let Some(out_name) = target_name {
             let out_path = target_dir.join(out_name);
@@ -225,11 +311,10 @@ fn extract_ort_dlls_from_zip(zip_path: &Path, target_dir: &Path) -> Result<(), S
                 .read_to_end(&mut buf)
                 .map_err(|e| format!("解压 {out_name} 失败: {e}"))?;
             fs::write(&tmp_path, &buf).map_err(|e| format!("写入 {out_name} 失败: {e}"))?;
-            if out_path.exists() {
-                let _ = fs::remove_file(&out_path);
+            if out_name == "onnxruntime.dll" {
+                verify(&tmp_path, &out_path)?;
             }
-            fs::rename(&tmp_path, &out_path)
-                .map_err(|e| format!("替换 {out_name} 失败: {e}"))?;
+            fs::rename(&tmp_path, &out_path).map_err(|e| format!("替换 {out_name} 失败: {e}"))?;
         }
     }
 
@@ -277,7 +362,13 @@ impl OcrBackend for RapidOcrBackend {
         if image.width == 0 || image.height == 0 {
             return Ok(OcrDocument::default());
         }
-        run_rapid_ocr(image, &self.runtime_dir, self.tier, self.accelerator)
+        let result = run_rapid_ocr(image, &self.runtime_dir, self.tier, self.accelerator);
+        if result.is_err() {
+            if let Ok(mut s) = LAST_RUN.lock() {
+                *s = Some((self.tier, "加载或识别异常，请检查模型".into()));
+            }
+        }
+        result
     }
 }
 
@@ -290,37 +381,55 @@ struct LoadedEngine {
     det: Session,
     rec: Session,
     charset: Vec<String>,
+    backend: &'static str,
     last_used: Instant,
 }
 
-static ORT_ENV: OnceLock<Result<Environment, String>> = OnceLock::new();
+static ORT_ENV: OnceLock<Environment> = OnceLock::new();
 static ENGINE_CACHE: OnceLock<Mutex<Option<LoadedEngine>>> = OnceLock::new();
-static IDLE_WATCHER_STARTED: OnceLock<()> = OnceLock::new();
+static LAST_RUN: Mutex<Option<(RapidOcrModelTier, String)>> = Mutex::new(None);
+static WATCHING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn engine_cache() -> &'static Mutex<Option<LoadedEngine>> {
     ENGINE_CACHE.get_or_init(|| Mutex::new(None))
 }
 
 fn ensure_idle_watcher() {
-    IDLE_WATCHER_STARTED.get_or_init(|| {
-        let _ = std::thread::Builder::new()
-            .name("lumipin-rapidocr-idle".into())
-            .spawn(|| loop {
-                std::thread::sleep(Duration::from_secs(15));
-                let mut unloaded = false;
-                if let Ok(mut guard) = engine_cache().lock() {
-                    if let Some(eng) = guard.as_ref() {
-                        if eng.last_used.elapsed() >= Duration::from_secs(IDLE_UNLOAD_SECS) {
-                            *guard = None;
-                            unloaded = true;
-                        }
+    use std::sync::atomic::Ordering;
+    if WATCHING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    if std::thread::Builder::new()
+        .name("lumipin-rapidocr-idle".into())
+        .spawn(|| {
+            let timeout = Duration::from_secs(IDLE_UNLOAD_SECS);
+            let mut wait = timeout;
+            loop {
+                std::thread::sleep(wait);
+                let Ok(mut guard) = engine_cache().lock() else {
+                    WATCHING.store(false, Ordering::Release);
+                    return;
+                };
+                if let Some(engine) = guard.as_ref() {
+                    wait = timeout.saturating_sub(engine.last_used.elapsed());
+                    if !wait.is_zero() {
+                        continue;
                     }
                 }
-                if unloaded {
+                let old = guard.take();
+                WATCHING.store(false, Ordering::Release);
+                drop(guard);
+                if old.is_some() {
+                    drop(old);
                     trim_process_working_set();
                 }
-            });
-    });
+                return;
+            }
+        })
+        .is_err()
+    {
+        WATCHING.store(false, Ordering::Release);
+    }
 }
 
 fn trim_process_working_set() {
@@ -332,35 +441,38 @@ fn trim_process_working_set() {
 
 /// 主动释放已加载的 ONNX Session（例如切换模型档位或退出清理时）。
 pub fn unload_cached_engine() {
-    if let Ok(mut guard) = engine_cache().lock() {
-        *guard = None;
-    }
-    trim_process_working_set();
+    // 不在窗口消息中等候推理锁或释放大型会话。
+    let _ = crate::win::jobs::IO.submit(|| {
+        if let Ok(mut guard) = engine_cache().lock() {
+            *guard = None;
+        }
+        trim_process_working_set();
+    });
 }
 
 fn ensure_ort_initialized(runtime_dir: &Path) -> Result<&'static Environment, String> {
-    let res = ORT_ENV.get_or_init(|| {
+    static INIT: Mutex<()> = Mutex::new(());
+    let _init = INIT.lock().map_err(|_| "运行时初始化失败")?;
+    if let Some(env) = ORT_ENV.get() {
+        return Ok(env);
+    }
+    let ort_path = runtime_dir.join("onnxruntime.dll");
+    verify(&ort_path, &ort_path)?;
+    {
         let dml_dll = runtime_dir.join("DirectML.dll");
         if dml_dll.is_file() {
             let _ = ort::util::preload_dylib(&dml_dll);
         }
         let ort_dll = runtime_dir.join("onnxruntime.dll");
         if !ort_dll.is_file() {
-            return Err(format!(
-                "未找到 ONNX Runtime 动态库：{}",
-                ort_dll.display()
-            ));
+            return Err(format!("未找到 ONNX Runtime 动态库：{}", ort_dll.display()));
         }
         let env = ort::init_from(&ort_dll)
             .map_err(|e| format!("加载 onnxruntime.dll 失败: {e}"))?
             .with_name("LumiPinRapidOCR")
             .build()
             .map_err(|e| format!("初始化 ONNX Runtime 环境失败: {e}"))?;
-        Ok(env)
-    });
-    match res {
-        Ok(env) => Ok(env),
-        Err(e) => Err(e.clone()),
+        Ok(ORT_ENV.get_or_init(|| env))
     }
 }
 
@@ -368,7 +480,7 @@ fn build_session(
     env: &Environment,
     model_path: &Path,
     accelerator: RapidOcrAccelerator,
-) -> Result<Session, String> {
+) -> Result<(Session, bool), String> {
     let threads = std::thread::available_parallelism()
         .map(|n| n.get().clamp(2, 6))
         .unwrap_or(4);
@@ -380,13 +492,13 @@ fn build_session(
             let b = b.with_parallel_execution(false)?;
             let b = b.with_intra_threads(threads)?;
             let mut b = b.with_execution_providers([
-                ort::ep::DirectML::default().build(),
+                ort::ep::DirectML::default().build().error_on_failure(),
                 ort::ep::CPU::default().build(),
             ])?;
             b.commit_from_file(model_path)
         })();
         if let Ok(sess) = try_dml {
-            return Ok(sess);
+            return Ok((sess, true));
         }
     }
 
@@ -396,6 +508,7 @@ fn build_session(
         let mut b = b.with_execution_providers([ort::ep::CPU::default().build()])?;
         b.commit_from_file(model_path)
     })()
+    .map(|s| (s, false))
     .map_err(|e| format!("加载 ONNX 模型失败 {}: {e}", model_path.display()))
 }
 
@@ -453,13 +566,13 @@ fn run_rapid_ocr(
     tier: RapidOcrModelTier,
     accelerator: RapidOcrAccelerator,
 ) -> Result<OcrDocument, String> {
+    let started = Instant::now();
     let status = inspect_status(runtime_dir);
     if !status.is_tier_ready(tier) {
         return Err(status.summary_text(tier));
     }
 
     let env = ensure_ort_initialized(runtime_dir)?;
-    ensure_idle_watcher();
 
     let mut guard = engine_cache()
         .lock()
@@ -467,9 +580,7 @@ fn run_rapid_ocr(
 
     let need_reload = match guard.as_ref() {
         Some(eng) => {
-            eng.runtime_dir != runtime_dir
-                || eng.tier != tier
-                || eng.accelerator != accelerator
+            eng.runtime_dir != runtime_dir || eng.tier != tier || eng.accelerator != accelerator
         }
         None => true,
     };
@@ -477,8 +588,10 @@ fn run_rapid_ocr(
     if need_reload {
         *guard = None;
         let (det_path, rec_path) = model_paths(runtime_dir, tier);
-        let det = build_session(env, &det_path, accelerator)?;
-        let rec = build_session(env, &rec_path, accelerator)?;
+        verify(&det_path, &det_path)?;
+        verify(&rec_path, &rec_path)?;
+        let (det, det_gpu) = build_session(env, &det_path, accelerator)?;
+        let (rec, rec_gpu) = build_session(env, &rec_path, accelerator)?;
         let charset = load_charset_for_rec(&rec, runtime_dir)?;
         *guard = Some(LoadedEngine {
             runtime_dir: runtime_dir.to_path_buf(),
@@ -487,6 +600,11 @@ fn run_rapid_ocr(
             det,
             rec,
             charset,
+            backend: match (det_gpu, rec_gpu) {
+                (true, true) => "DirectML",
+                (false, false) => "CPU",
+                _ => "DirectML + CPU",
+            },
             last_used: Instant::now(),
         });
     }
@@ -494,23 +612,36 @@ fn run_rapid_ocr(
     let eng = guard
         .as_mut()
         .ok_or_else(|| "RapidOCR 引擎初始化失败".to_string())?;
+    let result = (|| {
+        // 1. 检测文本行包围盒
+        let boxes = detect_text_boxes(&mut eng.det, image)?;
+        if boxes.is_empty() {
+            return Ok(OcrDocument::default());
+        }
+
+        // 2. 批量识别每一行并反算词框坐标
+        let lines = recognize_boxes(&mut eng.rec, &eng.charset, image, &boxes)?;
+        let blocks = cluster_lines_to_blocks(&lines);
+
+        Ok(OcrDocument {
+            blocks,
+            lines,
+            detected_language: None,
+        })
+    })();
     eng.last_used = Instant::now();
-
-    // 1. 检测文本行包围盒
-    let boxes = detect_text_boxes(&mut eng.det, image)?;
-    if boxes.is_empty() {
-        return Ok(OcrDocument::default());
+    ensure_idle_watcher();
+    if let Ok(mut s) = LAST_RUN.lock() {
+        *s = Some((
+            tier,
+            format!(
+                "最近 {} · {} ms",
+                eng.backend,
+                started.elapsed().as_millis()
+            ),
+        ));
     }
-
-    // 2. 批量识别每一行并反算词框坐标
-    let lines = recognize_boxes(&mut eng.rec, &eng.charset, image, &boxes)?;
-    let blocks = cluster_lines_to_blocks(&lines);
-
-    Ok(OcrDocument {
-        blocks,
-        lines,
-        detected_language: Some("zh-Hans-CN".to_string()),
-    })
+    result
 }
 
 // ====================== DBNet 文本检测（纯 Rust 前后处理） ======================
@@ -646,7 +777,14 @@ fn detect_text_boxes(det: &mut Session, src: &BgraImage) -> Result<Vec<RectPx>, 
     let scale_x = padded.width as f32 / out_w.max(1) as f32;
     let scale_y = padded.height as f32 / out_h.max(1) as f32;
 
-    let raw_boxes = extract_db_boxes(prob_map, out_w, out_h, DET_THRESH, DET_BOX_THRESH, DET_UNCLIP_RATIO);
+    let raw_boxes = extract_db_boxes(
+        prob_map,
+        out_w,
+        out_h,
+        DET_THRESH,
+        DET_BOX_THRESH,
+        DET_UNCLIP_RATIO,
+    );
 
     let mut boxes = Vec::with_capacity(raw_boxes.len());
     let pad_i = DET_PAD_PX as i32;
@@ -852,8 +990,7 @@ fn recognize_boxes(
             let rect = boxes[idx];
             let crop = crop_bgra(src, rect);
             let aspect = crop.width as f32 / crop.height.max(1) as f32;
-            let tw = ((REC_IMG_HEIGHT as f32 * aspect).ceil() as usize)
-                .clamp(16, REC_MAX_WIDTH);
+            let tw = ((REC_IMG_HEIGHT as f32 * aspect).ceil() as usize).clamp(16, REC_MAX_WIDTH);
             if tw > max_w {
                 max_w = tw;
             }
@@ -867,13 +1004,8 @@ fn recognize_boxes(
         let mut batch_data = vec![0.0_f32; batch_n * 3 * plane];
 
         for (bi, ((_, _, crop), &tw)) in crops.iter().zip(target_ws.iter()).enumerate() {
-            let single = resize_bgra_to_nchw(
-                crop,
-                tw,
-                REC_IMG_HEIGHT,
-                [0.5, 0.5, 0.5],
-                [0.5, 0.5, 0.5],
-            );
+            let single =
+                resize_bgra_to_nchw(crop, tw, REC_IMG_HEIGHT, [0.5, 0.5, 0.5], [0.5, 0.5, 0.5]);
             let single_plane = REC_IMG_HEIGHT * tw;
             let dst_batch_base = bi * 3 * plane;
             for c in 0..3 {
@@ -897,7 +1029,7 @@ fn recognize_boxes(
             .try_extract_tensor::<f32>()
             .map_err(|e| format!("提取识别输出张量失败: {e}"))?;
 
-        if shape.len() != 3 {
+        if shape.len() != 3 || shape[0] != batch_n as i64 || shape[1] <= 0 || shape[2] <= 0 {
             return Err(format!("未知识别输出维度: {shape:?}"));
         }
         let seq_len = shape[1] as usize;
@@ -994,8 +1126,8 @@ pub(crate) fn decode_ctc_line(
             if !t_text.is_empty() {
                 let span_x = rect.width() as f32;
                 let x0 = rect.left + ((st as f32 / seq_len as f32) * span_x).floor() as i32;
-                let x1 = rect.left
-                    + (((cur_end_t + 1) as f32 / seq_len as f32) * span_x).ceil() as i32;
+                let x1 =
+                    rect.left + (((cur_end_t + 1) as f32 / seq_len as f32) * span_x).ceil() as i32;
                 let l = x0.clamp(rect.left, rect.right.saturating_sub(1));
                 let r = x1.clamp(l + 1, rect.right);
                 words.push(OcrWord {
@@ -1111,9 +1243,8 @@ mod tests {
         })
         .expect("下载运行时与模型失败");
 
-        let img_path = std::env::var("LUMIPIN_TEST_OCR_IMG").unwrap_or_else(|_| {
-            "captures/LumiPin_20261219_002635.png".to_string()
-        });
+        let img_path = std::env::var("LUMIPIN_TEST_OCR_IMG")
+            .unwrap_or_else(|_| "captures/LumiPin_20261219_002635.png".to_string());
         let raw = fs::read(&img_path).expect("读取测试图失败");
         let img = crate::win::clipboard::decode_image_wic(&raw).expect("WIC 解码测试图失败");
 
@@ -1123,12 +1254,12 @@ mod tests {
             .unwrap_or_default();
         let t_winrt = t0.elapsed();
 
-        let rapid = RapidOcrBackend::from_config(
-            RapidOcrModelTier::Mobile,
-            RapidOcrAccelerator::Auto,
-        );
+        let rapid =
+            RapidOcrBackend::from_config(RapidOcrModelTier::Mobile, RapidOcrAccelerator::Auto);
         let t1 = Instant::now();
-        let rapid_doc = rapid.recognize(&img, "auto").expect("RapidOCR 首轮识别失败");
+        let rapid_doc = rapid
+            .recognize(&img, "auto")
+            .expect("RapidOCR 首轮识别失败");
         let t_rapid_cold = t1.elapsed();
 
         let t2 = Instant::now();
