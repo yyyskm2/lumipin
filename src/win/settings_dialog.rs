@@ -399,12 +399,8 @@ pub fn show_settings_dialog(
             });
         });
 
-        // 同步初始 Tab 与引擎联动可见性
-        DIALOG_STATE.with(|cell| {
-            if let Some(ref st) = *cell.borrow() {
-                sync_visibility(hwnd, st);
-            }
-        });
+        // 同步初始 Tab 与引擎联动可见性（不持有 RefCell 借用期间调用 ShowWindow）
+        sync_visibility_detached(hwnd);
 
         let _ = ShowWindow(hwnd, SW_SHOW);
         let mut msg = MSG::default();
@@ -526,39 +522,64 @@ fn hit_test_nav(x: i32, y: i32, dpi_scale: f32) -> Option<NavTab> {
     None
 }
 
-unsafe fn sync_visibility(hwnd: HWND, st: &DialogState) {
-    let ocr_idx = get_combobox_idx(&st.controls, ID_CMB_OCR_ENGINE);
-    let tr_idx = get_combobox_idx(&st.controls, ID_CMB_TRANS_ENGINE);
-
-    for c in &st.controls {
-        let visible = match c.group {
-            CtrlGroup::Footer => true,
-            CtrlGroup::General => st.active_tab == NavTab::General,
-            CtrlGroup::OcrCommon => st.active_tab == NavTab::Ocr,
-            CtrlGroup::OcrRapid => st.active_tab == NavTab::Ocr && ocr_idx == 0,
-            CtrlGroup::OcrWinRt => st.active_tab == NavTab::Ocr && ocr_idx == 1,
-            CtrlGroup::OcrApi => st.active_tab == NavTab::Ocr && (ocr_idx == 2 || ocr_idx == 3),
-            CtrlGroup::TransCommon => st.active_tab == NavTab::Translate,
-            CtrlGroup::TransFree => st.active_tab == NavTab::Translate && tr_idx == 0,
-            CtrlGroup::TransApi => st.active_tab == NavTab::Translate && tr_idx == 1,
+/// 无 RefCell 重入风险地同步控件可见性并触发重绘。
+unsafe fn sync_visibility_detached(hwnd: HWND) {
+    let plan: Vec<(HWND, bool)> = DIALOG_STATE.with(|cell| {
+        let Ok(guard) = cell.try_borrow() else {
+            return Vec::new();
         };
-        let _ = ShowWindow(c.hwnd, if visible { SW_SHOW } else { SW_HIDE });
+        let Some(st) = guard.as_ref() else {
+            return Vec::new();
+        };
+        let ocr_idx = get_combobox_idx(&st.controls, ID_CMB_OCR_ENGINE);
+        let tr_idx = get_combobox_idx(&st.controls, ID_CMB_TRANS_ENGINE);
+        st.controls
+            .iter()
+            .map(|c| {
+                let visible = match c.group {
+                    CtrlGroup::Footer => true,
+                    CtrlGroup::General => st.active_tab == NavTab::General,
+                    CtrlGroup::OcrCommon => st.active_tab == NavTab::Ocr,
+                    CtrlGroup::OcrRapid => st.active_tab == NavTab::Ocr && ocr_idx == 0,
+                    CtrlGroup::OcrWinRt => st.active_tab == NavTab::Ocr && ocr_idx == 1,
+                    CtrlGroup::OcrApi => {
+                        st.active_tab == NavTab::Ocr && (ocr_idx == 2 || ocr_idx == 3)
+                    }
+                    CtrlGroup::TransCommon => st.active_tab == NavTab::Translate,
+                    CtrlGroup::TransFree => st.active_tab == NavTab::Translate && tr_idx == 0,
+                    CtrlGroup::TransApi => st.active_tab == NavTab::Translate && tr_idx == 1,
+                };
+                (c.hwnd, visible)
+            })
+            .collect()
+    });
+    for (ctrl, visible) in plan {
+        let _ = ShowWindow(ctrl, if visible { SW_SHOW } else { SW_HIDE });
     }
     let _ = InvalidateRect(hwnd, None, false);
 }
 
-unsafe fn refresh_rapid_status_label(st: &DialogState) {
-    if st.downloading_rapid {
-        return;
+unsafe fn refresh_rapid_status_label_detached() {
+    let update: Option<(HWND, String)> = DIALOG_STATE.with(|cell| {
+        let Ok(guard) = cell.try_borrow() else {
+            return None;
+        };
+        let st = guard.as_ref()?;
+        if st.downloading_rapid {
+            return None;
+        }
+        let tier = match get_combobox_idx(&st.controls, ID_CMB_RAPID_TIER) {
+            1 => RapidOcrModelTier::Server,
+            _ => RapidOcrModelTier::Mobile,
+        };
+        let status = inspect_status(&default_runtime_dir()).summary_text(tier);
+        let lbl = find_ctrl(&st.controls, ID_LBL_RAPID_STATUS);
+        Some((lbl, status))
+    });
+    if let Some((lbl, status)) = update {
+        let w = to_wide_null(&status);
+        let _ = SetWindowTextW(lbl, PCWSTR(w.as_ptr()));
     }
-    let tier = match get_combobox_idx(&st.controls, ID_CMB_RAPID_TIER) {
-        1 => RapidOcrModelTier::Server,
-        _ => RapidOcrModelTier::Mobile,
-    };
-    let status = inspect_status(&default_runtime_dir()).summary_text(tier);
-    let lbl = find_ctrl(&st.controls, ID_LBL_RAPID_STATUS);
-    let w = to_wide_null(&status);
-    let _ = SetWindowTextW(lbl, PCWSTR(w.as_ptr()));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1755,8 +1776,10 @@ unsafe extern "system" fn settings_wnd_proc(
         WM_ERASEBKGND => LRESULT(1),
         WM_PAINT => {
             DIALOG_STATE.with(|s| {
-                if let Some(ref st) = *s.borrow() {
-                    paint_settings_window(hwnd, st);
+                if let Ok(guard) = s.try_borrow() {
+                    if let Some(ref st) = *guard {
+                        paint_settings_window(hwnd, st);
+                    }
                 }
             });
             LRESULT(0)
@@ -1765,16 +1788,25 @@ unsafe extern "system" fn settings_wnd_proc(
             let hdc = HDC(wparam.0 as *mut c_void);
             let ctrl_hwnd = HWND(lparam.0 as *mut c_void);
             DIALOG_STATE.with(|s| {
-                if let Some(ref st) = *s.borrow() {
-                    let muted = st
-                        .controls
-                        .iter()
-                        .find(|c| c.hwnd == ctrl_hwnd)
-                        .is_some_and(|c| c.muted);
-                    SetBkMode(hdc, TRANSPARENT);
-                    SetBkColor(hdc, COL_CARD);
-                    SetTextColor(hdc, if muted { COL_TEXT_MUTED } else { COL_TEXT_PRIMARY });
-                    return LRESULT(st.theme.br_card.0 as isize);
+                if let Ok(guard) = s.try_borrow() {
+                    if let Some(ref st) = *guard {
+                        let muted = st
+                            .controls
+                            .iter()
+                            .find(|c| c.hwnd == ctrl_hwnd)
+                            .is_some_and(|c| c.muted);
+                        SetBkMode(hdc, TRANSPARENT);
+                        SetBkColor(hdc, COL_CARD);
+                        SetTextColor(
+                            hdc,
+                            if muted {
+                                COL_TEXT_MUTED
+                            } else {
+                                COL_TEXT_PRIMARY
+                            },
+                        );
+                        return LRESULT(st.theme.br_card.0 as isize);
+                    }
                 }
                 LRESULT(0)
             })
@@ -1782,10 +1814,12 @@ unsafe extern "system" fn settings_wnd_proc(
         WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
             let hdc = HDC(wparam.0 as *mut c_void);
             DIALOG_STATE.with(|s| {
-                if let Some(ref st) = *s.borrow() {
-                    SetBkColor(hdc, COL_INPUT_BG);
-                    SetTextColor(hdc, COL_TEXT_PRIMARY);
-                    return LRESULT(st.theme.br_input.0 as isize);
+                if let Ok(guard) = s.try_borrow() {
+                    if let Some(ref st) = *guard {
+                        SetBkColor(hdc, COL_INPUT_BG);
+                        SetTextColor(hdc, COL_TEXT_PRIMARY);
+                        return LRESULT(st.theme.br_input.0 as isize);
+                    }
                 }
                 LRESULT(0)
             })
@@ -1793,8 +1827,10 @@ unsafe extern "system" fn settings_wnd_proc(
         WM_DRAWITEM => {
             let dis = &*(lparam.0 as *const DRAWITEMSTRUCT);
             DIALOG_STATE.with(|s| {
-                if let Some(ref st) = *s.borrow() {
-                    draw_owner_button(dis, st);
+                if let Ok(guard) = s.try_borrow() {
+                    if let Some(ref st) = *guard {
+                        draw_owner_button(dis, st);
+                    }
                 }
             });
             LRESULT(1)
@@ -1802,164 +1838,206 @@ unsafe extern "system" fn settings_wnd_proc(
         WM_MOUSEMOVE => {
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-            DIALOG_STATE.with(|s| {
-                if let Some(ref mut st) = *s.borrow_mut() {
-                    if !st.tracking_mouse {
-                        let mut tme = TRACKMOUSEEVENT {
-                            cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                            dwFlags: TME_LEAVE,
-                            hwndTrack: hwnd,
-                            dwHoverTime: 0,
-                        };
-                        if TrackMouseEvent(&mut tme).is_ok() {
-                            st.tracking_mouse = true;
-                        }
-                    }
-                    let hit = hit_test_nav(x, y, st.dpi_scale);
-                    if st.hover_tab != hit {
-                        st.hover_tab = hit;
-                        // 仅重绘左侧导航栏区域，避免波及右侧内容区
-                        let mut rc = RECT::default();
-                        let _ = GetClientRect(hwnd, &mut rc);
-                        let sb_rc = RECT {
-                            left: 0,
-                            top: 0,
-                            right: ((SIDEBAR_W as f32) * st.dpi_scale).round() as i32,
-                            bottom: rc.bottom,
-                        };
-                        let _ = InvalidateRect(hwnd, Some(&sb_rc), false);
-                    }
+            let (need_track, redraw_sb_w) = DIALOG_STATE.with(|s| {
+                let Ok(mut guard) = s.try_borrow_mut() else {
+                    return (false, None);
+                };
+                let Some(ref mut st) = *guard else {
+                    return (false, None);
+                };
+                let need_track = !st.tracking_mouse;
+                if need_track {
+                    st.tracking_mouse = true;
                 }
+                let hit = hit_test_nav(x, y, st.dpi_scale);
+                let sb_w = if st.hover_tab != hit {
+                    st.hover_tab = hit;
+                    Some(((SIDEBAR_W as f32) * st.dpi_scale).round() as i32)
+                } else {
+                    None
+                };
+                (need_track, sb_w)
             });
+            if need_track {
+                let mut tme = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                let _ = TrackMouseEvent(&mut tme);
+            }
+            if let Some(sb_w) = redraw_sb_w {
+                let mut rc = RECT::default();
+                let _ = GetClientRect(hwnd, &mut rc);
+                let sb_rc = RECT {
+                    left: 0,
+                    top: 0,
+                    right: sb_w,
+                    bottom: rc.bottom,
+                };
+                let _ = InvalidateRect(hwnd, Some(&sb_rc), false);
+            }
             LRESULT(0)
         }
         WM_MOUSELEAVE => {
-            DIALOG_STATE.with(|s| {
-                if let Some(ref mut st) = *s.borrow_mut() {
-                    st.tracking_mouse = false;
-                    if st.hover_tab.take().is_some() {
-                        let mut rc = RECT::default();
-                        let _ = GetClientRect(hwnd, &mut rc);
-                        let sb_rc = RECT {
-                            left: 0,
-                            top: 0,
-                            right: ((SIDEBAR_W as f32) * st.dpi_scale).round() as i32,
-                            bottom: rc.bottom,
-                        };
-                        let _ = InvalidateRect(hwnd, Some(&sb_rc), false);
-                    }
+            let redraw_sb_w = DIALOG_STATE.with(|s| {
+                let Ok(mut guard) = s.try_borrow_mut() else {
+                    return None;
+                };
+                let Some(ref mut st) = *guard else {
+                    return None;
+                };
+                st.tracking_mouse = false;
+                if st.hover_tab.take().is_some() {
+                    Some(((SIDEBAR_W as f32) * st.dpi_scale).round() as i32)
+                } else {
+                    None
                 }
             });
+            if let Some(sb_w) = redraw_sb_w {
+                let mut rc = RECT::default();
+                let _ = GetClientRect(hwnd, &mut rc);
+                let sb_rc = RECT {
+                    left: 0,
+                    top: 0,
+                    right: sb_w,
+                    bottom: rc.bottom,
+                };
+                let _ = InvalidateRect(hwnd, Some(&sb_rc), false);
+            }
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-            DIALOG_STATE.with(|s| {
-                if let Some(ref mut st) = *s.borrow_mut() {
-                    if let Some(tab) = hit_test_nav(x, y, st.dpi_scale) {
-                        if st.active_tab != tab {
-                            st.active_tab = tab;
-                            sync_visibility(hwnd, st);
-                        }
+            let switched = DIALOG_STATE.with(|s| {
+                let Ok(mut guard) = s.try_borrow_mut() else {
+                    return false;
+                };
+                let Some(ref mut st) = *guard else {
+                    return false;
+                };
+                if let Some(tab) = hit_test_nav(x, y, st.dpi_scale) {
+                    if st.active_tab != tab {
+                        st.active_tab = tab;
+                        return true;
                     }
                 }
+                false
             });
+            if switched {
+                sync_visibility_detached(hwnd);
+            }
             LRESULT(0)
         }
         WM_APP_TRANSLATE_READY => {
-            DIALOG_STATE.with(|s| {
-                if let Some(ref mut st) = *s.borrow_mut() {
-                    st.testing_api = false;
-                    let btn = find_ctrl(&st.controls, ID_BTN_TEST_TRANS);
-                    let normal_w = to_wide_null("测试翻译 API 连通性");
-                    let _ = SetWindowTextW(btn, PCWSTR(normal_w.as_ptr()));
-                    let _ = EnableWindow(btn, true);
-                    let _ = InvalidateRect(btn, None, false);
-                    if let Some(rx) = st.test_rx.take() {
-                        if let Ok(res) = rx.try_recv() {
-                            st.pending_box = Some(match res {
-                                Ok(ok_msg) => PendingBox {
-                                    title: "连通性测试成功".to_string(),
-                                    body: ok_msg,
-                                    is_err: false,
-                                },
-                                Err(err) => PendingBox {
-                                    title: "连通性测试失败".to_string(),
-                                    body: err,
-                                    is_err: true,
-                                },
-                            });
-                        }
+            let btn = DIALOG_STATE.with(|s| {
+                let Ok(mut guard) = s.try_borrow_mut() else {
+                    return None;
+                };
+                let Some(ref mut st) = *guard else {
+                    return None;
+                };
+                st.testing_api = false;
+                let btn = find_ctrl(&st.controls, ID_BTN_TEST_TRANS);
+                if let Some(rx) = st.test_rx.take() {
+                    if let Ok(res) = rx.try_recv() {
+                        st.pending_box = Some(match res {
+                            Ok(ok_msg) => PendingBox {
+                                title: "连通性测试成功".to_string(),
+                                body: ok_msg,
+                                is_err: false,
+                            },
+                            Err(err) => PendingBox {
+                                title: "连通性测试失败".to_string(),
+                                body: err,
+                                is_err: true,
+                            },
+                        });
                     }
                 }
+                Some(btn)
             });
+            if let Some(btn) = btn {
+                let normal_w = to_wide_null("测试翻译 API 连通性");
+                let _ = SetWindowTextW(btn, PCWSTR(normal_w.as_ptr()));
+                let _ = EnableWindow(btn, true);
+                let _ = InvalidateRect(btn, None, false);
+            }
             LRESULT(0)
         }
         WM_APP_RAPID_DL_EVENT => {
-            DIALOG_STATE.with(|s| {
-                if let Some(ref mut st) = *s.borrow_mut() {
-                    let lbl = find_ctrl(&st.controls, ID_LBL_RAPID_STATUS);
-                    let btn = find_ctrl(&st.controls, ID_BTN_DOWNLOAD_RAPID);
-                    let mut finished = false;
-                    if let Some(ref rx) = st.rapid_dl_rx {
-                        while let Ok(ev) = rx.try_recv() {
-                            match ev {
-                                RapidDlEvent::Progress(msg) => {
-                                    let w = to_wide_null(&msg);
-                                    let _ = SetWindowTextW(lbl, PCWSTR(w.as_ptr()));
-                                }
-                                RapidDlEvent::Done(res) => {
-                                    finished = true;
-                                    st.downloading_rapid = false;
-                                    let _ = EnableWindow(btn, true);
-                                    let normal_w = to_wide_null("一键下载模型与运行时");
-                                    let _ = SetWindowTextW(btn, PCWSTR(normal_w.as_ptr()));
-                                    let _ = InvalidateRect(btn, None, false);
-                                    refresh_rapid_status_label(st);
-                                    let _ = InvalidateRect(hwnd, None, false);
-                                    st.pending_box = Some(match res {
-                                        Ok(ok_msg) => PendingBox {
-                                            title: "RapidOCR 准备就绪".to_string(),
-                                            body: ok_msg,
-                                            is_err: false,
-                                        },
-                                        Err(err) => PendingBox {
-                                            title: "模型下载失败".to_string(),
-                                            body: err,
-                                            is_err: true,
-                                        },
-                                    });
-                                }
+            let (lbl, btn, progress_msg, finished) = DIALOG_STATE.with(|s| {
+                let Ok(mut guard) = s.try_borrow_mut() else {
+                    return (HWND::default(), HWND::default(), None, false);
+                };
+                let Some(ref mut st) = *guard else {
+                    return (HWND::default(), HWND::default(), None, false);
+                };
+                let lbl = find_ctrl(&st.controls, ID_LBL_RAPID_STATUS);
+                let btn = find_ctrl(&st.controls, ID_BTN_DOWNLOAD_RAPID);
+                let mut last_progress = None;
+                let mut finished = false;
+                if let Some(ref rx) = st.rapid_dl_rx {
+                    while let Ok(ev) = rx.try_recv() {
+                        match ev {
+                            RapidDlEvent::Progress(msg) => {
+                                last_progress = Some(msg);
+                            }
+                            RapidDlEvent::Done(res) => {
+                                finished = true;
+                                st.downloading_rapid = false;
+                                st.pending_box = Some(match res {
+                                    Ok(ok_msg) => PendingBox {
+                                        title: "RapidOCR 准备就绪".to_string(),
+                                        body: ok_msg,
+                                        is_err: false,
+                                    },
+                                    Err(err) => PendingBox {
+                                        title: "模型下载失败".to_string(),
+                                        body: err,
+                                        is_err: true,
+                                    },
+                                });
                             }
                         }
                     }
-                    if finished {
-                        st.rapid_dl_rx = None;
-                    }
                 }
+                if finished {
+                    st.rapid_dl_rx = None;
+                }
+                (lbl, btn, last_progress, finished)
             });
+            if let Some(msg) = progress_msg {
+                let w = to_wide_null(&msg);
+                let _ = SetWindowTextW(lbl, PCWSTR(w.as_ptr()));
+            }
+            if finished {
+                let _ = EnableWindow(btn, true);
+                let normal_w = to_wide_null("一键下载模型与运行时");
+                let _ = SetWindowTextW(btn, PCWSTR(normal_w.as_ptr()));
+                let _ = InvalidateRect(btn, None, false);
+                refresh_rapid_status_label_detached();
+                let _ = InvalidateRect(hwnd, None, false);
+            }
             LRESULT(0)
         }
         WM_COMMAND => {
             let cmd = (wparam.0 & 0xFFFF) as i32;
             let notify_code = ((wparam.0 >> 16) & 0xFFFF) as u32;
 
-            // 下拉框切换时实时联动显隐与状态文本
+            // 下拉框切换时实时联动显隐与状态文本（在无 RefCell 借用下调用 ShowWindow）
             if notify_code == CBN_SELCHANGE
                 && matches!(
                     cmd,
                     ID_CMB_OCR_ENGINE | ID_CMB_RAPID_TIER | ID_CMB_TRANS_ENGINE
                 )
             {
-                DIALOG_STATE.with(|s| {
-                    if let Some(ref st) = *s.borrow() {
-                        if cmd == ID_CMB_RAPID_TIER {
-                            refresh_rapid_status_label(st);
-                        }
-                        sync_visibility(hwnd, st);
-                    }
-                });
+                if cmd == ID_CMB_RAPID_TIER {
+                    refresh_rapid_status_label_detached();
+                }
+                sync_visibility_detached(hwnd);
                 return LRESULT(0);
             }
 
@@ -2018,13 +2096,13 @@ unsafe extern "system" fn settings_wnd_proc(
                     return LRESULT(0);
                 }
                 ID_BTN_DOWNLOAD_RAPID => {
-                    DIALOG_STATE.with(|s| {
-                        let mut guard = s.borrow_mut();
-                        let Some(st) = guard.as_mut() else {
-                            return;
+                    let start = DIALOG_STATE.with(|s| {
+                        let Ok(mut guard) = s.try_borrow_mut() else {
+                            return None;
                         };
+                        let st = guard.as_mut()?;
                         if st.downloading_rapid {
-                            return;
+                            return None;
                         }
                         let tier = match get_combobox_idx(&st.controls, ID_CMB_RAPID_TIER) {
                             1 => RapidOcrModelTier::Server,
@@ -2032,12 +2110,15 @@ unsafe extern "system" fn settings_wnd_proc(
                         };
                         st.downloading_rapid = true;
                         let btn = find_ctrl(&st.controls, ID_BTN_DOWNLOAD_RAPID);
+                        let (tx, rx) = mpsc::channel();
+                        st.rapid_dl_rx = Some(rx);
+                        Some((btn, tier, tx))
+                    });
+                    if let Some((btn, tier, tx)) = start {
                         let _ = EnableWindow(btn, false);
                         let dl_w = to_wide_null("下载中...");
                         let _ = SetWindowTextW(btn, PCWSTR(dl_w.as_ptr()));
                         let _ = InvalidateRect(btn, None, false);
-                        let (tx, rx) = mpsc::channel();
-                        st.rapid_dl_rx = Some(rx);
                         let notify = hwnd.0 as isize;
                         let dir = default_runtime_dir();
                         let _ = std::thread::Builder::new()
@@ -2070,17 +2151,17 @@ unsafe extern "system" fn settings_wnd_proc(
                                     );
                                 }
                             });
-                    });
+                    }
                     return LRESULT(0);
                 }
                 ID_BTN_TEST_TRANS => {
-                    DIALOG_STATE.with(|s| {
-                        let mut guard = s.borrow_mut();
-                        let Some(st) = guard.as_mut() else {
-                            return;
+                    let start = DIALOG_STATE.with(|s| {
+                        let Ok(mut guard) = s.try_borrow_mut() else {
+                            return None;
                         };
+                        let st = guard.as_mut()?;
                         if st.testing_api {
-                            return;
+                            return None;
                         }
                         let api = CustomApiConfig {
                             base_url: get_ctrl_text(&st.controls, ID_EDIT_TRANS_URL),
@@ -2090,14 +2171,17 @@ unsafe extern "system" fn settings_wnd_proc(
                         };
                         st.testing_api = true;
                         let btn = find_ctrl(&st.controls, ID_BTN_TEST_TRANS);
+                        let (tx, rx) = mpsc::channel();
+                        st.test_rx = Some(rx);
+                        let ticket = st.jobs.next();
+                        Some((btn, api, tx, ticket))
+                    });
+                    if let Some((btn, api, tx, ticket)) = start {
                         let testing_w = to_wide_null("测试中...");
                         let _ = SetWindowTextW(btn, PCWSTR(testing_w.as_ptr()));
                         let _ = EnableWindow(btn, false);
                         let _ = InvalidateRect(btn, None, false);
-                        let (tx, rx) = mpsc::channel();
-                        st.test_rx = Some(rx);
                         let notify = hwnd.0 as isize;
-                        let ticket = st.jobs.next();
                         if let Err(e) = TRANSLATE.latest(&ticket.clone(), move || {
                             let res =
                                 test_openai_connection(&api, Arc::new(CurrentTransport(ticket)));
@@ -2109,20 +2193,27 @@ unsafe extern "system" fn settings_wnd_proc(
                                 LPARAM(0),
                             );
                         }) {
-                            st.testing_api = false;
-                            st.test_rx = None;
+                            DIALOG_STATE.with(|s| {
+                                if let Ok(mut guard) = s.try_borrow_mut() {
+                                    if let Some(ref mut st) = *guard {
+                                        st.testing_api = false;
+                                        st.test_rx = None;
+                                        st.pending_box = Some(PendingBox {
+                                            title: "测试未开始".into(),
+                                            body: e,
+                                            is_err: true,
+                                        });
+                                    }
+                                }
+                            });
                             let _ = EnableWindow(btn, true);
                             let _ = SetWindowTextW(
                                 btn,
                                 PCWSTR(to_wide_null("测试翻译 API 连通性").as_ptr()),
                             );
-                            st.pending_box = Some(PendingBox {
-                                title: "测试未开始".into(),
-                                body: e,
-                                is_err: true,
-                            });
+                            let _ = InvalidateRect(btn, None, false);
                         }
-                    });
+                    }
                     return LRESULT(0);
                 }
                 ID_BTN_SAVE => {
