@@ -179,9 +179,13 @@ pub struct AnnotationItem {
 pub enum EditHandle {
     Move,
     TopLeft,
+    Top,
     TopRight,
+    Right,
     BottomRight,
+    Bottom,
     BottomLeft,
+    Left,
     StartPoint,
     EndPoint,
 }
@@ -560,8 +564,28 @@ impl AnnotationDoc {
             }
             AnnotationKind::Rect { .. }
             | AnnotationKind::Ellipse { .. }
-            | AnnotationKind::MosaicRect { .. }
-            | AnnotationKind::Text { .. } => {
+            | AnnotationKind::MosaicRect { .. } => {
+                let (l, t, r, b) = Self::item_bounds(item);
+                let mx = (l + r) * 0.5;
+                let my = (t + b) * 0.5;
+                let handles = [
+                    (EditHandle::TopLeft, l, t),
+                    (EditHandle::TopRight, r, t),
+                    (EditHandle::BottomRight, r, b),
+                    (EditHandle::BottomLeft, l, b),
+                    (EditHandle::Top, mx, t),
+                    (EditHandle::Right, r, my),
+                    (EditHandle::Bottom, mx, b),
+                    (EditHandle::Left, l, my),
+                ];
+                for (h, cx, cy) in handles {
+                    if (x - cx).powi(2) + (y - cy).powi(2) <= tol_sq {
+                        return Some(h);
+                    }
+                }
+                None
+            }
+            AnnotationKind::Text { .. } => {
                 let (l, t, r, b) = Self::item_bounds(item);
                 let corners = [
                     (EditHandle::TopLeft, l, t),
@@ -667,9 +691,17 @@ impl AnnotationDoc {
                     *y0 = y;
                     true
                 }
+                EditHandle::Top => {
+                    *y0 = y;
+                    true
+                }
                 EditHandle::TopRight => {
                     *x1 = x;
                     *y0 = y;
+                    true
+                }
+                EditHandle::Right => {
+                    *x1 = x;
                     true
                 }
                 EditHandle::BottomRight => {
@@ -677,9 +709,17 @@ impl AnnotationDoc {
                     *y1 = y;
                     true
                 }
+                EditHandle::Bottom => {
+                    *y1 = y;
+                    true
+                }
                 EditHandle::BottomLeft => {
                     *x0 = x;
                     *y1 = y;
+                    true
+                }
+                EditHandle::Left => {
+                    *x0 = x;
                     true
                 }
                 _ => false,
@@ -1706,6 +1746,43 @@ mod tests {
         assert_eq!(
             doc.hit_test_for_tool(None, 150.0, 150.0, 8.0),
             Some(mosaic_id)
+        );
+    }
+
+    #[test]
+    fn test_selected_rect_eight_handles_edge_resize() {
+        let mut doc = AnnotationDoc::new();
+        let rid = doc.push_item(
+            AnnotationStyle::default(),
+            AnnotationKind::Rect {
+                x0: 100.0,
+                y0: 100.0,
+                x1: 300.0,
+                y1: 200.0,
+            },
+        );
+        doc.selected_id = Some(rid);
+        assert_eq!(
+            doc.hit_test_selected_handle(200.0, 100.0, 9.0),
+            Some(EditHandle::Top)
+        );
+        assert_eq!(
+            doc.hit_test_selected_handle(300.0, 150.0, 9.0),
+            Some(EditHandle::Right)
+        );
+        assert_eq!(
+            doc.hit_test_selected_handle(200.0, 200.0, 9.0),
+            Some(EditHandle::Bottom)
+        );
+        assert_eq!(
+            doc.hit_test_selected_handle(100.0, 150.0, 9.0),
+            Some(EditHandle::Left)
+        );
+        assert!(doc.drag_handle(rid, EditHandle::Right, 360.0, 150.0));
+        assert!(doc.drag_handle(rid, EditHandle::Top, 200.0, 60.0));
+        assert_eq!(
+            AnnotationDoc::item_bounds(doc.get_item(rid).unwrap()),
+            (100.0, 60.0, 360.0, 200.0)
         );
     }
 }

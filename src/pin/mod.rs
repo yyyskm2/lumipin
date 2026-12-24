@@ -156,10 +156,24 @@ pub struct PinTranslatedBlock {
     pub translated_text: String,
 }
 
-/// 贴图点击命中区域语义（零冲突判定划词 vs 拖动窗口）。
+/// 贴图窗口四边与四角拖拽缩放手柄。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PinResizeEdge {
+    TopLeft,
+    Top,
+    TopRight,
+    Right,
+    BottomRight,
+    Bottom,
+    BottomLeft,
+    Left,
+}
+
+/// 贴图点击命中区域语义（零冲突判定缩放、划词 vs 拖动窗口）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PinHitZone {
     DragWindow,
+    ResizeWindow(PinResizeEdge),
     SelectText,
     EditAnnotation,
 }
@@ -394,6 +408,157 @@ impl PinDocument {
         } else {
             (w, h)
         }
+    }
+
+    /// 命中测试贴图窗口四边与四角拖拽缩放热区（折叠态或二次标注态返回 `None`）。
+    pub fn hit_test_resize_edge(&self, vx: f32, vy: f32, edge_px: f32) -> Option<PinResizeEdge> {
+        if self.transform.collapsed || self.editing_annotations {
+            return None;
+        }
+        let (w, h) = self.window_pixel_size();
+        let wf = w as f32;
+        let hf = h as f32;
+        if vx < -2.0 || vy < -2.0 || vx > wf + 2.0 || vy > hf + 2.0 {
+            return None;
+        }
+        let edge = edge_px.clamp(4.0, 14.0).min(wf * 0.22).min(hf * 0.22);
+        if edge < 3.0 {
+            return None;
+        }
+        let corner = (edge * 1.6).min(wf * 0.30).min(hf * 0.30);
+        let on_left_c = vx <= corner;
+        let on_right_c = vx >= wf - corner;
+        let on_top_c = vy <= corner;
+        let on_bottom_c = vy >= hf - corner;
+        if on_left_c && on_top_c {
+            return Some(PinResizeEdge::TopLeft);
+        }
+        if on_right_c && on_top_c {
+            return Some(PinResizeEdge::TopRight);
+        }
+        if on_right_c && on_bottom_c {
+            return Some(PinResizeEdge::BottomRight);
+        }
+        if on_left_c && on_bottom_c {
+            return Some(PinResizeEdge::BottomLeft);
+        }
+        if vy <= edge {
+            return Some(PinResizeEdge::Top);
+        }
+        if vy >= hf - edge {
+            return Some(PinResizeEdge::Bottom);
+        }
+        if vx <= edge {
+            return Some(PinResizeEdge::Left);
+        }
+        if vx >= wf - edge {
+            return Some(PinResizeEdge::Right);
+        }
+        None
+    }
+
+    /// 含四边/四角缩放热区的完整命中判定（`alt_down` 强制拖动窗口）。
+    pub fn hit_zone_with_edge(
+        &self,
+        vx: f32,
+        vy: f32,
+        alt_down: bool,
+        edge_px: f32,
+    ) -> PinHitZone {
+        if self.transform.collapsed {
+            return PinHitZone::DragWindow;
+        }
+        if self.editing_annotations {
+            return PinHitZone::EditAnnotation;
+        }
+        if alt_down {
+            return PinHitZone::DragWindow;
+        }
+        if let Some(edge) = self.hit_test_resize_edge(vx, vy, edge_px) {
+            return PinHitZone::ResizeWindow(edge);
+        }
+        self.hit_zone(vx, vy, alt_down)
+    }
+
+    /// 根据拖拽的边框/角点与屏幕位移 `(dx_px, dy_px)`，按对边/对角锚定计算新的贴图缩放与窗口位置。
+    pub fn resize_from_edge(
+        &mut self,
+        edge: PinResizeEdge,
+        start_rect: RectPx,
+        start_scale: f32,
+        start_viewport_h: Option<u32>,
+        dx_px: i32,
+        dy_px: i32,
+    ) -> (PointPx, u32, u32) {
+        let init_w = start_rect.width().max(1) as f32;
+        let init_h = start_rect.height().max(1) as f32;
+
+        // 超长图定宽滚动阅读模式下，拖上下边仅调整阅读视口高度，不改变缩放比例。
+        if let Some(vh0) = start_viewport_h {
+            if matches!(edge, PinResizeEdge::Top | PinResizeEdge::Bottom) {
+                let target_h = match edge {
+                    PinResizeEdge::Top => (vh0 as i32 - dy_px).max(120) as u32,
+                    PinResizeEdge::Bottom => (vh0 as i32 + dy_px).max(120) as u32,
+                    _ => vh0,
+                };
+                self.scroll_viewport_h = Some(target_h);
+                self.clamp_scroll_offset();
+                let (new_w, new_h) = self.window_pixel_size();
+                let new_y = if edge == PinResizeEdge::Top {
+                    start_rect.bottom - new_h as i32
+                } else {
+                    start_rect.top
+                };
+                self.screen_pos_px = PointPx::new(start_rect.left, new_y);
+                return (self.screen_pos_px, new_w, new_h);
+            }
+        }
+
+        let ratio = match edge {
+            PinResizeEdge::Left => (init_w - dx_px as f32) / init_w,
+            PinResizeEdge::Right => (init_w + dx_px as f32) / init_w,
+            PinResizeEdge::Top => (init_h - dy_px as f32) / init_h,
+            PinResizeEdge::Bottom => (init_h + dy_px as f32) / init_h,
+            PinResizeEdge::TopLeft => {
+                ((init_w - dx_px as f32) / init_w).max((init_h - dy_px as f32) / init_h)
+            }
+            PinResizeEdge::TopRight => {
+                ((init_w + dx_px as f32) / init_w).max((init_h - dy_px as f32) / init_h)
+            }
+            PinResizeEdge::BottomRight => {
+                ((init_w + dx_px as f32) / init_w).max((init_h + dy_px as f32) / init_h)
+            }
+            PinResizeEdge::BottomLeft => {
+                ((init_w - dx_px as f32) / init_w).max((init_h + dy_px as f32) / init_h)
+            }
+        };
+        self.transform.scale = start_scale * ratio.max(0.05);
+        self.constrain_scale();
+        let (new_w, new_h) = self.window_pixel_size();
+        let new_x = match edge {
+            PinResizeEdge::TopLeft | PinResizeEdge::Left | PinResizeEdge::BottomLeft => {
+                start_rect.right - new_w as i32
+            }
+            PinResizeEdge::Top | PinResizeEdge::Bottom => {
+                start_rect.left + (start_rect.width() - new_w as i32) / 2
+            }
+            PinResizeEdge::TopRight | PinResizeEdge::Right | PinResizeEdge::BottomRight => {
+                start_rect.left
+            }
+        };
+        let new_y = match edge {
+            PinResizeEdge::TopLeft | PinResizeEdge::Top | PinResizeEdge::TopRight => {
+                start_rect.bottom - new_h as i32
+            }
+            PinResizeEdge::Left | PinResizeEdge::Right => {
+                start_rect.top + (start_rect.height() - new_h as i32) / 2
+            }
+            PinResizeEdge::BottomLeft | PinResizeEdge::Bottom | PinResizeEdge::BottomRight => {
+                start_rect.top
+            }
+        };
+        self.screen_pos_px = PointPx::new(new_x, new_y);
+        (self.screen_pos_px, new_w, new_h)
     }
 
     /// 判定在贴图视图坐标 `(vx, vy)` 按下左键时的行为（`alt_down` 强制拖动窗口）。
@@ -1370,5 +1535,63 @@ mod tests {
         assert!(doc.update_glyph_selection(ex, ey));
         assert_eq!(doc.selected_text().as_deref(), Some("世界"));
         assert_eq!(doc.active_trans_selected_rects().len(), 1);
+    }
+
+    #[test]
+    fn test_pin_border_and_corner_drag_resize_anchors_opposite_side() {
+        let mut doc = PinDocument::new(
+            PinId(99),
+            BgraImage::new_solid(200, 100, 0, 0, 0, 255),
+            PointPx::new(300, 200),
+        );
+        // 命中测试：四角优先于四边，中心为拖动窗口
+        assert_eq!(
+            doc.hit_zone_with_edge(2.0, 2.0, false, 7.0),
+            PinHitZone::ResizeWindow(PinResizeEdge::TopLeft)
+        );
+        assert_eq!(
+            doc.hit_zone_with_edge(100.0, 3.0, false, 7.0),
+            PinHitZone::ResizeWindow(PinResizeEdge::Top)
+        );
+        assert_eq!(
+            doc.hit_zone_with_edge(197.0, 50.0, false, 7.0),
+            PinHitZone::ResizeWindow(PinResizeEdge::Right)
+        );
+        assert_eq!(
+            doc.hit_zone_with_edge(100.0, 50.0, false, 7.0),
+            PinHitZone::DragWindow
+        );
+        // Alt 强制拖动窗口，不触发边框缩放
+        assert_eq!(
+            doc.hit_zone_with_edge(197.0, 50.0, true, 7.0),
+            PinHitZone::DragWindow
+        );
+
+        // 拖右下角放大到 2 倍：左上角 (300, 200) 锚定不动
+        let start_rect = RectPx::new(300, 200, 500, 300);
+        let (pos, w, h) = doc.resize_from_edge(
+            PinResizeEdge::BottomRight,
+            start_rect,
+            1.0,
+            None,
+            200,
+            100,
+        );
+        assert_eq!(pos, PointPx::new(300, 200));
+        assert_eq!((w, h), (400, 200));
+        assert!((doc.transform.scale - 2.0).abs() < 0.01);
+
+        // 拖左上角缩小到 1 倍：右下角 (700, 400) 锚定不动
+        let start_rect2 = RectPx::new(300, 200, 700, 400);
+        let (pos2, w2, h2) = doc.resize_from_edge(
+            PinResizeEdge::TopLeft,
+            start_rect2,
+            2.0,
+            None,
+            200,
+            100,
+        );
+        assert_eq!((w2, h2), (200, 100));
+        assert_eq!(pos2, PointPx::new(500, 300));
     }
 }

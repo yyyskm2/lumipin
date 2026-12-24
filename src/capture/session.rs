@@ -391,31 +391,41 @@ impl CaptureSession {
         CaptureAction::None
     }
 
-    /// 命中测试选区 8 个缩放手柄。
+    /// 命中测试选区 4 个角点与 4 条整边（角点优先，整条边框任意位置皆可拖拽缩放）。
     pub fn hit_test_handle(&self, pt: PointPx, radius_px: i32) -> Option<SelectionHandle> {
         let sel = self.selection_px?;
-        let cx = (sel.left + sel.right) / 2;
-        let cy = (sel.top + sel.bottom) / 2;
-        let handles = [
+        let r = radius_px.max(1);
+        let corner_r = r.max(6);
+        // 1. 优先命中 4 个角点
+        let corners = [
             (SelectionHandle::TopLeft, PointPx::new(sel.left, sel.top)),
-            (SelectionHandle::Top, PointPx::new(cx, sel.top)),
             (SelectionHandle::TopRight, PointPx::new(sel.right, sel.top)),
-            (SelectionHandle::Right, PointPx::new(sel.right, cy)),
             (
                 SelectionHandle::BottomRight,
                 PointPx::new(sel.right, sel.bottom),
             ),
-            (SelectionHandle::Bottom, PointPx::new(cx, sel.bottom)),
             (
                 SelectionHandle::BottomLeft,
                 PointPx::new(sel.left, sel.bottom),
             ),
-            (SelectionHandle::Left, PointPx::new(sel.left, cy)),
         ];
-        for (kind, hp) in handles {
-            if (pt.x - hp.x).abs() <= radius_px && (pt.y - hp.y).abs() <= radius_px {
+        for (kind, hp) in corners {
+            if (pt.x - hp.x).abs() <= corner_r && (pt.y - hp.y).abs() <= corner_r {
                 return Some(kind);
             }
+        }
+        // 2. 命中 4 条整边任意位置
+        if (pt.y - sel.top).abs() <= r && pt.x >= sel.left - r && pt.x <= sel.right + r {
+            return Some(SelectionHandle::Top);
+        }
+        if (pt.y - sel.bottom).abs() <= r && pt.x >= sel.left - r && pt.x <= sel.right + r {
+            return Some(SelectionHandle::Bottom);
+        }
+        if (pt.x - sel.left).abs() <= r && pt.y >= sel.top - r && pt.y <= sel.bottom + r {
+            return Some(SelectionHandle::Left);
+        }
+        if (pt.x - sel.right).abs() <= r && pt.y >= sel.top - r && pt.y <= sel.bottom + r {
+            return Some(SelectionHandle::Right);
         }
         None
     }
@@ -549,5 +559,41 @@ mod tests {
         s.on_mouse_move(PointPx::new(450, 350));
         assert!(s.should_request_uia_drill(1, PointPx::new(450, 350)));
         assert!(!s.should_request_uia_drill(1, PointPx::new(455, 355)));
+    }
+
+    #[test]
+    fn test_hit_test_handle_supports_full_edges_and_corner_priority() {
+        let mut s = make_session();
+        s.selection_px = Some(RectPx::new(100, 100, 500, 400));
+        s.phase = CapturePhase::Selected;
+
+        // 四条边非中点位置均可命中
+        assert_eq!(
+            s.hit_test_handle(PointPx::new(160, 102), 8),
+            Some(SelectionHandle::Top)
+        );
+        assert_eq!(
+            s.hit_test_handle(PointPx::new(420, 398), 8),
+            Some(SelectionHandle::Bottom)
+        );
+        assert_eq!(
+            s.hit_test_handle(PointPx::new(103, 330), 8),
+            Some(SelectionHandle::Left)
+        );
+        assert_eq!(
+            s.hit_test_handle(PointPx::new(497, 150), 8),
+            Some(SelectionHandle::Right)
+        );
+        // 四角优先于边
+        assert_eq!(
+            s.hit_test_handle(PointPx::new(103, 103), 8),
+            Some(SelectionHandle::TopLeft)
+        );
+        assert_eq!(
+            s.hit_test_handle(PointPx::new(498, 397), 8),
+            Some(SelectionHandle::BottomRight)
+        );
+        // 选区内部不误判为边框
+        assert_eq!(s.hit_test_handle(PointPx::new(300, 250), 8), None);
     }
 }

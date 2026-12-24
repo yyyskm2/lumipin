@@ -90,7 +90,7 @@ fn track_x(pos: u32, width: i32, margin: i32) -> i32 {
 }
 fn preview_bounds(
     proposed: RECT,
-    corner: u32,
+    edge: u32,
     video: (u32, u32),
     work: RectPx,
     min_width: i32,
@@ -99,18 +99,28 @@ fn preview_bounds(
     let (w, h) = video;
     let max_w = ((work.height() - bar).max(1) as i64 * w as i64 / h.max(1) as i64)
         .min(work.width() as i64) as i32;
-    let width = (proposed.right - proposed.left)
+    let raw_width = if matches!(edge, WMSZ_TOP | WMSZ_BOTTOM) {
+        let vh = (proposed.bottom - proposed.top - bar).max(1) as i64;
+        (vh * w as i64 / h.max(1) as i64) as i32
+    } else {
+        proposed.right - proposed.left
+    };
+    let width = raw_width
         .clamp(min_width, max_w.max(min_width))
         .min(work.width());
     let height = ((width as i64 * h as i64 / w.max(1) as i64).max(1) + bar as i64)
         .min(work.height() as i64) as i32;
-    let x = if matches!(corner, WMSZ_TOPLEFT | WMSZ_BOTTOMLEFT) {
+    let x = if matches!(edge, WMSZ_TOPLEFT | WMSZ_BOTTOMLEFT | WMSZ_LEFT) {
         proposed.right - width
+    } else if matches!(edge, WMSZ_TOP | WMSZ_BOTTOM) {
+        proposed.left + (proposed.right - proposed.left - width) / 2
     } else {
         proposed.left
     };
-    let y = if matches!(corner, WMSZ_TOPLEFT | WMSZ_TOPRIGHT) {
+    let y = if matches!(edge, WMSZ_TOPLEFT | WMSZ_TOPRIGHT | WMSZ_TOP) {
         proposed.bottom - height
+    } else if matches!(edge, WMSZ_LEFT | WMSZ_RIGHT) {
+        proposed.top + (proposed.bottom - proposed.top - height) / 2
     } else {
         proposed.top
     };
@@ -312,16 +322,22 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             let _ = ScreenToClient(hwnd, &mut p);
             let r = client(hwnd);
             let edge = px(hwnd, 9);
-            if p.x < edge || p.x >= r.right - edge {
-                let left = p.x < edge;
-                if p.y < edge {
-                    return LRESULT(if left { HTTOPLEFT } else { HTTOPRIGHT } as isize);
-                }
-                if p.y >= r.bottom - edge {
-                    return LRESULT(if left { HTBOTTOMLEFT } else { HTBOTTOMRIGHT } as isize);
-                }
-            }
-            return LRESULT(HTCLIENT as isize);
+            let left = p.x < edge;
+            let right = p.x >= r.right - edge;
+            let top = p.y < edge;
+            let bottom = p.y >= r.bottom - edge;
+            let hit = match (left, right, top, bottom) {
+                (true, _, true, _) => HTTOPLEFT,
+                (_, true, true, _) => HTTOPRIGHT,
+                (true, _, _, true) => HTBOTTOMLEFT,
+                (_, true, _, true) => HTBOTTOMRIGHT,
+                (true, _, _, _) => HTLEFT,
+                (_, true, _, _) => HTRIGHT,
+                (_, _, true, _) => HTTOP,
+                (_, _, _, true) => HTBOTTOM,
+                _ => HTCLIENT,
+            };
+            return LRESULT(hit as isize);
         }
         WM_SIZING => {
             post(Action::ManualResize);
@@ -1070,11 +1086,15 @@ mod tests {
     #[test]
     fn portrait_resize_never_loses_controls() {
         let work = RectPx::new(-1920, 0, 0, 1020);
-        for corner in [
+        for edge in [
             WMSZ_TOPLEFT,
             WMSZ_TOPRIGHT,
             WMSZ_BOTTOMLEFT,
             WMSZ_BOTTOMRIGHT,
+            WMSZ_LEFT,
+            WMSZ_RIGHT,
+            WMSZ_TOP,
+            WMSZ_BOTTOM,
         ] {
             for video in [(360, 1080), (120, 960), (64, 800), (3840, 2160)] {
                 let r = preview_bounds(
@@ -1084,7 +1104,7 @@ mod tests {
                         right: -180,
                         bottom: 700,
                     },
-                    corner,
+                    edge,
                     video,
                     work,
                     488,

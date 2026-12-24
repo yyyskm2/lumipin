@@ -9,7 +9,7 @@ use crate::annotate::{
     PRESET_COLORS,
 };
 use crate::capture::detect::{UiaProbeWorker, WindowRect};
-use crate::capture::session::{CaptureAction, CapturePhase, CaptureSession};
+use crate::capture::session::{CaptureAction, CapturePhase, CaptureSession, SelectionHandle};
 use crate::capture::{format_color, DesktopSnapshot};
 use crate::config::{resolve_default_save_dir, AppConfig, OcrEngineKind};
 use crate::coords::{clamp_floating_rect, MonitorInfo, PointPx, RectDip, RectPx};
@@ -73,7 +73,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetCursorPos, GetMessageW, LoadCursorW, PostMessageW, RegisterClassW,
     SetCursor, SetForegroundWindow, ShowWindow, TrackPopupMenuEx, TranslateMessage, CS_DBLCLKS,
     CS_HREDRAW, CS_VREDRAW, IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_SIZEALL, IDC_SIZENESW,
-    IDC_SIZENWSE, MF_CHECKED, MF_SEPARATOR, MF_STRING,
+    IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, MF_CHECKED, MF_SEPARATOR, MF_STRING,
     MSG, SW_SHOW, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_CHAR, WM_IME_COMPOSITION,
     WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WNDCLASSW,
@@ -3828,52 +3828,100 @@ unsafe extern "system" fn overlay_wnd_proc(
             LRESULT(0)
         }
         WM_SETCURSOR => {
+            let selection_cursor = |h: SelectionHandle| match h {
+                SelectionHandle::TopLeft | SelectionHandle::BottomRight => IDC_SIZENWSE,
+                SelectionHandle::TopRight | SelectionHandle::BottomLeft => IDC_SIZENESW,
+                SelectionHandle::Top | SelectionHandle::Bottom => IDC_SIZENS,
+                SelectionHandle::Left | SelectionHandle::Right => IDC_SIZEWE,
+            };
+            let edit_handle_cursor = |h: EditHandle| match h {
+                EditHandle::TopLeft | EditHandle::BottomRight => IDC_SIZENWSE,
+                EditHandle::TopRight | EditHandle::BottomLeft => IDC_SIZENESW,
+                EditHandle::Top | EditHandle::Bottom => IDC_SIZENS,
+                EditHandle::Left | EditHandle::Right => IDC_SIZEWE,
+                _ => IDC_SIZEALL,
+            };
             let cursor_id = if rt.grip_offset.is_some()
                 || matches!(rt.hover_btn, Some((_, ToolbarBtn::Grip)))
             {
                 IDC_SIZEALL
             } else if rt.hover_btn.is_some() {
                 IDC_HAND
-            } else if rt.active_tool.is_none() && (rt.ocr_mode_active || rt.translate_mode_active) {
-                let active_glyphs = if rt.translate_mode_active && rt.show_translated {
-                    &rt.trans_glyphs
-                } else {
-                    &rt.ocr_glyphs
-                };
-                let over_text = rt.hover_local_px.is_some_and(|(lx, ly)| {
-                    hit_test_glyph(active_glyphs, PointPx::new(lx as i32, ly as i32)).is_some()
-                });
-                if over_text {
-                    IDC_IBEAM
-                } else {
-                    IDC_CROSS
-                }
-            } else if !rt.dragging_new_anno
-                && rt.dragging_existing_id.is_none()
-                && rt.session.selection_px.is_some()
-                && !matches!(
-                    rt.active_tool,
-                    Some(
-                        AnnotationTool::Eraser | AnnotationTool::Pen | AnnotationTool::Highlighter
-                    )
-                )
-            {
+            } else if let CapturePhase::ResizingSelection(h) = rt.session.phase {
+                selection_cursor(h)
+            } else if rt.session.phase == CapturePhase::MovingSelection {
+                IDC_SIZEALL
+            } else if let Some(h) = rt.dragging_handle {
+                edit_handle_cursor(h)
+            } else if rt.dragging_existing_id.is_some() {
+                IDC_SIZEALL
+            } else if let Some(sel) = rt.session.selection_px {
                 let s = find_mon(rt, hwnd)
                     .map(|m| m.scale_factor())
                     .unwrap_or(1.0);
-                if let Some((lx, ly)) = rt.hover_local_px {
-                    if let Some(h) = rt.annotations.hit_test_selected_handle(lx, ly, 9.0 * s) {
-                        match h {
-                            EditHandle::TopLeft | EditHandle::BottomRight => IDC_SIZENWSE,
-                            EditHandle::TopRight | EditHandle::BottomLeft => IDC_SIZENESW,
-                            _ => IDC_SIZEALL,
+                let mut cur_pt = POINT::default();
+                let vpt = if GetCursorPos(&mut cur_pt).is_ok() {
+                    PointPx::new(cur_pt.x, cur_pt.y)
+                } else {
+                    rt.session.cursor_px
+                };
+                let lx = (vpt.x - sel.left) as f32;
+                let ly = (vpt.y - sel.top) as f32;
+                let handle_r = (8.0 * s).round() as i32;
+
+                if rt.active_tool.is_none() && (rt.ocr_mode_active || rt.translate_mode_active) {
+                    let active_glyphs = if rt.translate_mode_active && rt.show_translated {
+                        &rt.trans_glyphs
+                    } else {
+                        &rt.ocr_glyphs
+                    };
+                    if hit_test_glyph(active_glyphs, PointPx::new(lx as i32, ly as i32)).is_some() {
+                        IDC_IBEAM
+                    } else if !sel.contains(vpt) {
+                        rt.session
+                            .hit_test_handle(vpt, handle_r)
+                            .map(selection_cursor)
+                            .unwrap_or(IDC_CROSS)
+                    } else {
+                        IDC_CROSS
+                    }
+                } else if !rt.dragging_new_anno {
+                    let allow_anno_interact = rt.active_tool.is_some()
+                        || rt.annotations.selected_id.is_some()
+                        || !rt.annotations.is_empty();
+                    let anno_cursor = if allow_anno_interact
+                        && !matches!(
+                            rt.active_tool,
+                            Some(
+                                AnnotationTool::Eraser
+                                    | AnnotationTool::Pen
+                                    | AnnotationTool::Highlighter
+                            )
+                        ) {
+                        if let Some(h) = rt.annotations.hit_test_selected_handle(lx, ly, 9.0 * s) {
+                            Some(edit_handle_cursor(h))
+                        } else if rt
+                            .annotations
+                            .hit_test_for_tool(rt.active_tool, lx, ly, 8.0 * s)
+                            .is_some()
+                        {
+                            Some(IDC_SIZEALL)
+                        } else {
+                            None
                         }
-                    } else if rt
-                        .annotations
-                        .hit_test_for_tool(rt.active_tool, lx, ly, 8.0 * s)
-                        .is_some()
-                    {
-                        IDC_SIZEALL
+                    } else {
+                        None
+                    };
+                    if let Some(c) = anno_cursor {
+                        c
+                    } else if rt.active_tool.is_none() {
+                        if let Some(h) = rt.session.hit_test_handle(vpt, handle_r) {
+                            selection_cursor(h)
+                        } else if sel.contains(vpt) {
+                            IDC_SIZEALL
+                        } else {
+                            IDC_CROSS
+                        }
                     } else {
                         IDC_CROSS
                     }

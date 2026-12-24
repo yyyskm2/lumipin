@@ -665,8 +665,21 @@ fn draw_selection_overlay(
             ],
             AnnotationKind::Rect { .. }
             | AnnotationKind::Ellipse { .. }
-            | AnnotationKind::MosaicRect { .. }
-            | AnnotationKind::Text { .. } => vec![
+            | AnnotationKind::MosaicRect { .. } => {
+                let mx = (l + r) * 0.5;
+                let my = (t + b) * 0.5;
+                vec![
+                    (EditHandle::TopLeft, l, t),
+                    (EditHandle::Top, mx, t),
+                    (EditHandle::TopRight, r, t),
+                    (EditHandle::Right, r, my),
+                    (EditHandle::BottomRight, r, b),
+                    (EditHandle::Bottom, mx, b),
+                    (EditHandle::BottomLeft, l, b),
+                    (EditHandle::Left, l, my),
+                ]
+            }
+            AnnotationKind::Text { .. } => vec![
                 (EditHandle::TopLeft, l, t),
                 (EditHandle::TopRight, r, t),
                 (EditHandle::BottomRight, r, b),

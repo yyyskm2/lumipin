@@ -11,7 +11,9 @@ use crate::coords::RectPx;
 use crate::ocr::winrt_ocr::WinRtOcrBackend;
 use crate::ocr::{OcrBackend, OcrDocument};
 use crate::pin::PinTransform;
-use crate::pin::{ClosedPinHistory, PinDocument, PinHitZone, PinId, PinTranslatedBlock};
+use crate::pin::{
+    ClosedPinHistory, PinDocument, PinHitZone, PinId, PinResizeEdge, PinTranslatedBlock,
+};
 use crate::translate::http::CurrentTransport;
 use crate::translate::overlay_layout::{
     draw_translation_overlay_d2d, layout_translation_overlay, OverlayBlockLayout,
@@ -73,7 +75,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, GetWindowLongW, GetWindowRect, LoadCursorW, PostMessageW, RegisterClassW,
     SetCursor, SetForegroundWindow, SetLayeredWindowAttributes, SetWindowLongW, SetWindowPos,
     ShowWindow, TrackPopupMenuEx, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, GWL_EXSTYLE, HWND_NOTOPMOST,
-    HWND_TOPMOST, IDC_ARROW, IDC_CROSS, IDC_IBEAM, IDC_SIZEALL, LWA_ALPHA, MF_CHECKED, MF_POPUP,
+    HWND_TOPMOST, IDC_ARROW, IDC_CROSS, IDC_IBEAM, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS,
+    IDC_SIZENWSE, IDC_SIZEWE, LWA_ALPHA, MF_CHECKED, MF_POPUP,
     MF_SEPARATOR, MF_STRING, SWP_NOACTIVATE, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, TPM_LEFTALIGN,
     TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR,
@@ -130,6 +133,11 @@ struct LivePinWindow {
     dragging_window: bool,
     drag_start_screen: POINT,
     drag_start_win_pos: PointPx,
+    resizing_edge: Option<PinResizeEdge>,
+    resize_start_screen: POINT,
+    resize_start_rect: RectPx,
+    resize_start_scale: f32,
+    resize_start_viewport_h: Option<u32>,
     selecting_text: bool,
     sel_start_view: (f32, f32),
     sel_curr_view: (f32, f32),
@@ -438,6 +446,11 @@ impl PinWindowManager {
             dragging_window: false,
             drag_start_screen: POINT::default(),
             drag_start_win_pos: PointPx::default(),
+            resizing_edge: None,
+            resize_start_screen: POINT::default(),
+            resize_start_rect: RectPx::default(),
+            resize_start_scale: 1.0,
+            resize_start_viewport_h: None,
             selecting_text: false,
             sel_start_view: (0.0, 0.0),
             sel_curr_view: (0.0, 0.0),
@@ -2107,18 +2120,33 @@ unsafe extern "system" fn pin_wnd_proc(
             LRESULT(0)
         }
         WM_SETCURSOR => {
+            let edge_cursor = |edge: PinResizeEdge| match edge {
+                PinResizeEdge::TopLeft | PinResizeEdge::BottomRight => IDC_SIZENWSE,
+                PinResizeEdge::TopRight | PinResizeEdge::BottomLeft => IDC_SIZENESW,
+                PinResizeEdge::Top | PinResizeEdge::Bottom => IDC_SIZENS,
+                PinResizeEdge::Left | PinResizeEdge::Right => IDC_SIZEWE,
+            };
             let mgr = &*mgr_ptr;
             if let Some(pin) = mgr.pins.get(&key) {
-                let mut pt = POINT::default();
-                let _ = GetCursorPos(&mut pt);
-                let mut rc = RECT::default();
-                let _ = GetWindowRect(hwnd, &mut rc);
-                let vx = (pt.x - rc.left) as f32;
-                let vy = (pt.y - rc.top) as f32;
-                let cursor_id = match pin.doc.hit_zone(vx, vy, is_key_down(VK_MENU.0)) {
-                    PinHitZone::SelectText => IDC_IBEAM,
-                    PinHitZone::EditAnnotation => IDC_CROSS,
-                    PinHitZone::DragWindow => IDC_SIZEALL,
+                let cursor_id = if let Some(edge) = pin.resizing_edge {
+                    edge_cursor(edge)
+                } else {
+                    let mut pt = POINT::default();
+                    let _ = GetCursorPos(&mut pt);
+                    let mut rc = RECT::default();
+                    let _ = GetWindowRect(hwnd, &mut rc);
+                    let vx = (pt.x - rc.left) as f32;
+                    let vy = (pt.y - rc.top) as f32;
+                    let edge_px = 7.0 * (pin.surface.dpi / 96.0).max(1.0);
+                    match pin
+                        .doc
+                        .hit_zone_with_edge(vx, vy, is_key_down(VK_MENU.0), edge_px)
+                    {
+                        PinHitZone::ResizeWindow(edge) => edge_cursor(edge),
+                        PinHitZone::SelectText => IDC_IBEAM,
+                        PinHitZone::EditAnnotation => IDC_CROSS,
+                        PinHitZone::DragWindow => IDC_SIZEALL,
+                    }
                 };
                 if let Ok(cur) = LoadCursorW(None, cursor_id) {
                     SetCursor(cur);
@@ -2159,9 +2187,27 @@ unsafe extern "system" fn pin_wnd_proc(
             if let Some(pin) = mgr.pins.get_mut(&key) {
                 commit_pin_text(pin);
                 pin.focused = true;
-                let zone = pin.doc.hit_zone(vx, vy, is_key_down(VK_MENU.0));
+                let edge_px = 7.0 * (pin.surface.dpi / 96.0).max(1.0);
+                let zone = pin
+                    .doc
+                    .hit_zone_with_edge(vx, vy, is_key_down(VK_MENU.0), edge_px);
                 let _ = SetCapture(hwnd);
                 match zone {
+                    PinHitZone::ResizeWindow(edge) => {
+                        if pin.doc.clear_text_selection() {
+                            pin.status_badge = None;
+                        }
+                        let mut pt = POINT::default();
+                        let _ = GetCursorPos(&mut pt);
+                        let mut rc = RECT::default();
+                        let _ = GetWindowRect(hwnd, &mut rc);
+                        pin.resizing_edge = Some(edge);
+                        pin.resize_start_screen = pt;
+                        pin.resize_start_rect = RectPx::new(rc.left, rc.top, rc.right, rc.bottom);
+                        pin.resize_start_scale = pin.doc.transform.scale;
+                        pin.resize_start_viewport_h = pin.doc.scroll_viewport_h;
+                        render_pin_window(pin, gpu);
+                    }
                     PinHitZone::DragWindow => {
                         if pin.doc.clear_text_selection() {
                             pin.status_badge = None;
@@ -2227,7 +2273,50 @@ unsafe extern "system" fn pin_wnd_proc(
             let (vx, vy) = lparam_xy(lparam);
             let mgr = &mut *mgr_ptr;
             if let Some(pin) = mgr.pins.get_mut(&key) {
-                if pin.dragging_window {
+                if let Some(edge) = pin.resizing_edge {
+                    let mut pt = POINT::default();
+                    let _ = GetCursorPos(&mut pt);
+                    let dx = pt.x - pin.resize_start_screen.x;
+                    let dy = pt.y - pin.resize_start_screen.y;
+                    let prev_transform = pin.doc.transform;
+                    let prev_pos = pin.doc.screen_pos_px;
+                    let prev_vh = pin.doc.scroll_viewport_h;
+                    let (new_pos, new_w, new_h) = pin.doc.resize_from_edge(
+                        edge,
+                        pin.resize_start_rect,
+                        pin.resize_start_scale,
+                        pin.resize_start_viewport_h,
+                        dx,
+                        dy,
+                    );
+                    let dpi = GetDpiForWindow(hwnd).max(96) as f32;
+                    if let Err(e) = pin.surface.resize(new_w, new_h, dpi) {
+                        pin.doc.transform = prev_transform;
+                        pin.doc.screen_pos_px = prev_pos;
+                        pin.doc.scroll_viewport_h = prev_vh;
+                        let (w, h) = pin.doc.window_pixel_size();
+                        let _ = pin.surface.resize(w, h, dpi);
+                        pin.status_badge = Some(e);
+                    } else {
+                        let z = if pin.doc.transform.topmost {
+                            HWND_TOPMOST
+                        } else {
+                            HWND_NOTOPMOST
+                        };
+                        let _ = SetWindowPos(
+                            hwnd,
+                            z,
+                            new_pos.x,
+                            new_pos.y,
+                            new_w as i32,
+                            new_h as i32,
+                            SWP_NOACTIVATE,
+                        );
+                        pin.last_transform = pin.doc.transform;
+                        pin.status_badge = Some(format!("{:.0}%", pin.doc.transform.scale * 100.0));
+                    }
+                    render_pin_window(pin, gpu);
+                } else if pin.dragging_window {
                     let mut pt = POINT::default();
                     let _ = GetCursorPos(&mut pt);
                     let nx = pin.drag_start_win_pos.x + (pt.x - pin.drag_start_screen.x);
@@ -2269,6 +2358,9 @@ unsafe extern "system" fn pin_wnd_proc(
             let mgr = &mut *mgr_ptr;
             if let Some(pin) = mgr.pins.get_mut(&key) {
                 pin.dragging_window = false;
+                if pin.resizing_edge.take().is_some() {
+                    render_pin_window(pin, gpu);
+                }
                 if pin.selecting_text {
                     pin.selecting_text = false;
                     pin.doc.update_glyph_selection(vx, vy);
