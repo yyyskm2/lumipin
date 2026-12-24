@@ -36,7 +36,6 @@ const MODELSCOPE_BASE: &str =
 pub struct RapidOcrStatus {
     pub runtime_dir: PathBuf,
     pub runtime_dll_ready: bool,
-    pub directml_dll_ready: bool,
     pub mobile_ready: bool,
     pub server_ready: bool,
 }
@@ -98,10 +97,29 @@ pub fn inspect_status(runtime_dir: &Path) -> RapidOcrStatus {
     RapidOcrStatus {
         runtime_dir: runtime_dir.to_path_buf(),
         runtime_dll_ready: non_empty_file(&runtime_dir.join("onnxruntime.dll")),
-        directml_dll_ready: non_empty_file(&runtime_dir.join("DirectML.dll")),
         mobile_ready: non_empty_file(&m_det) && non_empty_file(&m_rec),
         server_ready: non_empty_file(&s_det) && non_empty_file(&s_rec),
     }
+}
+
+fn download_with_progress(
+    url: &str,
+    dest: &Path,
+    timeout_ms: u32,
+    prefix: &str,
+    on_status: &mut impl FnMut(&str),
+) -> Result<(), String> {
+    let mut last_pct = u64::MAX;
+    download_file_to_path(url, dest, timeout_ms, |done, total| {
+        if let Some(pct) = total.and_then(|tot| (done * 100).checked_div(tot)) {
+            let pct = pct.min(100);
+            if pct != last_pct && (pct % 5 == 0 || pct == 100) {
+                last_pct = pct;
+                on_status(&format!("{prefix} ({pct}%)…"));
+            }
+        }
+    })?;
+    Ok(())
 }
 
 /// 一键下载并解压 ONNX Runtime（DirectML）以及指定档位的 PP-OCRv5 模型。
@@ -117,18 +135,13 @@ pub fn download_runtime_and_models(
     if !non_empty_file(&ort_dll) {
         on_status("正在下载 ONNX Runtime (DirectML) 运行时…");
         let nupkg_path = runtime_dir.join("ort_directml.nupkg");
-        let mut last_pct = u64::MAX;
-        download_file_to_path(ORT_DIRECTML_NUGET_URL, &nupkg_path, 120_000, |done, total| {
-            if let Some(tot) = total {
-                if tot > 0 {
-                    let pct = (done * 100 / tot).min(100);
-                    if pct != last_pct && (pct % 5 == 0 || pct == 100) {
-                        last_pct = pct;
-                        on_status(&format!("正在下载 ONNX Runtime 运行时 ({pct}%)…"));
-                    }
-                }
-            }
-        })?;
+        download_with_progress(
+            ORT_DIRECTML_NUGET_URL,
+            &nupkg_path,
+            120_000,
+            "正在下载 ONNX Runtime 运行时",
+            &mut on_status,
+        )?;
 
         on_status("正在解压 onnxruntime.dll 与 DirectML.dll…");
         let extract_res = extract_ort_dlls_from_zip(&nupkg_path, runtime_dir);
@@ -151,35 +164,27 @@ pub fn download_runtime_and_models(
     };
 
     if !non_empty_file(&det_path) {
-        on_status(&format!("正在下载 {label} 检测模型 (det)…"));
-        let mut last_pct = u64::MAX;
-        download_file_to_path(&det_url, &det_path, 180_000, |done, total| {
-            if let Some(tot) = total {
-                if tot > 0 {
-                    let pct = (done * 100 / tot).min(100);
-                    if pct != last_pct && (pct % 5 == 0 || pct == 100) {
-                        last_pct = pct;
-                        on_status(&format!("正在下载 {label} 检测模型 ({pct}%)…"));
-                    }
-                }
-            }
-        })?;
+        let msg = format!("正在下载 {label} 检测模型 (det)…");
+        on_status(&msg);
+        download_with_progress(
+            &det_url,
+            &det_path,
+            180_000,
+            &format!("正在下载 {label} 检测模型"),
+            &mut on_status,
+        )?;
     }
 
     if !non_empty_file(&rec_path) {
-        on_status(&format!("正在下载 {label} 识别模型 (rec)…"));
-        let mut last_pct = u64::MAX;
-        download_file_to_path(&rec_url, &rec_path, 300_000, |done, total| {
-            if let Some(tot) = total {
-                if tot > 0 {
-                    let pct = (done * 100 / tot).min(100);
-                    if pct != last_pct && (pct % 5 == 0 || pct == 100) {
-                        last_pct = pct;
-                        on_status(&format!("正在下载 {label} 识别模型 ({pct}%)…"));
-                    }
-                }
-            }
-        })?;
+        let msg = format!("正在下载 {label} 识别模型 (rec)…");
+        on_status(&msg);
+        download_with_progress(
+            &rec_url,
+            &rec_path,
+            300_000,
+            &format!("正在下载 {label} 识别模型"),
+            &mut on_status,
+        )?;
     }
 
     on_status(&format!("{label} 运行时与模型已准备就绪"));
@@ -596,7 +601,7 @@ fn resize_bgra_to_nchw(
 }
 
 fn round_up_32(v: u32) -> usize {
-    (((v.max(32) + 31) / 32) * 32) as usize
+    (v.max(32).div_ceil(32) * 32) as usize
 }
 
 fn detect_text_boxes(det: &mut Session, src: &BgraImage) -> Result<Vec<RectPx>, String> {
@@ -857,7 +862,7 @@ fn recognize_boxes(
         }
 
         // 对齐到 8 的倍数
-        let batch_w = ((max_w + 7) / 8) * 8;
+        let batch_w = max_w.div_ceil(8) * 8;
         let plane = REC_IMG_HEIGHT * batch_w;
         let mut batch_data = vec![0.0_f32; batch_n * 3 * plane];
 

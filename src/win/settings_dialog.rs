@@ -1373,21 +1373,20 @@ unsafe fn draw_text_str(
     let _ = DrawTextW(hdc, &mut w[..len], rect, flags);
 }
 
-unsafe fn draw_card(
-    hdc: HDC,
-    theme: &ThemeGdi,
-    dpi_scale: f32,
-    left: i32,
-    top: i32,
-    right: i32,
-    bottom: i32,
-    title: &str,
-) {
+unsafe fn draw_card(hdc: HDC, theme: &ThemeGdi, dpi_scale: f32, bounds: RECT, title: &str) {
     let s = |v: i32| ((v as f32) * dpi_scale).round() as i32;
     let r = s(10);
     let old_br = SelectObject(hdc, HGDIOBJ(theme.br_card.0));
     let old_pen = SelectObject(hdc, HGDIOBJ(theme.pen_card_border.0));
-    let _ = RoundRect(hdc, s(left), s(top), s(right), s(bottom), r, r);
+    let _ = RoundRect(
+        hdc,
+        s(bounds.left),
+        s(bounds.top),
+        s(bounds.right),
+        s(bounds.bottom),
+        r,
+        r,
+    );
     SelectObject(hdc, old_br);
     SelectObject(hdc, old_pen);
 
@@ -1395,10 +1394,10 @@ unsafe fn draw_card(
     SetBkMode(hdc, TRANSPARENT);
     SetTextColor(hdc, COL_TEXT_PRIMARY);
     let mut tr = RECT {
-        left: s(left + 16),
-        top: s(top + 10),
-        right: s(right - 16),
-        bottom: s(top + 32),
+        left: s(bounds.left + 16),
+        top: s(bounds.top + 10),
+        right: s(bounds.right - 16),
+        bottom: s(bounds.top + 32),
     };
     draw_text_str(hdc, title, &mut tr, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
     SelectObject(hdc, old_font);
@@ -1560,13 +1559,19 @@ unsafe fn paint_settings_window(hwnd: HWND, st: &DialogState) {
     draw_text_str(hdc, page_sub, &mut ps_r, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
 
     // 5. 按当前 Tab 绘制卡片容器
+    let mk_r = |l: i32, t: i32, r: i32, b: i32| RECT {
+        left: l,
+        top: t,
+        right: r,
+        bottom: b,
+    };
     match st.active_tab {
         NavTab::General => {
-            draw_card(hdc, &st.theme, st.dpi_scale, cx, 76, card_r, 232, "全局快捷键");
-            draw_card(hdc, &st.theme, st.dpi_scale, cx, 248, card_r, 434, "行为与保存路径");
+            draw_card(hdc, &st.theme, st.dpi_scale, mk_r(cx, 76, card_r, 232), "全局快捷键");
+            draw_card(hdc, &st.theme, st.dpi_scale, mk_r(cx, 248, card_r, 434), "行为与保存路径");
         }
         NavTab::Ocr => {
-            draw_card(hdc, &st.theme, st.dpi_scale, cx, 76, card_r, 190, "引擎与语种");
+            draw_card(hdc, &st.theme, st.dpi_scale, mk_r(cx, 76, card_r, 190), "引擎与语种");
             let ocr_idx = get_combobox_idx(&st.controls, ID_CMB_OCR_ENGINE);
             match ocr_idx {
                 0 => {
@@ -1574,10 +1579,7 @@ unsafe fn paint_settings_window(hwnd: HWND, st: &DialogState) {
                         hdc,
                         &st.theme,
                         st.dpi_scale,
-                        cx,
-                        206,
-                        card_r,
-                        374,
+                        mk_r(cx, 206, card_r, 374),
                         "RapidOCR 本地模型与硬件加速（空闲 60 秒自动释放内存）",
                     );
                     // 状态指示小圆点
@@ -1601,10 +1603,7 @@ unsafe fn paint_settings_window(hwnd: HWND, st: &DialogState) {
                         hdc,
                         &st.theme,
                         st.dpi_scale,
-                        cx,
-                        206,
-                        card_r,
-                        310,
+                        mk_r(cx, 206, card_r, 310),
                         "Windows 11 原生离线引擎说明",
                     );
                 }
@@ -1613,29 +1612,23 @@ unsafe fn paint_settings_window(hwnd: HWND, st: &DialogState) {
                         hdc,
                         &st.theme,
                         st.dpi_scale,
-                        cx,
-                        206,
-                        card_r,
-                        330,
+                        mk_r(cx, 206, card_r, 330),
                         "自定义视觉 / HTTP OCR 接口配置",
                     );
                 }
             }
         }
         NavTab::Translate => {
-            draw_card(hdc, &st.theme, st.dpi_scale, cx, 76, card_r, 224, "翻译引擎与目标语言");
+            draw_card(hdc, &st.theme, st.dpi_scale, mk_r(cx, 76, card_r, 224), "翻译引擎与目标语言");
             let tr_idx = get_combobox_idx(&st.controls, ID_CMB_TRANS_ENGINE);
             if tr_idx == 0 {
-                draw_card(hdc, &st.theme, st.dpi_scale, cx, 240, card_r, 340, "免费多源引擎说明");
+                draw_card(hdc, &st.theme, st.dpi_scale, mk_r(cx, 240, card_r, 340), "免费多源引擎说明");
             } else {
                 draw_card(
                     hdc,
                     &st.theme,
                     st.dpi_scale,
-                    cx,
-                    240,
-                    card_r,
-                    406,
+                    mk_r(cx, 240, card_r, 406),
                     "OpenAI 兼容接口配置（密钥经 Windows DPAPI 加密存储）",
                 );
             }
@@ -1879,21 +1872,21 @@ unsafe extern "system" fn settings_wnd_proc(
             let notify_code = ((wparam.0 >> 16) & 0xFFFF) as u32;
 
             // 下拉框切换时实时联动显隐与状态文本
-            if notify_code == CBN_SELCHANGE {
-                if matches!(
+            if notify_code == CBN_SELCHANGE
+                && matches!(
                     cmd,
                     ID_CMB_OCR_ENGINE | ID_CMB_RAPID_TIER | ID_CMB_TRANS_ENGINE
-                ) {
-                    DIALOG_STATE.with(|s| {
-                        if let Some(ref st) = *s.borrow() {
-                            if cmd == ID_CMB_RAPID_TIER {
-                                refresh_rapid_status_label(st);
-                            }
-                            sync_visibility(hwnd, st);
+                )
+            {
+                DIALOG_STATE.with(|s| {
+                    if let Some(ref st) = *s.borrow() {
+                        if cmd == ID_CMB_RAPID_TIER {
+                            refresh_rapid_status_label(st);
                         }
-                    });
-                    return LRESULT(0);
-                }
+                        sync_visibility(hwnd, st);
+                    }
+                });
+                return LRESULT(0);
             }
 
             match cmd {
