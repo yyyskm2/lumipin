@@ -10,12 +10,9 @@ use crate::capture::scroll::{
 };
 use crate::capture::RegionCapturer;
 use crate::config::{
-    default_long_capture_filename, save_config, AppConfig, DataPaths, OcrEngineKind,
+    default_long_capture_filename, save_config, AppConfig, DataPaths,
 };
 use crate::coords::{clamp_floating_rect, PointPx, RectDip, RectPx};
-use crate::ocr::custom_vision::CustomVisionOcrBackend;
-use crate::ocr::winrt_ocr::WinRtOcrBackend;
-use crate::ocr::OcrBackend;
 use crate::translate::http::CurrentTransport;
 use crate::win::clipboard::{
     copy_image_to_clipboard, copy_text_to_clipboard, save_image_wic, show_save_image_dialog,
@@ -1683,17 +1680,12 @@ impl ScrollSession {
                         if let Some(Some(s)) = prior.get(index) {
                             pieces.push(Some(s.clone()));
                         } else if let Ok(part) = part {
-                            let res = match cfg_clone.ocr_engine {
-                                OcrEngineKind::WinRt => {
-                                    WinRtOcrBackend.recognize(&part, &cfg_clone.source_lang)
-                                }
-                                kind => CustomVisionOcrBackend::new(
-                                    kind,
-                                    cfg_clone.vision_ocr_api.clone(),
-                                    Arc::new(CurrentTransport(ticket.clone())),
-                                )
-                                .recognize(&part, &cfg_clone.source_lang),
-                            };
+                            let res = crate::ocr::recognize_with_config(
+                                &part,
+                                &cfg_clone.source_lang,
+                                &cfg_clone,
+                                Arc::new(CurrentTransport(ticket.clone())),
+                            );
                             pieces.push(res.ok().map(|doc| doc.full_text()));
                         } else {
                             pieces.push(None);

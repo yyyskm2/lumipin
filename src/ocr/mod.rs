@@ -2,10 +2,14 @@
 
 pub mod custom_vision;
 pub mod qrcode;
+pub mod rapid_ocr;
 pub mod winrt_ocr;
 
+use crate::config::{AppConfig, OcrEngineKind};
 use crate::coords::{PointPx, RectPx};
+use crate::translate::http::HttpTransport;
 use crate::win::clipboard::BgraImage;
+use std::sync::Arc;
 
 /// 单个识别词/字符包围盒（基于当前识别图像左上角物理像素）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -331,6 +335,57 @@ pub trait OcrBackend: Send + Sync {
 
     /// 识别内存中的 BGRA32 图像。
     fn recognize(&self, image: &BgraImage, source_lang: &str) -> Result<OcrDocument, String>;
+}
+
+/// 纯本地离线 OCR 统一入口（供贴图后台自动预 OCR 使用，绝不触碰云端 API）。
+/// 当用户启用了 RapidOCR 且模型已就绪时优先使用 PP-OCRv5；否则自动回退 Windows.Media.Ocr。
+pub fn recognize_local_offline(image: &BgraImage, cfg: &AppConfig) -> Result<OcrDocument, String> {
+    if cfg.ocr_engine == OcrEngineKind::RapidOcr {
+        let rapid = rapid_ocr::RapidOcrBackend::from_config(
+            cfg.rapid_ocr_tier,
+            cfg.rapid_ocr_accelerator,
+        );
+        if rapid.is_local_offline() && rapid.is_ready() {
+            if let Ok(doc) = rapid.recognize(image, &cfg.source_lang) {
+                return Ok(doc);
+            }
+        }
+    }
+    let winrt = winrt_ocr::WinRtOcrBackend;
+    winrt.recognize(image, "auto")
+}
+
+/// 按用户配置执行 OCR（截屏 OCR、贴图手动 OCR/翻译、长截图分段 OCR 共用）。
+/// 若选择 RapidOCR 但模型尚未下载或推理异常，自动平滑回退到 Windows.Media.Ocr。
+pub fn recognize_with_config<T: HttpTransport>(
+    image: &BgraImage,
+    source_lang: &str,
+    cfg: &AppConfig,
+    transport: Arc<T>,
+) -> Result<OcrDocument, String> {
+    match cfg.ocr_engine {
+        OcrEngineKind::WinRt => winrt_ocr::WinRtOcrBackend.recognize(image, source_lang),
+        OcrEngineKind::RapidOcr => {
+            let rapid = rapid_ocr::RapidOcrBackend::from_config(
+                cfg.rapid_ocr_tier,
+                cfg.rapid_ocr_accelerator,
+            );
+            if rapid.is_ready() {
+                match rapid.recognize(image, source_lang) {
+                    Ok(doc) => Ok(doc),
+                    Err(_) => winrt_ocr::WinRtOcrBackend.recognize(image, source_lang),
+                }
+            } else {
+                winrt_ocr::WinRtOcrBackend.recognize(image, source_lang)
+            }
+        }
+        kind => custom_vision::CustomVisionOcrBackend::new(
+            kind,
+            cfg.vision_ocr_api.clone(),
+            transport,
+        )
+        .recognize(image, source_lang),
+    }
 }
 
 fn is_cjk_char(c: char) -> bool {

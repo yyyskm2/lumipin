@@ -8,8 +8,7 @@ use crate::annotate::{AnnotationItem, AnnotationKind, AnnotationStyle, Annotatio
 use crate::config::AppConfig;
 use crate::coords::PointPx;
 use crate::coords::RectPx;
-use crate::ocr::winrt_ocr::WinRtOcrBackend;
-use crate::ocr::{OcrBackend, OcrDocument};
+use crate::ocr::OcrDocument;
 use crate::pin::PinTransform;
 use crate::pin::{
     ClosedPinHistory, PinDocument, PinHitZone, PinId, PinResizeEdge, PinTranslatedBlock,
@@ -505,31 +504,29 @@ impl PinWindowManager {
         self.pins.insert(hwnd.0 as isize, live);
         self.all_visible = true;
 
-        // 贴图后台自动预 OCR：强制仅走纯本地离线 WinRtOcrBackend（严禁触碰云端 API）！
+        // 贴图后台自动预 OCR：强制仅走纯本地离线引擎（RapidOCR 就绪时优先，否则回退 WinRT，严禁触碰云端 API）！
         if let Some(img) = bg_image {
             let tx = self.async_tx.clone();
             let host = self.host_hwnd.0 as isize;
+            let bg_cfg = cfg.clone();
             let _ = OCR.latest(&ticket.clone(), move || {
                 if !ticket.valid() {
                     return;
                 }
-                let local_backend = WinRtOcrBackend;
-                if local_backend.is_local_offline() {
-                    if let Ok(ocr_doc) = local_backend.recognize(&img, "auto") {
-                        let _ = tx.send(PinAsyncEvent::LocalOcrReady {
-                            pin_id,
-                            request_id: ticket.1,
-                            copy: false,
-                            doc: ocr_doc,
-                        });
-                        unsafe {
-                            let _ = PostMessageW(
-                                HWND(host as *mut c_void),
-                                WM_APP_PIN_EVENT,
-                                WPARAM(0),
-                                LPARAM(0),
-                            );
-                        }
+                if let Ok(ocr_doc) = crate::ocr::recognize_local_offline(&img, &bg_cfg) {
+                    let _ = tx.send(PinAsyncEvent::LocalOcrReady {
+                        pin_id,
+                        request_id: ticket.1,
+                        copy: false,
+                        doc: ocr_doc,
+                    });
+                    unsafe {
+                        let _ = PostMessageW(
+                            HWND(host as *mut c_void),
+                            WM_APP_PIN_EVENT,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
                     }
                 }
             });
@@ -802,17 +799,12 @@ impl PinWindowManager {
             }
             let base = orient(img, orientation);
             let result = (|| {
-                let mut doc = match cfg.ocr_engine {
-                    crate::config::OcrEngineKind::WinRt => {
-                        WinRtOcrBackend.recognize(&base, &cfg.source_lang)
-                    }
-                    kind => crate::ocr::custom_vision::CustomVisionOcrBackend::new(
-                        kind,
-                        cfg.vision_ocr_api.clone(),
-                        Arc::new(CurrentTransport(ticket.clone())),
-                    )
-                    .recognize(&base, &cfg.source_lang),
-                }?;
+                let mut doc = crate::ocr::recognize_with_config(
+                    &base,
+                    &cfg.source_lang,
+                    &cfg,
+                    Arc::new(CurrentTransport(ticket.clone())),
+                )?;
                 if !ticket.valid() {
                     return Err("已取消".to_string());
                 }
@@ -1943,7 +1935,10 @@ unsafe extern "system" fn pin_wnd_proc(
                         .is_some_and(|d| d.lines.iter().any(|l| !l.text.trim().is_empty()))
                     {
                         "复制全部原文"
-                    } else if cfg.ocr_engine == crate::config::OcrEngineKind::WinRt {
+                    } else if matches!(
+                        cfg.ocr_engine,
+                        crate::config::OcrEngineKind::WinRt | crate::config::OcrEngineKind::RapidOcr
+                    ) {
                         "本机识别并复制文字"
                     } else {
                         "发送至自定义 OCR 并复制文字"

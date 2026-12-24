@@ -11,14 +11,12 @@ use crate::annotate::{
 use crate::capture::detect::{UiaProbeWorker, WindowRect};
 use crate::capture::session::{CaptureAction, CapturePhase, CaptureSession, SelectionHandle};
 use crate::capture::{format_color, DesktopSnapshot};
-use crate::config::{resolve_default_save_dir, AppConfig, OcrEngineKind};
+use crate::config::{resolve_default_save_dir, AppConfig};
 use crate::coords::{clamp_floating_rect, MonitorInfo, PointPx, RectDip, RectPx};
-use crate::ocr::custom_vision::CustomVisionOcrBackend;
 use crate::ocr::qrcode::{detect_qr_codes, QrDetection};
-use crate::ocr::winrt_ocr::WinRtOcrBackend;
 use crate::ocr::{
     build_selectable_glyphs, extract_selected_text, hit_test_glyph, line_span_for_glyph,
-    selected_line_rects, OcrBackend, OcrDocument, OcrSelectableGlyph,
+    selected_line_rects, OcrDocument, OcrSelectableGlyph,
 };
 use crate::translate::http::CurrentTransport;
 use crate::translate::overlay_layout::{
@@ -1962,15 +1960,12 @@ fn run_configured_ocr(
     cfg: &AppConfig,
     ticket: &crate::win::jobs::Ticket,
 ) -> Result<OcrDocument, String> {
-    match cfg.ocr_engine {
-        OcrEngineKind::WinRt => WinRtOcrBackend.recognize(img, source_lang),
-        kind => CustomVisionOcrBackend::new(
-            kind,
-            cfg.vision_ocr_api.clone(),
-            Arc::new(CurrentTransport(ticket.clone())),
-        )
-        .recognize(img, source_lang),
-    }
+    crate::ocr::recognize_with_config(
+        img,
+        source_lang,
+        cfg,
+        Arc::new(CurrentTransport(ticket.clone())),
+    )
 }
 
 fn show_lang_popup(hwnd: HWND, items: &[(&str, &str)], current: &str) -> Option<String> {

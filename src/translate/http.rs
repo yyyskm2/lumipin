@@ -2,13 +2,15 @@
 
 use crate::win::to_wide_null;
 use std::ffi::c_void;
+use std::io::Write;
+use std::path::Path;
 use windows::core::PCWSTR;
 use windows::Win32::Networking::WinHttp::{
     WinHttpAddRequestHeaders, WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest,
     WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
     WinHttpSendRequest, WinHttpSetTimeouts, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
     WINHTTP_ADDREQ_FLAG_ADD, WINHTTP_FLAG_SECURE, WINHTTP_OPEN_REQUEST_FLAGS,
-    WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
+    WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
 };
 
 const DEFAULT_USER_AGENT: &str =
@@ -248,6 +250,148 @@ impl HttpTransport for WinHttpTransport {
 
             Ok((status_code as u16, out))
         }
+    }
+}
+
+/// 通过 Windows 原生 WinHTTP 流式下载大文件到磁盘（先写 `.part` 临时文件再原子替换，支持自动重定向与进度回调）。
+pub fn download_file_to_path(
+    url: &str,
+    dest: &Path,
+    timeout_ms: u32,
+    mut on_progress: impl FnMut(u64, Option<u64>),
+) -> Result<u64, String> {
+    let (secure, host, port, path) = parse_url(url)?;
+    if !secure {
+        return Err("模型与运行时下载必须使用 HTTPS".to_string());
+    }
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("创建目标目录失败 {}: {e}", parent.display()))?;
+    }
+    let ua = to_wide_null(DEFAULT_USER_AGENT);
+    let host_w = to_wide_null(&host);
+    let method_w = to_wide_null("GET");
+    let path_w = to_wide_null(&path);
+
+    unsafe {
+        let session = WinHttpHandle(WinHttpOpen(
+            PCWSTR(ua.as_ptr()),
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            0,
+        ));
+        if session.0.is_null() {
+            return Err("WinHttpOpen 初始化失败".to_string());
+        }
+        let t = timeout_ms.min(i32::MAX as u32) as i32;
+        WinHttpSetTimeouts(session.0, t, t, t, t).map_err(|e| e.to_string())?;
+
+        let connect = WinHttpHandle(WinHttpConnect(session.0, PCWSTR(host_w.as_ptr()), port, 0));
+        if connect.0.is_null() {
+            return Err(format!("无法连接到下载主机: {host}"));
+        }
+
+        let req = WinHttpHandle(WinHttpOpenRequest(
+            connect.0,
+            PCWSTR(method_w.as_ptr()),
+            PCWSTR(path_w.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            std::ptr::null(),
+            WINHTTP_OPEN_REQUEST_FLAGS(WINHTTP_FLAG_SECURE.0),
+        ));
+        if req.0.is_null() {
+            return Err("WinHttpOpenRequest 创建失败".to_string());
+        }
+
+        WinHttpSendRequest(req.0, None, None, 0, 0, 0)
+            .map_err(|e| format!("下载请求发送失败: {e}"))?;
+        WinHttpReceiveResponse(req.0, std::ptr::null_mut())
+            .map_err(|e| format!("下载响应超时或中断: {e}"))?;
+
+        let mut status_code: u32 = 0;
+        let mut status_size = std::mem::size_of::<u32>() as u32;
+        WinHttpQueryHeaders(
+            req.0,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            PCWSTR::null(),
+            Some(&mut status_code as *mut u32 as *mut c_void),
+            &mut status_size,
+            std::ptr::null_mut(),
+        )
+        .map_err(|e| format!("读取下载 HTTP 状态码失败: {e}"))?;
+
+        if !(200..300).contains(&status_code) {
+            return Err(format!("下载失败，HTTP 状态码 {status_code}: {url}"));
+        }
+
+        // 尝试读取 Content-Length（支持 >4GB 文本解析）
+        let mut len_buf = [0u16; 32];
+        let mut len_bytes = (len_buf.len() * 2) as u32;
+        let total_len = if WinHttpQueryHeaders(
+            req.0,
+            WINHTTP_QUERY_CONTENT_LENGTH,
+            PCWSTR::null(),
+            Some(len_buf.as_mut_ptr() as *mut c_void),
+            &mut len_bytes,
+            std::ptr::null_mut(),
+        )
+        .is_ok()
+        {
+            let chars = (len_bytes as usize) / 2;
+            String::from_utf16_lossy(&len_buf[..chars])
+                .trim_matches('\0')
+                .trim()
+                .parse::<u64>()
+                .ok()
+        } else {
+            None
+        };
+
+        let tmp_path = dest.with_extension("part");
+        let mut file = std::fs::File::create(&tmp_path)
+            .map_err(|e| format!("创建临时下载文件失败 {}: {e}", tmp_path.display()))?;
+        let mut downloaded: u64 = 0;
+        let mut buf = vec![0u8; 64 * 1024];
+
+        let copy_res: Result<(), String> = (|| {
+            loop {
+                let mut read: u32 = 0;
+                WinHttpReadData(
+                    req.0,
+                    buf.as_mut_ptr() as *mut c_void,
+                    buf.len() as u32,
+                    &mut read,
+                )
+                .map_err(|e| format!("读取下载数据失败: {e}"))?;
+                if read == 0 {
+                    break;
+                }
+                file.write_all(&buf[..read as usize])
+                    .map_err(|e| format!("写入下载文件失败: {e}"))?;
+                downloaded += read as u64;
+                on_progress(downloaded, total_len);
+            }
+            file.flush().map_err(|e| format!("刷新下载文件失败: {e}"))?;
+            Ok(())
+        })();
+
+        drop(file);
+        if let Err(err) = copy_res {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+        if downloaded == 0 {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err("下载文件为空".to_string());
+        }
+        if dest.exists() {
+            let _ = std::fs::remove_file(dest);
+        }
+        std::fs::rename(&tmp_path, dest)
+            .map_err(|e| format!("替换目标文件失败 {}: {e}", dest.display()))?;
+        Ok(downloaded)
     }
 }
 #[test]

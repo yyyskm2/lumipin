@@ -6,13 +6,14 @@ LumiPin 是纯 **Rust + Windows 11 原生底层 API**（Win32 / D3D11 / DirectCo
 
 1. **直接调用底层原生 API，严禁引入重型栈**
    - 抓屏、多屏渲染、贴图窗口、中文输入法（IMM32）、图片编解码（WIC）、离线 OCR（WinRT `Windows.Media.Ocr`）、网络请求（WinHTTP）、密钥保护（DPAPI）、UI 吸附（DWM / UIA）一律直接调用 Windows 原生底层 API。
-   - `Cargo.toml` 中 `windows` crate 仅按需精确开启最小 `features`；**禁止**引入 Electron、WebView2/Chromium、Qt、OpenCV、ONNX Runtime、Tokio、Reqwest、OpenSSL 或第三方重型 GUI 引擎。
+   - `Cargo.toml` 中 `windows` crate 仅按需精确开启最小 `features`；**禁止**引入 Electron、WebView2/Chromium、Qt、OpenCV、Tokio、Reqwest、OpenSSL 或第三方重型 GUI 引擎。
+   - 本地高精度离线 OCR 允许通过 `ort`（`load-dynamic` 模式）按需动态加载外置 `ocr_runtime/onnxruntime.dll` 与 PP-OCRv5 模型；冷启动零加载、空闲 60 秒自动卸载并回收工作集，未安装模型时无缝回退 `Windows.Media.Ocr`。
 2. **禁止用子进程/脚本胶水实现内置能力**
    - 禁止拉起 `powershell.exe`、`cmd.exe`、`python` 等子进程实现截屏、OCR、翻译或长图拼接。
 3. **共享图形上下文与主动内存回收**
    - 全局共享一套 `D3D11 + Direct2D + DirectWrite + DirectComposition` 设备，冷启动懒初始化，保障冷启动静默后台专用工作集 **~6–12 MB**。
    - 退出截屏或关闭贴图后立即销毁全屏快照、SwapChain 与大图纹理，并调用 `IDXGIDevice3::Trim()` + `K32EmptyWorkingSet`，温态工作集回落至 **~10–25 MB**，零句柄/显存泄漏。
-   - 贴图后台自动预 OCR **强制限定仅使用本地离线 `WinRtOcrBackend`**，绝不静默上传付费云端 API。
+   - 贴图后台自动预 OCR **强制限定仅使用本地离线引擎**（`RapidOcrBackend` 就绪时优先，否则回退 `WinRtOcrBackend`），绝不静默上传付费云端 API。
 4. **单进程、极速响应与体积红线**
    - 严格 **单进程（1 个）**、单文件零外部运行时依赖。
    - Release 保持 `opt-level = "z"`, `lto = true`, `codegen-units = 1`, `strip = true`, `panic = "abort"`，单可执行文件严格控制在 **~1.5–2.5 MB** 级。

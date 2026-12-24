@@ -20,10 +20,34 @@ pub enum OcrEngineKind {
     /// 默认零配置：Win11 原生 Windows.Media.Ocr。
     #[default]
     WinRt,
+    /// 本地高精度离线引擎：Rust 原生 RapidOCR（ONNX Runtime + PP-OCRv5，中英混排高精度）。
+    RapidOcr,
     /// 可选高精度：OpenAI 兼容多模态 Vision API。
     OpenAiVision,
     /// 可选高精度：LumiPin 统一轻量 JSON HTTP OCR 契约。
     CustomHttp,
+}
+
+/// RapidOCR（PP-OCRv5）模型档位。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RapidOcrModelTier {
+    /// 轻量版（约 21 MB，CPU 推理约 150-300 ms，推荐默认）。
+    #[default]
+    Mobile,
+    /// 服务端高精版（约 173 MB，极限精度，推荐配合 DirectML GPU 加速）。
+    Server,
+}
+
+/// RapidOCR 硬件加速策略。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RapidOcrAccelerator {
+    /// 自动模式：优先 DirectML GPU 加速，不可用时无缝降级 CPU。
+    #[default]
+    Auto,
+    /// 仅使用 CPU 多线程推理。
+    Cpu,
 }
 
 /// 翻译引擎选择。
@@ -80,6 +104,8 @@ pub struct AppConfig {
     pub source_lang: String,
     pub target_lang: String,
     pub ocr_engine: OcrEngineKind,
+    pub rapid_ocr_tier: RapidOcrModelTier,
+    pub rapid_ocr_accelerator: RapidOcrAccelerator,
     pub translate_engine: TranslateEngineKind,
     pub translate_fallback_to_free: bool,
     pub pin_auto_local_ocr: bool,
@@ -110,6 +136,8 @@ impl Default for AppConfig {
             source_lang: "auto".to_string(),
             target_lang: "zh-CN".to_string(),
             ocr_engine: OcrEngineKind::WinRt,
+            rapid_ocr_tier: RapidOcrModelTier::Mobile,
+            rapid_ocr_accelerator: RapidOcrAccelerator::Auto,
             translate_engine: TranslateEngineKind::FreeMulti,
             translate_fallback_to_free: true,
             pin_auto_local_ocr: true,
@@ -160,6 +188,11 @@ impl DataPaths {
             .unwrap_or_else(|| PathBuf::from("."));
         let appdata = std::env::var_os("APPDATA").map(PathBuf::from);
         Self::resolve(&exe_dir, appdata.as_deref())
+    }
+
+    /// RapidOCR 外置运行时 DLL 与模型文件统一存放目录。
+    pub fn ocr_runtime_dir(&self) -> PathBuf {
+        self.data_dir.join("ocr_runtime")
     }
 }
 

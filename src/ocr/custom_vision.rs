@@ -211,6 +211,7 @@ impl<T: HttpTransport> OcrBackend for CustomVisionOcrBackend<T> {
             OcrEngineKind::OpenAiVision => "OpenAI Vision OCR",
             OcrEngineKind::CustomHttp => "Custom HTTP OCR",
             OcrEngineKind::WinRt => "WinRT",
+            OcrEngineKind::RapidOcr => "RapidOCR",
         }
     }
 
@@ -306,7 +307,9 @@ impl<T: HttpTransport> OcrBackend for CustomVisionOcrBackend<T> {
                     .ok_or_else(|| "Vision API 响应缺少 content 字段".to_string())?;
                 parse_vision_ocr_json(content, image.width, image.height)
             }
-            OcrEngineKind::WinRt => Err("CustomVisionOcrBackend 不用于 WinRt 模式".to_string()),
+            OcrEngineKind::WinRt | OcrEngineKind::RapidOcr => {
+                Err("CustomVisionOcrBackend 不用于本地离线 OCR 模式".to_string())
+            }
         }
     }
 }
