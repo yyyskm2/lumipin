@@ -1,8 +1,8 @@
-//! 按需创建、关闭即销毁的 Win11 Lumina 统一暗色风格设置中心。
+//! 按需创建、关闭即销毁的 Win11 Lumina 浅色双缓冲设置中心。
 //!
-//! - DWM 沉浸式暗色标题栏 + Win11 圆角窗口 + 左侧分类导航 + 卡片式分组布局。
-//! - 按所选 OCR / 翻译引擎动态联动显隐相关配置区，告别无关输入框堆砌。
-//! - 异步 API 连通性测试与 RapidOCR 模型一键下载，绝不阻塞 UI 线程。
+//! - Win11 浅色标题栏 + 圆角窗口 + 左侧分类导航 + 纯白卡片分组布局。
+//! - 窗口创建阶段隐藏并开启 `WS_CLIPCHILDREN`，`WM_PAINT` 采用 GDI 内存双缓冲，零闪烁、零逐控件绘制感。
+//! - 按所选 OCR / 翻译引擎动态联动显隐相关配置区，异步 API 连通性测试与 RapidOCR 模型一键下载。
 
 use crate::config::{
     resolve_default_save_dir, AppConfig, CustomApiConfig, OcrEngineKind, RapidOcrAccelerator,
@@ -28,14 +28,17 @@ use windows::Win32::Graphics::Dwm::{
     DWMWCP_ROUND,
 };
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint,
-    FillRect, InvalidateRect, RoundRect, SelectObject, SetBkColor, SetBkMode, SetTextColor,
-    DT_CENTER, DT_LEFT, DT_SINGLELINE, DT_VCENTER, HBRUSH, HDC, HFONT, HGDIOBJ, HPEN, PAINTSTRUCT,
-    PS_SOLID, TRANSPARENT,
+    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreatePen,
+    CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, InvalidateRect,
+    RoundRect, SelectObject, SetBkColor, SetBkMode, SetTextColor, DT_CENTER, DT_LEFT,
+    DT_SINGLELINE, DT_VCENTER, HBRUSH, HDC, HFONT, HGDIOBJ, HPEN, PAINTSTRUCT, PS_SOLID, SRCCOPY,
+    TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, ODS_DISABLED, ODS_SELECTED};
-use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
+use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, ODS_DISABLED, ODS_SELECTED, WM_MOUSELEAVE};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    EnableWindow, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos,
@@ -45,36 +48,38 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CB_GETCURSEL, CB_SETCURSEL, CBN_SELCHANGE, ES_AUTOHSCROLL, ES_PASSWORD, HMENU, IDC_ARROW,
     MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MSG, SW_HIDE, SW_SHOW, WINDOW_EX_STYLE, WINDOW_STYLE,
     WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC,
-    WM_DRAWITEM, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_PAINT, WM_SETFONT, WNDCLASSW,
-    WS_BORDER, WS_CAPTION, WS_CHILD, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    WM_DRAWITEM, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_PAINT, WM_SETFONT,
+    WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_SYSMENU, WS_TABSTOP,
+    WS_VSCROLL,
 };
 
 const SETTINGS_CLASS: &str = "LumiPin_LuminaSettingsClass";
 
-// Lumina 暗色主题色板（RGB -> COLORREF 0x00BBGGRR）
+// Lumina 浅色主题色板（RGB -> COLORREF 0x00BBGGRR）
 const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
     COLORREF((r as u32) | ((g as u32) << 8) | ((b as u32) << 16))
 }
 
-const COL_SIDEBAR: COLORREF = rgb(20, 24, 33); // #141821
-const COL_BG: COLORREF = rgb(26, 31, 42); // #1A1F2A
-const COL_CARD: COLORREF = rgb(34, 40, 54); // #222836
-const COL_CARD_BORDER: COLORREF = rgb(51, 61, 82); // #333D52
-const COL_INPUT_BG: COLORREF = rgb(22, 26, 36); // #161A24
-const COL_DIVIDER: COLORREF = rgb(44, 52, 70); // #2C3446
-const COL_TEXT_PRIMARY: COLORREF = rgb(241, 245, 249); // #F1F5F9
-const COL_TEXT_MUTED: COLORREF = rgb(148, 163, 184); // #94A3B8
-const COL_ACCENT: COLORREF = rgb(59, 130, 246); // #3B82F6
-const COL_ACCENT_PRESSED: COLORREF = rgb(37, 99, 235); // #2563EB
-const COL_NAV_ACTIVE: COLORREF = rgb(37, 46, 66); // #252E42
-const COL_NAV_HOVER: COLORREF = rgb(30, 36, 52); // #1E2434
-const COL_BTN_SEC: COLORREF = rgb(45, 53, 72); // #2D3548
-const COL_BTN_SEC_PRESSED: COLORREF = rgb(58, 68, 92); // #3A445C
-const COL_DANGER_BG: COLORREF = rgb(69, 26, 31); // #451A1F
-const COL_DANGER_BORDER: COLORREF = rgb(185, 28, 28); // #B91C1C
-const COL_DANGER_TEXT: COLORREF = rgb(252, 165, 165); // #FCA5A5
-const COL_OK: COLORREF = rgb(52, 211, 153); // #34D399
-const COL_WARN: COLORREF = rgb(251, 191, 36); // #FBBF24
+const COL_SIDEBAR: COLORREF = rgb(243, 245, 249); // #F3F5F9
+const COL_BG: COLORREF = rgb(248, 250, 252); // #F8FAFC
+const COL_CARD: COLORREF = rgb(255, 255, 255); // #FFFFFF
+const COL_CARD_BORDER: COLORREF = rgb(226, 232, 240); // #E2E8F0
+const COL_INPUT_BG: COLORREF = rgb(255, 255, 255); // #FFFFFF
+const COL_DIVIDER: COLORREF = rgb(226, 232, 240); // #E2E8F0
+const COL_TEXT_PRIMARY: COLORREF = rgb(15, 23, 42); // #0F172A
+const COL_TEXT_MUTED: COLORREF = rgb(100, 116, 139); // #64748B
+const COL_TEXT_ON_ACCENT: COLORREF = rgb(255, 255, 255); // #FFFFFF
+const COL_ACCENT: COLORREF = rgb(37, 99, 235); // #2563EB
+const COL_ACCENT_PRESSED: COLORREF = rgb(29, 78, 216); // #1D4ED8
+const COL_NAV_ACTIVE: COLORREF = rgb(232, 240, 254); // #E8F0FE
+const COL_NAV_HOVER: COLORREF = rgb(235, 239, 246); // #EBEFF6
+const COL_BTN_SEC: COLORREF = rgb(255, 255, 255); // #FFFFFF
+const COL_BTN_SEC_PRESSED: COLORREF = rgb(241, 245, 249); // #F1F5F9
+const COL_DANGER_BG: COLORREF = rgb(254, 242, 242); // #FEF2F2
+const COL_DANGER_BORDER: COLORREF = rgb(252, 165, 165); // #FCA5A5
+const COL_DANGER_TEXT: COLORREF = rgb(220, 38, 38); // #DC2626
+const COL_OK: COLORREF = rgb(16, 185, 129); // #10B981
+const COL_WARN: COLORREF = rgb(245, 158, 11); // #F59E0B
 
 const SIDEBAR_W: i32 = 166;
 const FOOTER_H: i32 = 58;
@@ -175,6 +180,7 @@ struct ThemeGdi {
     br_bg: HBRUSH,
     br_card: HBRUSH,
     br_input: HBRUSH,
+    br_divider: HBRUSH,
     br_nav_active: HBRUSH,
     br_nav_hover: HBRUSH,
     br_accent: HBRUSH,
@@ -219,6 +225,7 @@ impl ThemeGdi {
             br_bg: CreateSolidBrush(COL_BG),
             br_card: CreateSolidBrush(COL_CARD),
             br_input: CreateSolidBrush(COL_INPUT_BG),
+            br_divider: CreateSolidBrush(COL_DIVIDER),
             br_nav_active: CreateSolidBrush(COL_NAV_ACTIVE),
             br_nav_hover: CreateSolidBrush(COL_NAV_HOVER),
             br_accent: CreateSolidBrush(COL_ACCENT),
@@ -243,6 +250,7 @@ impl ThemeGdi {
             HGDIOBJ(self.br_bg.0),
             HGDIOBJ(self.br_card.0),
             HGDIOBJ(self.br_input.0),
+            HGDIOBJ(self.br_divider.0),
             HGDIOBJ(self.br_nav_active.0),
             HGDIOBJ(self.br_nav_hover.0),
             HGDIOBJ(self.br_accent.0),
@@ -266,6 +274,7 @@ struct DialogState {
     dpi_scale: f32,
     active_tab: NavTab,
     hover_tab: Option<NavTab>,
+    tracking_mouse: bool,
     outcome: SettingsDialogOutcome,
     done: bool,
     testing_api: bool,
@@ -334,7 +343,9 @@ pub fn show_settings_dialog(
             WINDOW_EX_STYLE(0),
             PCWSTR(class_w.as_ptr()),
             PCWSTR(title_w.as_ptr()),
-            WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+            // 初始不带 WS_VISIBLE，建完控件并完成初次显隐同步后再一次性展示，彻底消除逐控件绘制感；
+            // WS_CLIPCHILDREN 防止父窗口重绘覆盖子控件造成闪烁。
+            WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN,
             win_x,
             win_y,
             win_w,
@@ -347,8 +358,8 @@ pub fn show_settings_dialog(
             return SettingsDialogOutcome::Cancelled;
         };
 
-        // 启用 Win11 沉浸式暗色标题栏与圆角边框
-        let dark_val: i32 = 1;
+        // 使用 Win11 浅色标题栏与圆角窗口
+        let dark_val: i32 = 0;
         let _ = DwmSetWindowAttribute(
             hwnd,
             DWMWA_USE_IMMERSIVE_DARK_MODE,
@@ -374,6 +385,7 @@ pub fn show_settings_dialog(
                 dpi_scale,
                 active_tab: NavTab::General,
                 hover_tab: None,
+                tracking_mouse: false,
                 outcome: SettingsDialogOutcome::Cancelled,
                 done: false,
                 testing_api: false,
@@ -574,7 +586,7 @@ unsafe fn add_ctrl(
         WINDOW_EX_STYLE(0),
         PCWSTR(cw.as_ptr()),
         PCWSTR(tw.as_ptr()),
-        WS_CHILD | WS_VISIBLE | style,
+        WS_CHILD | style,
         s(x),
         s(y),
         s(w),
@@ -1405,9 +1417,22 @@ unsafe fn draw_card(hdc: HDC, theme: &ThemeGdi, dpi_scale: f32, bounds: RECT, ti
 
 unsafe fn paint_settings_window(hwnd: HWND, st: &DialogState) {
     let mut ps = PAINTSTRUCT::default();
-    let hdc = BeginPaint(hwnd, &mut ps);
+    let screen_dc = BeginPaint(hwnd, &mut ps);
     let mut rc = RECT::default();
     let _ = GetClientRect(hwnd, &mut rc);
+    let w = (rc.right - rc.left).max(1);
+    let h = (rc.bottom - rc.top).max(1);
+
+    // GDI 离屏内存双缓冲：整帧在内存中绘制完毕再一次性 BitBlt，彻底零闪烁
+    let mem_dc = CreateCompatibleDC(screen_dc);
+    let mem_bmp = CreateCompatibleBitmap(screen_dc, w, h);
+    let old_bmp = SelectObject(mem_dc, HGDIOBJ(mem_bmp.0));
+    let hdc = if !mem_dc.0.is_null() && !mem_bmp.0.is_null() {
+        mem_dc
+    } else {
+        screen_dc
+    };
+
     let s = |v: i32| ((v as f32) * st.dpi_scale).round() as i32;
 
     // 1. 主内容背景与左侧导航背景
@@ -1427,14 +1452,14 @@ unsafe fn paint_settings_window(hwnd: HWND, st: &DialogState) {
         right: s(SIDEBAR_W) + 1,
         bottom: rc.bottom - s(FOOTER_H),
     };
-    FillRect(hdc, &div_v, st.theme.br_btn_sec);
+    FillRect(hdc, &div_v, st.theme.br_divider);
     let div_h = RECT {
         left: 0,
         top: rc.bottom - s(FOOTER_H),
         right: rc.right,
         bottom: rc.bottom - s(FOOTER_H) + 1,
     };
-    FillRect(hdc, &div_h, st.theme.br_btn_sec);
+    FillRect(hdc, &div_h, st.theme.br_divider);
 
     // 2. 侧边栏品牌区
     SetBkMode(hdc, TRANSPARENT);
@@ -1636,6 +1661,16 @@ unsafe fn paint_settings_window(hwnd: HWND, st: &DialogState) {
     }
 
     SelectObject(hdc, old_font);
+    if hdc == mem_dc {
+        let _ = BitBlt(screen_dc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
+    }
+    if !mem_dc.0.is_null() {
+        SelectObject(mem_dc, old_bmp);
+        let _ = DeleteDC(mem_dc);
+    }
+    if !mem_bmp.0.is_null() {
+        let _ = DeleteObject(HGDIOBJ(mem_bmp.0));
+    }
     let _ = EndPaint(hwnd, &ps);
 }
 
@@ -1659,17 +1694,17 @@ unsafe fn draw_owner_button(dis: &DRAWITEMSTRUCT, st: &DialogState) {
     let (bg_br, border_pen, txt_col) = match id {
         ID_BTN_SAVE | ID_BTN_DOWNLOAD_RAPID => {
             if disabled {
-                (st.theme.br_btn_sec, st.theme.pen_card_border, COL_TEXT_MUTED)
+                (st.theme.br_divider, st.theme.pen_card_border, COL_TEXT_MUTED)
             } else if pressed {
-                (st.theme.br_accent_pressed, st.theme.pen_accent, COL_TEXT_PRIMARY)
+                (st.theme.br_accent_pressed, st.theme.pen_accent, COL_TEXT_ON_ACCENT)
             } else {
-                (st.theme.br_accent, st.theme.pen_accent, COL_TEXT_PRIMARY)
+                (st.theme.br_accent, st.theme.pen_accent, COL_TEXT_ON_ACCENT)
             }
         }
         ID_BTN_EXIT_APP => (st.theme.br_danger, st.theme.pen_danger, COL_DANGER_TEXT),
         _ => {
             if disabled {
-                (st.theme.br_input, st.theme.pen_divider, COL_TEXT_MUTED)
+                (st.theme.br_bg, st.theme.pen_divider, COL_TEXT_MUTED)
             } else if pressed {
                 (st.theme.br_btn_sec_pressed, st.theme.pen_card_border, COL_TEXT_PRIMARY)
             } else {
@@ -1769,10 +1804,49 @@ unsafe extern "system" fn settings_wnd_proc(
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
             DIALOG_STATE.with(|s| {
                 if let Some(ref mut st) = *s.borrow_mut() {
+                    if !st.tracking_mouse {
+                        let mut tme = TRACKMOUSEEVENT {
+                            cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                            dwFlags: TME_LEAVE,
+                            hwndTrack: hwnd,
+                            dwHoverTime: 0,
+                        };
+                        if TrackMouseEvent(&mut tme).is_ok() {
+                            st.tracking_mouse = true;
+                        }
+                    }
                     let hit = hit_test_nav(x, y, st.dpi_scale);
                     if st.hover_tab != hit {
                         st.hover_tab = hit;
-                        let _ = InvalidateRect(hwnd, None, false);
+                        // 仅重绘左侧导航栏区域，避免波及右侧内容区
+                        let mut rc = RECT::default();
+                        let _ = GetClientRect(hwnd, &mut rc);
+                        let sb_rc = RECT {
+                            left: 0,
+                            top: 0,
+                            right: ((SIDEBAR_W as f32) * st.dpi_scale).round() as i32,
+                            bottom: rc.bottom,
+                        };
+                        let _ = InvalidateRect(hwnd, Some(&sb_rc), false);
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE => {
+            DIALOG_STATE.with(|s| {
+                if let Some(ref mut st) = *s.borrow_mut() {
+                    st.tracking_mouse = false;
+                    if st.hover_tab.take().is_some() {
+                        let mut rc = RECT::default();
+                        let _ = GetClientRect(hwnd, &mut rc);
+                        let sb_rc = RECT {
+                            left: 0,
+                            top: 0,
+                            right: ((SIDEBAR_W as f32) * st.dpi_scale).round() as i32,
+                            bottom: rc.bottom,
+                        };
+                        let _ = InvalidateRect(hwnd, Some(&sb_rc), false);
                     }
                 }
             });

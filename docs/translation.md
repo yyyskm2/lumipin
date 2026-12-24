@@ -19,7 +19,7 @@
 
 ## 本地高精度 RapidOCR（PP-OCRv5）
 
-在全新 Lumina 暗色设置中心的「OCR 文字识别」页可将主动引擎切换为 **RapidOCR (PP-OCRv5)**：
+在全新 Lumina 设置中心的「OCR 文字识别」页可将主动引擎切换为 **RapidOCR (PP-OCRv5)**：
 
 - **单模型中英混排高精度**：原生支持中英混排、简繁体、代码符号与深色界面，准确率远超系统默认 `Windows.Media.Ocr`，同时输出精确的逐词像素坐标以支撑贴图自由划词与原位覆盖翻译。
 - **一键下载与平滑降级**：支持在设置中心一键流式下载 ONNX Runtime (DirectML) 与 PP-OCRv5 模型（`Mobile` 约 21 MB 极速推荐 / `Server` 约 173 MB 极限精度），统一存放在 `<data_dir>/ocr_runtime/`。未下载模型或运行时异常时自动回退至 `Windows.Media.Ocr`。
