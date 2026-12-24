@@ -32,6 +32,17 @@ pub use models::{
 
 /// RapidOCR 本地离线后端（实现 `OcrBackend`）。
 #[derive(Debug, Clone)]
+/// RapidOCR 单次扫描详细结果：包含已识别行与需要视觉兜底复核的低置信度/未识别检测框。
+pub struct RapidOcrScan {
+    pub lines: Vec<OcrLine>,
+    /// `(已保留的 lines 下标（若低于最低阈值被丢弃则为 None）, 对应的 DBNet 像素框)`。
+    pub weak_boxes: Vec<(Option<usize>, RectPx)>,
+}
+
+pub(crate) fn trim_line_padding(image: &BgraImage, line: &mut OcrLine) {
+    ink::trim_padding(image, line);
+}
+
 pub struct RapidOcrBackend {
     pub runtime_dir: PathBuf,
     pub tier: RapidOcrModelTier,
@@ -50,6 +61,23 @@ impl RapidOcrBackend {
     pub fn is_ready(&self) -> bool {
         inspect_status(&self.runtime_dir).is_tier_ready(self.tier)
     }
+
+    /// 执行本地 RapidOCR 并额外返回 DBNet 检出但 SVTR 漏识/低置信度的框，供外语视觉兜底复核。
+    pub fn recognize_detailed(&self, image: &BgraImage) -> Result<RapidOcrScan, String> {
+        if image.width == 0 || image.height == 0 {
+            return Ok(RapidOcrScan {
+                lines: Vec::new(),
+                weak_boxes: Vec::new(),
+            });
+        }
+        let result = run_rapid_ocr_detailed(image, &self.runtime_dir, self.tier, self.accelerator);
+        if result.is_err() {
+            if let Ok(mut s) = LAST_RUN.lock() {
+                *s = Some((self.tier, "加载或识别异常，请检查模型".into()));
+            }
+        }
+        result
+    }
 }
 
 impl OcrBackend for RapidOcrBackend {
@@ -62,16 +90,13 @@ impl OcrBackend for RapidOcrBackend {
     }
 
     fn recognize(&self, image: &BgraImage, _source_lang: &str) -> Result<OcrDocument, String> {
-        if image.width == 0 || image.height == 0 {
-            return Ok(OcrDocument::default());
-        }
-        let result = run_rapid_ocr(image, &self.runtime_dir, self.tier, self.accelerator);
-        if result.is_err() {
-            if let Ok(mut s) = LAST_RUN.lock() {
-                *s = Some((self.tier, "加载或识别异常，请检查模型".into()));
-            }
-        }
-        result
+        let scan = self.recognize_detailed(image)?;
+        let blocks = cluster_lines_to_blocks(&scan.lines);
+        Ok(OcrDocument {
+            blocks,
+            lines: scan.lines,
+            detected_language: None,
+        })
     }
 }
 
@@ -263,12 +288,12 @@ pub(crate) fn parse_ctc_charset(raw: &str) -> Vec<String> {
     charset
 }
 
-fn run_rapid_ocr(
+fn run_rapid_ocr_detailed(
     image: &BgraImage,
     runtime_dir: &Path,
     tier: RapidOcrModelTier,
     accelerator: RapidOcrAccelerator,
-) -> Result<OcrDocument, String> {
+) -> Result<RapidOcrScan, String> {
     let started = Instant::now();
     let status = inspect_status(runtime_dir);
     if !status.is_tier_ready(tier) {
@@ -319,21 +344,19 @@ fn run_rapid_ocr(
         // 1. 检测文本行包围盒
         let boxes = detect_text_boxes(&mut eng.det, image)?;
         if boxes.is_empty() {
-            return Ok(OcrDocument::default());
+            return Ok(RapidOcrScan {
+                lines: Vec::new(),
+                weak_boxes: Vec::new(),
+            });
         }
 
-        // 2. 批量识别每一行并反算词框坐标
-        let mut lines = recognize_boxes(&mut eng.rec, &eng.charset, image, &boxes)?;
-        for line in &mut lines {
+        // 2. 批量识别每一行并反算词框坐标，同时收集漏识/低置信度框
+        let mut scan = recognize_boxes_detailed(&mut eng.rec, &eng.charset, image, &boxes)?;
+        for line in &mut scan.lines {
             ink::trim_padding(image, line);
         }
-        let blocks = cluster_lines_to_blocks(&lines);
 
-        Ok(OcrDocument {
-            blocks,
-            lines,
-            detected_language: None,
-        })
+        Ok(scan)
     })();
     eng.last_used = Instant::now();
     ensure_idle_watcher();
@@ -644,6 +667,7 @@ const REC_IMG_HEIGHT: usize = 48;
 const REC_MAX_WIDTH: usize = 1280;
 const REC_BATCH_SIZE: usize = 6;
 const REC_MIN_SCORE: f32 = 0.45;
+const REC_TRUST_SCORE: f32 = 0.72;
 
 fn crop_bgra(src: &BgraImage, rect: RectPx) -> BgraImage {
     let l = rect.left.clamp(0, src.width as i32) as u32;
@@ -670,12 +694,12 @@ fn crop_bgra(src: &BgraImage, rect: RectPx) -> BgraImage {
     }
 }
 
-fn recognize_boxes(
+fn recognize_boxes_detailed(
     rec: &mut Session,
     charset: &[String],
     src: &BgraImage,
     boxes: &[RectPx],
-) -> Result<Vec<OcrLine>, String> {
+) -> Result<RapidOcrScan, String> {
     // 为减少 Batch 内右侧零填充浪费，先按宽高比排序推理，再恢复原始顺序
     let mut indices: Vec<usize> = (0..boxes.len()).collect();
     indices.sort_by(|&a, &b| {
@@ -684,7 +708,7 @@ fn recognize_boxes(
         ra.total_cmp(&rb)
     });
 
-    let mut results: Vec<Option<OcrLine>> = vec![None; boxes.len()];
+    let mut results: Vec<Option<(OcrLine, f32)>> = vec![None; boxes.len()];
 
     for chunk in indices.chunks(REC_BATCH_SIZE) {
         let batch_n = chunk.len();
@@ -747,18 +771,39 @@ fn recognize_boxes(
             // 有效时间步仅覆盖实际内容宽度 tw 对应的比例
             let valid_ratio = (target_ws[bi] as f32 / batch_w.max(1) as f32).clamp(0.05, 1.0);
             let valid_steps = ((seq_len as f32 * valid_ratio).ceil() as usize).clamp(1, seq_len);
-            if let Some(line) =
-                decode_ctc_line(sample_slice, valid_steps, num_classes, charset, rect)
+            if let Some(decoded) =
+                decode_ctc_line_with_score(sample_slice, valid_steps, num_classes, charset, rect)
             {
-                results[orig_idx] = Some(line);
+                results[orig_idx] = Some(decoded);
             }
         }
     }
 
-    Ok(results.into_iter().flatten().collect())
+    let mut lines = Vec::new();
+    let mut weak_boxes = Vec::new();
+    for (item, &rect) in results.into_iter().zip(boxes.iter()) {
+        let meaningful = rect.width() >= 10 && rect.height() >= 8;
+        match item {
+            Some((line, score)) => {
+                let idx = lines.len();
+                lines.push(line);
+                if meaningful && score < REC_TRUST_SCORE {
+                    weak_boxes.push((Some(idx), rect));
+                }
+            }
+            None => {
+                if meaningful {
+                    weak_boxes.push((None, rect));
+                }
+            }
+        }
+    }
+
+    Ok(RapidOcrScan { lines, weak_boxes })
 }
 
 /// CTC Greedy 解码，并根据时间步比例切分精准的 `OcrWord` 坐标框。
+#[cfg(test)]
 pub(crate) fn decode_ctc_line(
     logits: &[f32],
     seq_len: usize,
@@ -766,6 +811,16 @@ pub(crate) fn decode_ctc_line(
     charset: &[String],
     rect: RectPx,
 ) -> Option<OcrLine> {
+    decode_ctc_line_with_score(logits, seq_len, num_classes, charset, rect).map(|(line, _)| line)
+}
+
+fn decode_ctc_line_with_score(
+    logits: &[f32],
+    seq_len: usize,
+    num_classes: usize,
+    charset: &[String],
+    rect: RectPx,
+) -> Option<(OcrLine, f32)> {
     if seq_len == 0 || num_classes == 0 {
         return None;
     }
@@ -865,11 +920,14 @@ pub(crate) fn decode_ctc_line(
         });
     }
 
-    Some(OcrLine {
-        rect_px: rect,
-        text: trimmed.to_string(),
-        words,
-    })
+    Some((
+        OcrLine {
+            rect_px: rect,
+            text: trimmed.to_string(),
+            words,
+        },
+        avg_score,
+    ))
 }
 
 #[cfg(test)]

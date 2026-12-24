@@ -5,7 +5,7 @@ pub mod qrcode;
 pub mod rapid_ocr;
 pub mod winrt_ocr;
 
-use crate::config::{AppConfig, OcrEngineKind};
+use crate::config::{AppConfig, CustomApiConfig, OcrEngineKind, TranslateEngineKind};
 use crate::coords::{PointPx, RectPx};
 use crate::translate::http::HttpTransport;
 use crate::win::clipboard::BgraImage;
@@ -353,8 +353,66 @@ pub fn recognize_local_offline(image: &BgraImage, cfg: &AppConfig) -> Result<Ocr
     winrt.recognize(image, &cfg.source_lang)
 }
 
+/// 解析可用于 RapidOCR 盲区自动视觉补识的 OpenAI 兼容端点：
+/// 优先使用已填完整的 `vision_ocr_api`，否则在启用 OpenAI 兼容翻译时自动复用 `translate_api`。
+fn resolve_vision_fallback_api(cfg: &AppConfig) -> Option<CustomApiConfig> {
+    let is_complete = |api: &CustomApiConfig| {
+        !api.base_url.trim().is_empty()
+            && !api.model.trim().is_empty()
+            && !api.api_key.trim().is_empty()
+    };
+    if is_complete(&cfg.vision_ocr_api) {
+        return Some(cfg.vision_ocr_api.clone());
+    }
+    if cfg.translate_engine == TranslateEngineKind::OpenAiCompat && is_complete(&cfg.translate_api) {
+        return Some(cfg.translate_api.clone());
+    }
+    None
+}
+
+fn apply_vision_fallback_texts(
+    image: &BgraImage,
+    mut lines: Vec<OcrLine>,
+    weak_boxes: &[(Option<usize>, RectPx)],
+    texts: &[String],
+) -> Vec<OcrLine> {
+    for (&(opt_idx, rect), raw) in weak_boxes.iter().zip(texts.iter()) {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut line = OcrLine {
+            rect_px: rect,
+            text: trimmed.to_string(),
+            words: vec![OcrWord {
+                rect_px: rect,
+                text: trimmed.to_string(),
+            }],
+        };
+        rapid_ocr::trim_line_padding(image, &mut line);
+        if let Some(idx) = opt_idx {
+            if let Some(slot) = lines.get_mut(idx) {
+                *slot = line;
+                continue;
+            }
+        }
+        lines.push(line);
+    }
+    lines.sort_by(|a, b| {
+        let min_h = a.rect_px.height().min(b.rect_px.height()).max(8);
+        if (a.rect_px.top - b.rect_px.top).abs() <= min_h / 2 {
+            a.rect_px.left.cmp(&b.rect_px.left)
+        } else {
+            a.rect_px.top.cmp(&b.rect_px.top)
+        }
+    });
+    lines
+}
+
 /// 按用户配置执行 OCR（截屏 OCR、贴图手动 OCR/翻译、长截图分段 OCR 共用）。
-/// 若选择 RapidOCR 但模型尚未下载或推理异常，自动平滑回退到 Windows.Media.Ocr。
+/// 若选择 RapidOCR 但模型尚未下载或推理异常，自动平滑回退到 Windows.Media.Ocr；
+/// 若 DBNet 检出大量本地字典不认识的文字（如阿拉伯语/韩语/俄语/泰语等）且已配置 AI API，
+/// 则自动仅对未识别/低置信度框走视觉大模型补识，兼顾像素级原位坐标与全球全语种覆盖。
 pub fn recognize_with_config<T: HttpTransport>(
     image: &BgraImage,
     source_lang: &str,
@@ -369,8 +427,35 @@ pub fn recognize_with_config<T: HttpTransport>(
                 cfg.rapid_ocr_accelerator,
             );
             if rapid.is_ready() {
-                match rapid.recognize(image, source_lang) {
-                    Ok(doc) => Ok(doc),
+                match rapid.recognize_detailed(image) {
+                    Ok(scan) => {
+                        let mut lines = scan.lines;
+                        if !scan.weak_boxes.is_empty() && !transport.is_cancelled() {
+                            if let Some(api) = resolve_vision_fallback_api(cfg) {
+                                let rects: Vec<RectPx> =
+                                    scan.weak_boxes.iter().map(|(_, r)| *r).collect();
+                                if let Ok(texts) = custom_vision::recognize_boxes_with_vision(
+                                    image,
+                                    &rects,
+                                    &api,
+                                    Arc::clone(&transport),
+                                ) {
+                                    lines = apply_vision_fallback_texts(
+                                        image,
+                                        lines,
+                                        &scan.weak_boxes,
+                                        &texts,
+                                    );
+                                }
+                            }
+                        }
+                        let blocks = cluster_lines_to_blocks(&lines);
+                        Ok(OcrDocument {
+                            blocks,
+                            lines,
+                            detected_language: None,
+                        })
+                    }
                     Err(_) => winrt_ocr::WinRtOcrBackend.recognize(image, source_lang),
                 }
             } else {
@@ -606,5 +691,62 @@ mod tests {
         assert_eq!(extract_selected_text(&glyphs, i_test2, i_h), "Hello\n测试");
         let rects = selected_line_rects(&glyphs, i_h, i_test2);
         assert_eq!(rects.len(), 2);
+    }
+
+    #[test]
+    fn resolve_vision_fallback_reuses_openai_translate_api_only_when_enabled() {
+        let mut cfg = AppConfig::default();
+        cfg.vision_ocr_api.api_key.clear();
+        cfg.translate_engine = TranslateEngineKind::FreeMulti;
+        cfg.translate_api.base_url = "http://127.0.0.1:3065/v1".into();
+        cfg.translate_api.model = "hy4.1-flash".into();
+        cfg.translate_api.api_key = "sk-test".into();
+        assert!(resolve_vision_fallback_api(&cfg).is_none());
+
+        cfg.translate_engine = TranslateEngineKind::OpenAiCompat;
+        let resolved = resolve_vision_fallback_api(&cfg).unwrap();
+        assert_eq!(resolved.model, "hy4.1-flash");
+
+        cfg.vision_ocr_api.base_url = "https://vision.example.com/v1".into();
+        cfg.vision_ocr_api.model = "vision-pro".into();
+        cfg.vision_ocr_api.api_key = "sk-vision".into();
+        let preferred = resolve_vision_fallback_api(&cfg).unwrap();
+        assert_eq!(preferred.model, "vision-pro");
+    }
+
+    #[test]
+    fn apply_vision_fallback_replaces_weak_and_inserts_missed_lines() {
+        let img = BgraImage {
+            width: 300,
+            height: 120,
+            pixels: vec![255u8; 300 * 120 * 4],
+        };
+        let initial = vec![
+            OcrLine {
+                rect_px: RectPx::new(10, 10, 120, 32),
+                text: "Account Settings".into(),
+                words: vec![],
+            },
+            OcrLine {
+                rect_px: RectPx::new(150, 50, 280, 72),
+                text: "???".into(),
+                words: vec![],
+            },
+        ];
+        let weak = vec![
+            (Some(1), RectPx::new(150, 50, 280, 72)),
+            (None, RectPx::new(180, 10, 290, 32)),
+            (None, RectPx::new(10, 90, 60, 108)),
+        ];
+        let texts = vec![
+            "الاسم الكامل".to_string(),
+            "إعدادات الحساب".to_string(),
+            String::new(),
+        ];
+        let merged = apply_vision_fallback_texts(&img, initial, &weak, &texts);
+        assert_eq!(merged.len(), 3);
+        assert_eq!(merged[0].text, "Account Settings");
+        assert_eq!(merged[1].text, "إعدادات الحساب");
+        assert_eq!(merged[2].text, "الاسم الكامل");
     }
 }
