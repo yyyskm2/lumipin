@@ -12,8 +12,9 @@ use windows::Win32::Graphics::Direct2D::{
 };
 use windows::Win32::Graphics::DirectWrite::{
     IDWriteFactory, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-    DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_LINE_SPACING_METHOD_UNIFORM,
-    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_METRICS,
+    DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_LINE_METRICS,
+    DWRITE_LINE_SPACING_METHOD_UNIFORM, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+    DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_METRICS,
     DWRITE_WORD_WRAPPING_WRAP,
 };
 
@@ -168,6 +169,24 @@ pub fn layout_translation_overlay(
     use windows::Win32::Graphics::DirectWrite::{DWriteCreateFactory, DWRITE_FACTORY_TYPE_SHARED};
     let factory = unsafe { DWriteCreateFactory::<IDWriteFactory>(DWRITE_FACTORY_TYPE_SHARED) }.ok();
 
+    // 先估算字号，再用相近单行的中位数消除 OCR 上下边界抖动。标题与正文分组处理。
+    let sizes: Vec<_> = blocks
+        .iter()
+        .map(|blk| {
+            let lines = blk.line_indices.len().max(1) as f32;
+            let height = blk.rect_px.height() as f32;
+            let descent = if lines == 1.
+                && blk.text.is_ascii()
+                && blk.text.contains(['g', 'j', 'p', 'q', 'y'])
+            {
+                0.81
+            } else {
+                1.
+            };
+            (height * descent / (1.36 * lines - 0.43)).clamp(10.5, 64.)
+        })
+        .collect();
+    let mut peers = Vec::with_capacity(blocks.len());
     for (i, blk) in blocks.iter().enumerate() {
         let translated = translations
             .get(i)
@@ -189,7 +208,25 @@ pub fn layout_translation_overlay(
 
         // OCR 框包围字形，首尾没有完整行距。以行数还原行高，避免单行正文被二次缩小。
         let lines = blk.line_indices.len().max(1) as f32;
-        let em = (r.height() as f32 / (1.36 * lines - 0.43)).clamp(10.5, 64.0);
+        let mut em = sizes[i];
+        {
+            peers.clear();
+            for (other, &size) in blocks.iter().zip(&sizes) {
+                if (other.line_indices.len() <= 1) == (lines == 1.)
+                    && size.max(em) <= size.min(em) * 1.12
+                {
+                    peers.push(size);
+                }
+            }
+            let mid = peers.len() / 2;
+            let even = peers.len() % 2 == 0;
+            let (lower, upper, _) = peers.select_nth_unstable_by(mid, f32::total_cmp);
+            em = if even {
+                (*upper + lower.iter().copied().fold(0., f32::max)) * 0.5
+            } else {
+                *upper
+            };
+        }
         let pad = (em * 0.24).ceil() as i32;
         let mut top = (r.top - pad).max(0);
         let mut bottom = (r.bottom + pad).min(img_h);
@@ -201,7 +238,7 @@ pub fn layout_translation_overlay(
             && translated.chars().count() as f32 * em > r.width() as f32
             && matches!(bg, BackgroundStyle::SolidSeamless { .. })
         {
-            let limit = (right + (em * 5.0) as i32).min(img_w);
+            let limit = (right + (em * if lines > 1. { 1.0 } else { 3.0 }) as i32).min(img_w);
             while right < limit
                 && (top..bottom).all(|y| {
                     image
@@ -226,7 +263,7 @@ pub fn layout_translation_overlay(
                 // 上下段共享同一条安全边界，避免大标题的上边距遮盖正文。
                 limit_bottom = limit_bottom.min(o.top - ((o.top - r.bottom + 1) / 2).min(16));
             } else if o.left >= r.right {
-                right = right.min(o.left - ((o.left - r.right + 1) / 2).min(2));
+                right = right.min(o.left - ((o.left - r.right + 1) / 2).min((em * 0.9) as i32));
             } else if o.right <= r.left {
                 left = left.max(o.right + (r.left - o.right) / 2);
             }
@@ -342,10 +379,10 @@ fn fitted_layout(
         let wide: Vec<u16> = item.translated_text.encode_utf16().collect();
 
         let size = item.font_size_px;
-        let weight = if item.orig_rect_px.height() >= 24 && size >= 24.0 {
+        let weight = if size >= 26.0 && item.orig_rect_px.height() as f32 <= size * 1.5 {
             DWRITE_FONT_WEIGHT_SEMI_BOLD
         } else {
-            DWRITE_FONT_WEIGHT_MEDIUM
+            DWRITE_FONT_WEIGHT_NORMAL
         };
         let fmt = dwrite
             .CreateTextFormat(
@@ -362,9 +399,34 @@ fn fitted_layout(
             .ok()?;
         fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP).ok()?;
         fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING).ok()?;
-        fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)
+        // 多行原文缩成一行时靠上对齐，保持并列卡片的正文起点一致。
+        fmt.SetParagraphAlignment(if item.orig_rect_px.height() as f32 > 1.75 * size {
+            DWRITE_PARAGRAPH_ALIGNMENT_NEAR
+        } else {
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER
+        })
+        .ok()?;
+        let layout = dwrite
+            .CreateTextLayout(&wide, &fmt, avail_w, avail_h)
             .ok()?;
-        dwrite.CreateTextLayout(&wide, &fmt, avail_w, avail_h).ok()
+        // 若自动换行只留下几个字，收窄行宽重新断行。严格保留行数和手动换行。
+        if wide.len() >= 8 && !item.translated_text.contains(['\r', '\n']) {
+            let mut lines = [DWRITE_LINE_METRICS::default(); 2];
+            let mut count = 0;
+            if layout.GetLineMetrics(Some(&mut lines), &mut count).is_ok()
+                && count == 2
+                && lines[1].length * 2 < lines[0].length
+            {
+                for factor in [0.78, 0.88] {
+                    layout.SetMaxWidth(avail_w * factor).ok()?;
+                    if layout.GetLineMetrics(Some(&mut lines), &mut count).is_ok() && count == 2 {
+                        return Some(layout);
+                    }
+                }
+                layout.SetMaxWidth(avail_w).ok()?;
+            }
+        }
+        Some(layout)
     }
 }
 
@@ -572,6 +634,49 @@ mod tests {
             glyphs.len(),
             trans.iter().map(|t| t.chars().count()).sum::<usize>()
         );
+    }
+
+    #[test]
+    fn two_line_paragraph_avoids_orphan_punctuation() {
+        let img = BgraImage::new_solid(300, 100, 255, 255, 255, 255);
+        let block = OcrBlock {
+            id: 0,
+            rect_px: RectPx::new(0, 10, 300, 54),
+            text: "Source".into(),
+            line_indices: vec![0, 1],
+        };
+        let items = layout_translation_overlay(
+            &img,
+            &[block],
+            &["靠近主体，并在画面周围留点空间。".into()],
+        );
+        let glyphs = build_translation_selectable_glyphs(&items);
+        assert_eq!(glyphs.len(), 16);
+        let last = glyphs.last().unwrap();
+        assert!(
+            glyphs
+                .iter()
+                .filter(|g| g.rect_px.top == last.rect_px.top)
+                .count()
+                >= 4
+        );
+    }
+
+    #[test]
+    fn matching_commands_keep_consistent_sizes() {
+        let image = BgraImage::new_solid(400, 80, 255, 255, 255, 255);
+        let blocks = [("Cancel", 18), ("Apply", 23)]
+            .into_iter()
+            .enumerate()
+            .map(|(id, (txt, h))| OcrBlock {
+                id,
+                text: txt.into(),
+                line_indices: vec![id],
+                rect_px: RectPx::new(id as i32 * 200, 10, id as i32 * 200 + 110, 10 + h),
+            })
+            .collect::<Vec<_>>();
+        let items = layout_translation_overlay(&image, &blocks, &["取消".into(), "应用".into()]);
+        assert!((items[0].font_size_px - items[1].font_size_px).abs() < 0.1);
     }
 
     #[test]

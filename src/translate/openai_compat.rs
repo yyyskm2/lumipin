@@ -105,9 +105,13 @@ impl<T: HttpTransport> TranslateBackend for OpenAiCompatTranslateBackend<T> {
             ("Authorization", auth.as_str()),
         ];
 
-        let (status, bytes) =
-            self.transport
-                .request("POST", &endpoint, &headers, Some(&body), OPENAI_TIMEOUT_MS)?;
+        let (status, bytes) = self.transport.request(
+            "POST",
+            &endpoint,
+            &headers,
+            Some(&body),
+            OPENAI_TIMEOUT_MS + (texts.len().saturating_sub(1).min(20) as u32) * 2000,
+        )?;
         if !(200..300).contains(&status) {
             return Err(format!("OpenAI 兼容翻译接口返回 HTTP {status}"));
         }

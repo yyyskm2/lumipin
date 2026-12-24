@@ -158,6 +158,27 @@ pub struct TranslateDispatcher<T: HttpTransport> {
     transport: Arc<T>,
 }
 
+fn is_numeric_cell(s: &str) -> bool {
+    s.chars().any(|c| c.is_ascii_digit())
+        && s.chars()
+            .all(|c| c.is_ascii_digit() || c.is_whitespace() || "$€£¥￥%.,+-/:()".contains(c))
+}
+
+#[test]
+fn amount_is_not_a_shell_prompt() {
+    let blocks = ["Total", "$ 240.00", "2026-12-25", "12 items", "-5%"]
+        .into_iter()
+        .enumerate()
+        .map(|(id, s)| crate::ocr::OcrBlock {
+            id,
+            text: s.into(),
+            rect_px: crate::coords::RectPx::new(id as i32 * 80, 0, id as i32 * 80 + 75, 24),
+            line_indices: vec![id],
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(command_blocks(&blocks), [false, true, true, false, true]);
+}
+
 fn command_blocks(blocks: &[crate::ocr::OcrBlock]) -> Vec<bool> {
     let mut keep = vec![false; blocks.len()];
     let mut order: Vec<_> = (0..blocks.len()).collect();
@@ -165,6 +186,11 @@ fn command_blocks(blocks: &[crate::ocr::OcrBlock]) -> Vec<bool> {
     for &i in &order {
         let b = &blocks[i];
         let text = b.text.trim();
+        // “$ 240.00” 是金额，不能按命令提示符跳过整行。
+        if is_numeric_cell(text) {
+            keep[i] = true;
+            continue;
+        }
         if b.line_indices.len() > 1
             || !(text.starts_with("$ ")
                 || text.split_whitespace().any(|w| {

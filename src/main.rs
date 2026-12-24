@@ -901,7 +901,14 @@ unsafe extern "system" fn host_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        WM_DESTROYCLIPBOARD, WM_RENDERALLFORMATS, WM_RENDERFORMAT,
+    };
     match msg {
+        WM_RENDERFORMAT | WM_RENDERALLFORMATS | WM_DESTROYCLIPBOARD => {
+            lumipin::win::clipboard::handle_clipboard_message(hwnd, msg, wparam.0 as u32);
+            LRESULT(0)
+        }
         WM_TIMER if wparam.0 == lumipin::pin::window::HISTORY_TIMER => {
             push_host_cmd(hwnd, HostCommand::PruneHistory);
             LRESULT(0)
@@ -1010,6 +1017,7 @@ fn main() {
         return;
     };
 
+    lumipin::win::clipboard::bind_clipboard_owner(hwnd);
     let mut host = AppHost {
         hwnd,
         paths,
@@ -1076,6 +1084,11 @@ fn main() {
         if let Some(gpu) = host.gpu.take() {
             gpu.release_and_reclaim();
         }
+        lumipin::win::clipboard::handle_clipboard_message(
+            hwnd,
+            windows::Win32::UI::WindowsAndMessaging::WM_RENDERALLFORMATS,
+            0,
+        );
         lumipin::win::jobs::IO.flush();
         let _ = DestroyWindow(hwnd);
     }

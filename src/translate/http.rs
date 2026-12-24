@@ -258,7 +258,7 @@ pub fn download_file_to_path(
     url: &str,
     dest: &Path,
     timeout_ms: u32,
-    mut on_progress: impl FnMut(u64, Option<u64>),
+    mut on_progress: impl FnMut(u64, Option<u64>) -> Result<(), String>,
 ) -> Result<u64, String> {
     let (secure, host, port, path) = parse_url(url)?;
     if !secure {
@@ -284,7 +284,8 @@ pub fn download_file_to_path(
         if session.0.is_null() {
             return Err("WinHttpOpen 初始化失败".to_string());
         }
-        let t = timeout_ms.min(i32::MAX as u32) as i32;
+        // 下载按分块读取限制单次阻塞，取消时不用等待数分钟。
+        let t = timeout_ms.min(20_000) as i32;
         WinHttpSetTimeouts(session.0, t, t, t, t).map_err(|e| e.to_string())?;
 
         let connect = WinHttpHandle(WinHttpConnect(session.0, PCWSTR(host_w.as_ptr()), port, 0));
@@ -356,6 +357,7 @@ pub fn download_file_to_path(
         let mut buf = vec![0u8; 64 * 1024];
 
         let copy_res: Result<(), String> = (|| {
+            on_progress(0, total_len)?;
             loop {
                 let mut read: u32 = 0;
                 WinHttpReadData(
@@ -371,7 +373,7 @@ pub fn download_file_to_path(
                 file.write_all(&buf[..read as usize])
                     .map_err(|e| format!("写入下载文件失败: {e}"))?;
                 downloaded += read as u64;
-                on_progress(downloaded, total_len);
+                on_progress(downloaded, total_len)?;
             }
             file.flush().map_err(|e| format!("刷新下载文件失败: {e}"))?;
             Ok(())

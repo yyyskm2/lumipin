@@ -6,6 +6,14 @@ LumiPin 是一款使用纯 **Rust** + **Windows 11 原生底层 API**（Win32 / 
 
 **[下载 LumiPin v1.4.0 正式版（Windows 11 x64）](https://github.com/yyyskm2/lumipin/releases/download/v1.4.0/lumipin.exe)** · [更新日志](CHANGELOG.md) · [原位翻译与导出](docs/translation.md)
 
+### v1.5.1 本地构建
+
+翻译时单击来源按钮即可在 AI 和免费源间往返，新选区恢复配置的默认源。优化了表格数字、深色设置页和高缩放下的工具栏。
+
+- 拖动已有标注时可按边缘和中心线对齐，按住 Alt 可自由移动。
+- 复制大图时先提供 DIB，应用请求 PNG 时再编码。退出时会尝试补齐 PNG。
+- OCR 模型下载中可点「取消下载」。当前网络读写结束后生效，未完成的临时文件会清理。
+
 ### v1.5.0 本地构建
 
 - 原位翻译工具栏第一项显示「AI → 免费」或「免费 → AI」。单击立即重译，退出本次翻译后使用设置中的默认来源。免费服务会收到待译文字。详见[来源与隐私](docs/translation.md)。

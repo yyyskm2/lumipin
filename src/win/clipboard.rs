@@ -497,6 +497,40 @@ pub fn copy_text_to_clipboard(owner: HWND, text: &str) -> Result<(), String> {
     mem.publish(CF_UNICODETEXT.0 as u32)
 }
 
+mod delayed;
+pub use delayed::{bind_clipboard_owner, copy_owned_image, handle_clipboard_message};
+
+fn make_dib(image: &BgraImage) -> Result<OwnedGlobal, String> {
+    let header_size = std::mem::size_of::<BITMAPINFOHEADER>();
+    let row_bytes = image.width as usize * 4;
+    let dib_size = header_size + image.pixels.len();
+    let header = BITMAPINFOHEADER {
+        biSize: header_size as u32,
+        biWidth: image.width as i32,
+        biHeight: image.height as i32,
+        biPlanes: 1,
+        biBitCount: 32,
+        biCompression: BI_RGB.0,
+        biSizeImage: (row_bytes * image.height as usize) as u32,
+        ..Default::default()
+    };
+    OwnedGlobal::fill(dib_size, |dib| {
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                &header as *const BITMAPINFOHEADER as *const u8,
+                dib.as_mut_ptr(),
+                header_size,
+            );
+        }
+        for y in 0..image.height as usize {
+            let src_row = (image.height as usize - 1 - y) * row_bytes;
+            let dst_row = header_size + y * row_bytes;
+            dib[dst_row..dst_row + row_bytes]
+                .copy_from_slice(&image.pixels[src_row..src_row + row_bytes]);
+        }
+    })
+}
+
 /// 在打开剪贴板前准备数据，至少一种格式写入成功才返回成功。
 pub fn copy_image_to_clipboard(owner: HWND, image: &BgraImage) -> Result<(), String> {
     let png_fmt = unsafe { RegisterClipboardFormatW(PCWSTR(to_wide_null("PNG").as_ptr())) };
@@ -517,34 +551,7 @@ pub fn copy_image_to_clipboard(owner: HWND, image: &BgraImage) -> Result<(), Str
         } else {
             None
         };
-        let header_size = std::mem::size_of::<BITMAPINFOHEADER>();
-        let row_bytes = image.width as usize * 4;
-        let dib_size = header_size + image.pixels.len();
-        let header = BITMAPINFOHEADER {
-            biSize: header_size as u32,
-            biWidth: image.width as i32,
-            biHeight: image.height as i32,
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB.0,
-            biSizeImage: (row_bytes * image.height as usize) as u32,
-            ..Default::default()
-        };
-        let dib = OwnedGlobal::fill(dib_size, |dib| {
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    &header as *const BITMAPINFOHEADER as *const u8,
-                    dib.as_mut_ptr(),
-                    header_size,
-                );
-            }
-            for y in 0..image.height as usize {
-                let src_row = (image.height as usize - 1 - y) * row_bytes;
-                let dst_row = header_size + y * row_bytes;
-                dib[dst_row..dst_row + row_bytes]
-                    .copy_from_slice(&image.pixels[src_row..src_row + row_bytes]);
-            }
-        });
+        let dib = make_dib(image);
         let bytes = match worker {
             Some(job) => job.join().ok().flatten(),
             None => make_png(),
